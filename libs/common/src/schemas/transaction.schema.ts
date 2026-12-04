@@ -31,6 +31,42 @@ export enum TransactionSource {
   PAYSTACK_FEE = 'PAYSTACK_FEE',
   // A player's wallet balance sent back to their card (account deletion).
   WALLET_REFUND = 'WALLET_REFUND',
+  // Tournament entry fees (team pools): the payer's wallet debit / the
+  // organiser's held credit, their refund, and held money released to the
+  // organiser once teams are confirmed (or taken back to held to refund).
+  TOURNAMENT_ENTRY = 'TOURNAMENT_ENTRY',
+  TOURNAMENT_REFUND = 'TOURNAMENT_REFUND',
+  HELD_RELEASED = 'HELD_RELEASED',
+  HELD_RETURNED = 'HELD_RETURNED',
+}
+
+// Which part of a wallet a transaction moved: the spendable `balance`, or
+// `held` (credited but not released yet — not spendable or withdrawable).
+export enum WalletBucket {
+  BALANCE = 'BALANCE',
+  HELD = 'HELD',
+}
+
+// Refund of a confirmed payment, step by step, so a crash or a provider
+// error part-way is picked up again and nothing is refunded twice:
+// CLAIMED (nobody else may refund it) → REVERSED (the payee's and i-One's
+// share taken back in the ledger) → SENT (the provider / payer wallet has it).
+export enum PaymentRefundState {
+  CLAIMED = 'CLAIMED',
+  REVERSED = 'REVERSED',
+  SENT = 'SENT',
+}
+
+export interface PaymentRefund {
+  state: PaymentRefundState;
+  entry: number; // kobo taken back from the payee
+  commission: number; // kobo taken back from i-One
+  total: number; // kobo sent back to the payer
+  reason: string;
+  claimedAt: Date;
+  sentAt?: Date;
+  attempts: number;
+  lastError?: string;
 }
 
 @Schema({ timestamps: true, versionKey: false })
@@ -106,6 +142,20 @@ export class Transaction extends AbstractDocument {
   @Prop({ type: Object, required: false })
   apiResponse?: Record<string, unknown>;
 
+  // ─── Held money and refunds ─────────────────────────────────────────────
+  // Absent = BALANCE (every older row). balanceBefore/After are this bucket's.
+  @Prop({ type: String, enum: Object.values(WalletBucket), required: false })
+  bucket?: WalletBucket;
+
+  // What the held money is for (e.g. `tournament:<id>`): released or
+  // returned to held together.
+  @Prop({ type: String, required: false })
+  holdKey?: string;
+
+  // Set once a confirmed payment is being refunded (see PaymentRefundState).
+  @Prop({ type: Object, required: false })
+  refund?: PaymentRefund;
+
   createdAt?: Date;
   updatedAt?: Date;
 }
@@ -121,3 +171,12 @@ TransactionSchema.index({ sessionId: 1 });
 TransactionSchema.index({ status: 1, createdAt: -1 });
 TransactionSchema.index({ source: 1, createdAt: -1 });
 TransactionSchema.index({ walletId: 1, paymentType: 1, status: 1, createdAt: -1 }, { sparse: true });
+// Held money per purpose (release / return to held sums these).
+TransactionSchema.index({ walletId: 1, holdKey: 1 }, { partialFilterExpression: { holdKey: { $exists: true } } });
+// Refunds that still need a step (retry job).
+TransactionSchema.index({ 'refund.state': 1, 'refund.claimedAt': 1 }, { partialFilterExpression: { 'refund.state': { $exists: true } } });
+// Tournament entry payments per team (pool, refunds, expiry).
+TransactionSchema.index(
+  { 'metadata.teamId': 1, status: 1 },
+  { partialFilterExpression: { paymentType: 'TOURNAMENT_ENTRY' } },
+);

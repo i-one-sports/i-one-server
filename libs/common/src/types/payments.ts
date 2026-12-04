@@ -5,6 +5,8 @@
 // onto the PaymentOrchestrator.
 export enum PaymentType {
   WALLET_TOPUP = 'WALLET_TOPUP',
+  // A share of a tournament team's entry fee (team pool), held for the organiser.
+  TOURNAMENT_ENTRY = 'TOURNAMENT_ENTRY',
 }
 
 // How the money moves.

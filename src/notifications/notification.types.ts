@@ -35,6 +35,9 @@ export enum NOTIFICATION_TYPE {
   TOURNAMENT_OPEN = 'TOURNAMENT_OPEN',
   // The organiser cancelled; owners' held slots are released.
   TOURNAMENT_CANCELLED = 'TOURNAMENT_CANCELLED',
+  // Team entries and money: team ready / removed and refunded, entries
+  // closed, money released to the organiser, cancelled with refunds (players).
+  TOURNAMENT_ENTRY_UPDATE = 'TOURNAMENT_ENTRY_UPDATE',
   // future types added here as new notifications are built
 }
 

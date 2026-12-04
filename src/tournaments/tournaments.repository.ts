@@ -185,4 +185,60 @@ export class TournamentRepository extends AbstractRepository<Tournament> {
   findByBookingId(bookingId: Types.ObjectId): Promise<Tournament | null> {
     return this.model.findOne({ 'pitches._id': bookingId }).lean<Tournament>().exec();
   }
+
+  // ─── Team entries ────────────────────────────────────────────────────────
+  // Takes one of the remaining slots for a team: only while entries are
+  // open and a slot is free, checked in the same write (two captains racing
+  // for the last slot → one gets it).
+  claimSlot(tournamentId: Types.ObjectId, teamId: Types.ObjectId, now: Date, session: ClientSession): Promise<Tournament | null> {
+    return this.model
+      .findOneAndUpdate(
+        {
+          _id: tournamentId,
+          status: TournamentStatus.OPEN,
+          'entry.closesAt': { $gt: now },
+          $expr: { $lt: [{ $size: '$registeredTeams' }, '$teamCount'] },
+        },
+        { $push: { registeredTeams: teamId } },
+        { new: true, session },
+      )
+      .lean<Tournament>()
+      .exec();
+  }
+
+  async releaseSlots(tournamentId: Types.ObjectId, teamIds: Types.ObjectId[], session?: ClientSession): Promise<void> {
+    if (!teamIds.length) return;
+    await this.model.updateOne({ _id: tournamentId }, { $pull: { registeredTeams: { $in: teamIds } } }, { session }).exec();
+  }
+
+  // OPEN tournaments whose entries have closed.
+  findDueToClose(now: Date, limit: number): Promise<Tournament[]> {
+    return this.model
+      .find({ status: TournamentStatus.OPEN, 'entry.closesAt': { $lte: now } })
+      .sort({ 'entry.closesAt': 1 })
+      .limit(limit)
+      .lean<Tournament[]>()
+      .exec();
+  }
+
+  // Waiting on the organiser past their deadline.
+  findDecisionOverdue(now: Date, limit: number): Promise<Tournament[]> {
+    return this.model
+      .find({ status: TournamentStatus.AWAITING_DECISION, decisionDeadline: { $lte: now } })
+      .limit(limit)
+      .lean<Tournament[]>()
+      .exec();
+  }
+
+  // Marks the organiser's held money as released, once.
+  async markFundsReleased(tournamentId: Types.ObjectId, at: Date, session: ClientSession): Promise<boolean> {
+    const res = await this.model
+      .updateOne(
+        { _id: tournamentId, status: TournamentStatus.TEAMS_LOCKED, fundsReleasedAt: { $exists: false } },
+        { $set: { fundsReleasedAt: at } },
+        { session },
+      )
+      .exec();
+    return res.modifiedCount === 1;
+  }
 }

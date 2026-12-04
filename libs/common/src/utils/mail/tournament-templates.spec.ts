@@ -3,7 +3,7 @@ import { escapeVariables, renderTemplate, TOURNAMENT_EMAIL_FIELDS } from './temp
 // The tournament emails must come out right whichever provider MAIL_PROVIDER
 // picks: rendered per person with real values, or rendered once with
 // placeholders that the provider fills in per person.
-const TEMPLATES = ['tournament-booking-request', 'tournament-booking-decided', 'tournament-open', 'tournament-cancelled'];
+const TEMPLATES = ['tournament-booking-request', 'tournament-booking-decided', 'tournament-open', 'tournament-cancelled', 'tournament-update'];
 
 const values = {
   firstName: 'Ada',

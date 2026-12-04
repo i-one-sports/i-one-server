@@ -1,13 +1,15 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
-import { Types } from 'mongoose';
-import { PaymentMethod, Transaction, TransactionStatus, TransactionType } from '@app/common';
+import { ClientSession, Types } from 'mongoose';
+import { PaymentMethod, PaymentType, Transaction, TransactionStatus, TransactionType, WalletBucket } from '@app/common';
 import { TransactionRepository } from '../../repositories/transaction.repository';
 import { WalletRepository } from '../../repositories/wallet.repository';
 import { WalletService } from '../../services/wallet.service';
 import { PlatformPostingService } from '../../services/platform-posting.service';
+import { WalletPostingService } from '../../services/wallet-posting.service';
 import { PaymentProviders } from '../providers/payment-providers';
 import { ProviderCallError } from '../providers/payment-provider.interface';
-import { Bill, BillPaymentStrategy, PaymentIntent, PaymentOutcome, toQuoteView } from '../payment.types';
+import { Bill, BillPaymentStrategy, PaymentIntent, PaymentOutcome, RefundParts, toQuoteView } from '../payment.types';
+import { reversalPostings } from './reversal';
 
 // Pays a bill through the active PaymentProvider (Paystack today; any
 // provider behind the PaymentProvider interface).
@@ -16,9 +18,10 @@ import { Bill, BillPaymentStrategy, PaymentIntent, PaymentOutcome, toQuoteView }
 //          wallet, with the provider's name and every call made — then opens
 //          the provider's checkout. Nothing moves yet.
 // confirm: the provider confirmed the charge → the transaction is completed
-//          in place and the ledger written: payee +base, i-One +commission
-//          +processing fee −the provider's actual fee.
-// refund:  back to the card/bank, through the provider that took it.
+//          in place and the ledger written: payee +base (held if the bill is
+//          held), i-One +commission +processing fee −the provider's actual fee.
+// refund / sendBack: back to the card/bank, through the provider that took it.
+// reverseLedger: payee −entry, i-One −commission (before the money is sent).
 @Injectable()
 export class ProviderPaymentStrategy implements BillPaymentStrategy {
   readonly method = PaymentMethod.PROVIDER;
@@ -29,6 +32,7 @@ export class ProviderPaymentStrategy implements BillPaymentStrategy {
     private readonly wallets: WalletRepository,
     private readonly walletService: WalletService,
     private readonly platformPosting: PlatformPostingService,
+    private readonly posting: WalletPostingService,
   ) {}
 
   async pay(bill: Bill, payer: PaymentIntent['payer'], reference: string): Promise<PaymentOutcome> {
@@ -51,6 +55,7 @@ export class ProviderPaymentStrategy implements BillPaymentStrategy {
       paymentType: bill.type,
       method: this.method,
       provider: provider.name,
+      ...(bill.hold && { holdKey: bill.hold.key, bucket: WalletBucket.HELD }),
       metadata: {
         chargedAmount: bill.total,
         commission: bill.commission,
@@ -76,16 +81,23 @@ export class ProviderPaymentStrategy implements BillPaymentStrategy {
   }
 
   async confirm(payment: Transaction, received: { fees?: number }): Promise<Types.ObjectId[]> {
-    // Completes the PENDING row in place (creditWallet is idempotent on the reference).
-    const credit = await this.walletService.creditWallet(
-      payment.walletId,
-      payment.amount,
-      payment.source,
-      payment.reference,
-      payment.metadata,
-      payment.sessionId,
-      payment.initiatedBy,
-    );
+    // Completes the PENDING row in place; a second run finds it done.
+    const [credit] = await this.posting.post([
+      {
+        walletId: payment.walletId,
+        type: TransactionType.CREDIT,
+        amount: payment.amount,
+        source: payment.source,
+        reference: payment.reference,
+        bucket: payment.holdKey ? WalletBucket.HELD : WalletBucket.BALANCE,
+        holdKey: payment.holdKey,
+        description: payment.description,
+        metadata: payment.metadata,
+        initiatedBy: payment.initiatedBy,
+        payment: { paymentType: payment.paymentType as PaymentType, method: this.method, provider: payment.provider },
+        completes: payment._id as Types.ObjectId,
+      },
+    ]);
     await this.platformPosting.postPlatformEntries({
       reference: payment.reference,
       commissionAmount: Number(payment.metadata?.commission ?? 0),
@@ -95,6 +107,18 @@ export class ProviderPaymentStrategy implements BillPaymentStrategy {
       sessionId: payment.sessionId,
     });
     return [credit._id as Types.ObjectId];
+  }
+
+  async reverseLedger(payment: Transaction, parts: RefundParts, tx?: ClientSession): Promise<void> {
+    const platform = await this.walletService.getPlatformWallet();
+    await this.posting.post(reversalPostings(payment, parts, platform._id as Types.ObjectId), tx);
+  }
+
+  // Retried by the refund job, so a refund the provider already accepted for
+  // this payment (recorded in apiCalls) is never asked for twice.
+  async sendBack(payment: Transaction, total: number, reason: string): Promise<void> {
+    if (payment.apiCalls?.some((call) => call.action === 'refund' && !call.error)) return;
+    await this.refund(payment, total, reason);
   }
 
   async refund(payment: Transaction, amount: number | undefined, reason: string): Promise<void> {

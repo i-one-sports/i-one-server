@@ -1,4 +1,9 @@
-import { Injectable, Logger, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, BadRequestException, ForbiddenException, HttpStatus } from '@nestjs/common';
+import { CustomHttpException } from '@app/common';
+import { TransactionType } from '@app/common/schemas/transaction.schema';
+import { Wallet, WALLET_KIND } from '@app/common/schemas/wallet.schema';
+import { SettingsService } from '../../settings/settings.service';
+import { WalletPostingService } from './wallet-posting.service';
 import { BankAccountRepository } from '../repositories/bank-account.repository';
 import { BankAccount } from '@app/common/schemas/bank-account.schema';
 import { WalletService } from './wallet.service';
@@ -15,7 +20,26 @@ export class WithdrawalService {
     private readonly bankAccountRepository: BankAccountRepository,
     private readonly walletService: WalletService,
     private readonly paystackService: PaystackService,
+    private readonly posting: WalletPostingService,
+    private readonly settings: SettingsService,
   ) {}
+
+  // Pitch owners withdraw their balance. Anyone else only ever withdraws
+  // released earnings (tournament entry fees after teams were confirmed) —
+  // money they topped up stays spend-only — so they need some to hold a
+  // bank account at all.
+  async assertCanWithdraw(user: { _id: Types.ObjectId; isOwner?: boolean }): Promise<void> {
+    if (user.isOwner === true) return;
+    const wallet = await this.walletService.getOrCreateWallet(user._id);
+    if ((wallet.earningsAvailable ?? 0) > 0 || (wallet.heldBalance ?? 0) > 0) return;
+    throw new ForbiddenException('Only pitch owners and tournament organisers with entry fees can withdraw');
+  }
+
+  // What this wallet can withdraw right now.
+  withdrawable(wallet: Wallet, isOwner: boolean): number {
+    if (isOwner || wallet.kind === WALLET_KIND.OWNER) return wallet.balance;
+    return Math.min(wallet.earningsAvailable ?? 0, wallet.balance);
+  }
 
   async addBankAccount(
     userId: string,
@@ -154,12 +178,27 @@ export class WithdrawalService {
     amount: number,
     bankAccountId?: string,
     reason?: string,
+    isOwner = true,
   ) {
     this.logger.log(`Processing withdrawal for user: ${userId}, amount: ${amount}`);
 
     const wallet = await this.walletService.getWalletByUserId(userId);
+    const earningsOnly = !isOwner && wallet.kind !== WALLET_KIND.OWNER;
 
-    if (wallet.balance < amount) {
+    if (earningsOnly) {
+      const min = await this.settings.getOrganiserMinWithdrawal();
+      if (amount < min) {
+        throw new CustomHttpException(`The smallest withdrawal is ₦${(min / 100).toLocaleString('en-NG')}`, HttpStatus.BAD_REQUEST, { code: 'WITHDRAWAL_TOO_SMALL', min });
+      }
+      const available = this.withdrawable(wallet, false);
+      if (amount > available) {
+        throw new CustomHttpException(
+          `You can withdraw up to ₦${(available / 100).toLocaleString('en-NG')} — released entry fees only; money you topped up can be spent in the app`,
+          HttpStatus.BAD_REQUEST,
+          { code: 'MORE_THAN_WITHDRAWABLE', available },
+        );
+      }
+    } else if (wallet.balance < amount) {
       throw new BadRequestException('Insufficient balance');
     }
 
@@ -185,18 +224,28 @@ export class WithdrawalService {
     const reference = `WITHDRAWAL_${randomUUID()}`;
 
     try {
-      await this.walletService.debitWallet(
-        wallet._id,
-        amount,
-        TransactionSource.WITHDRAWAL,
-        reference,
-        {
-          bankAccountId: bankAccount._id.toString(),
-          accountNumber: bankAccount.accountNumber,
-          bankName: bankAccount.bankName,
-        },
-        new Types.ObjectId(userId),
-      );
+      const meta = {
+        bankAccountId: bankAccount._id.toString(),
+        accountNumber: bankAccount.accountNumber,
+        bankName: bankAccount.bankName,
+      };
+      if (earningsOnly) {
+        // Earnings and balance both checked inside the same write.
+        await this.posting.post([
+          {
+            walletId: wallet._id as Types.ObjectId,
+            type: TransactionType.DEBIT,
+            amount,
+            source: TransactionSource.WITHDRAWAL,
+            reference,
+            earnings: -amount,
+            metadata: meta,
+            initiatedBy: new Types.ObjectId(userId),
+          },
+        ]);
+      } else {
+        await this.walletService.debitWallet(wallet._id, amount, TransactionSource.WITHDRAWAL, reference, meta, new Types.ObjectId(userId));
+      }
 
       const transferData = await this.paystackService.initiateTransfer(
         amount,

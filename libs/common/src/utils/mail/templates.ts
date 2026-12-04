@@ -371,6 +371,19 @@ function tournamentCancelledTemplate(vars: MailVariables): RenderedTemplate {
   });
 }
 
+// Team entries and money (TOURNAMENT_ENTRY_UPDATE). The sender fills
+// decision (the headline, e.g. "Your team is ready"), reasonLine (what
+// happened) and nextLine (what to do next).
+function tournamentUpdateTemplate(vars: MailVariables): RenderedTemplate {
+  return tournamentEmail(vars, {
+    subject: `${vars.tournamentName}: ${vars.decision}`,
+    headline: String(vars.decision),
+    intro: String(vars.reasonLine),
+    next: String(vars.nextLine),
+    rows: ['tournamentName', 'when'],
+  });
+}
+
 function accountDeletedTemplate(vars: MailVariables): RenderedTemplate {
   const body = `
     <h1 style="margin:0 0 12px; font-size:20px; line-height:1.3; font-weight:700; color:${TEXT_PRIMARY}; text-align:center;">Your i-One account has been deleted</h1>
@@ -400,6 +413,7 @@ export const LOCAL_TEMPLATES: Record<string, (vars: MailVariables) => RenderedTe
   'tournament-booking-decided': tournamentBookingDecidedTemplate,
   'tournament-open': tournamentOpenTemplate,
   'tournament-cancelled': tournamentCancelledTemplate,
+  'tournament-update': tournamentUpdateTemplate,
 };
 
 // Renders a template with the subject and text from plain values and the HTML

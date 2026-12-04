@@ -46,6 +46,7 @@ describe('TournamentStateService', () => {
     service = new TournamentStateService(
       { findRaw: () => ({ findOneAndUpdate, findById }) } as unknown as TournamentRepository,
       { emit } as unknown as TournamentEventService,
+      { findActive: jest.fn().mockResolvedValue([]) } as never,
     );
   });
 

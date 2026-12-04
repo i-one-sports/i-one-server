@@ -1,4 +1,4 @@
-import { BadRequestException, HttpStatus, Inject, Injectable, Logger } from '@nestjs/common';
+import { BadRequestException, HttpStatus, Inject, Injectable, Logger, OnApplicationBootstrap } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import { Types } from 'mongoose';
 import {
@@ -6,6 +6,7 @@ import {
   IDEMPOTENCY_STATUS,
   PaymentIdempotencyKey,
   PaymentMethod,
+  PaymentRefundState,
   PaymentType,
   Transaction,
   TransactionSource,
@@ -19,19 +20,24 @@ import { WalletRepository } from '../repositories/wallet.repository';
 import { WalletService } from '../services/wallet.service';
 import { PlatformPostingService } from '../services/platform-posting.service';
 import { ProviderEvent } from './providers/payment-provider.interface';
+import { PaymentProviders } from './providers/payment-providers';
 import {
   BILL_HANDLERS,
   BILL_PAYMENT_STRATEGIES,
   BillHandler,
   BillPaymentStrategy,
+  Bill,
   PaymentIntent,
   PaymentOutcome,
+  RefundParts,
 } from './payment.types';
 
 // An open checkout is handed back to repeat taps for this long.
 const CHECKOUT_TTL_MS = 30 * 60 * 1000;
 // A checkout still being created (no provider answer yet) after this long is abandoned.
 const CHECKOUT_STUCK_MS = 2 * 60 * 1000;
+// A refund step that hasn't moved for this long is picked up by the retry job.
+const REFUND_STUCK_MS = 2 * 60 * 1000;
 
 export interface ConfirmResult {
   // false: not a payment made through the orchestrator (older flows handle it).
@@ -54,9 +60,10 @@ const isDuplicateKey = (error: unknown) => (error as { code?: number })?.code ==
 //   refund…         → the strategy sends it back the way it came
 // Handlers and strategies are looked up by their own key (PaymentType /
 // PaymentMethod) in maps built at startup; the app refuses to start if any
-// PaymentType has no handler.
+// PaymentType has no handler. Handlers outside the billing module (e.g.
+// tournaments) register themselves with registerHandler().
 @Injectable()
-export class PaymentOrchestrator {
+export class PaymentOrchestrator implements OnApplicationBootstrap {
   private readonly logger = new Logger(PaymentOrchestrator.name);
   private readonly handlers = new Map<PaymentType, BillHandler>();
   private readonly strategies = new Map<PaymentMethod, BillPaymentStrategy>();
@@ -69,22 +76,40 @@ export class PaymentOrchestrator {
     private readonly walletRepository: WalletRepository,
     private readonly wallets: WalletService,
     private readonly platformPosting: PlatformPostingService,
+    private readonly providers: PaymentProviders,
   ) {
-    for (const handler of handlers) {
-      if (this.handlers.has(handler.type)) throw new Error(`Two payment handlers for ${handler.type}`);
-      this.handlers.set(handler.type, handler);
-    }
+    for (const handler of handlers) this.registerHandler(handler);
     for (const strategy of strategies) {
       if (this.strategies.has(strategy.method)) throw new Error(`Two payment strategies for ${strategy.method}`);
       this.strategies.set(strategy.method, strategy);
     }
+  }
+
+  registerHandler(handler: BillHandler): void {
+    if (this.handlers.has(handler.type)) throw new Error(`Two payment handlers for ${handler.type}`);
+    this.handlers.set(handler.type, handler);
+  }
+
+  // Every module has registered by now: a payment type nobody handles stops
+  // the app at deploy, never at a customer's checkout.
+  onApplicationBootstrap(): void {
     const missing = Object.values(PaymentType).filter((type) => !this.handlers.has(type));
     if (missing.length) throw new Error(`No payment handler for: ${missing.join(', ')}`);
   }
 
+  private handler(type: PaymentType): BillHandler {
+    const handler = this.handlers.get(type);
+    if (!handler) throw new Error(`No payment handler for ${type}`);
+    return handler;
+  }
+
+  private strategyFor(payment: Transaction): BillPaymentStrategy {
+    return this.strategies.get(payment.method ?? PaymentMethod.PROVIDER)!;
+  }
+
   // ─── Paying ──────────────────────────────────────────────────────────────
   async pay(intent: PaymentIntent): Promise<PaymentOutcome> {
-    const handler = this.handlers.get(intent.type)!;
+    const handler = this.handler(intent.type);
     if (!handler.allowedMethods.includes(intent.method)) {
       throw new CustomHttpException(`This can't be paid by ${intent.method}`, HttpStatus.BAD_REQUEST, { code: 'METHOD_NOT_ALLOWED' });
     }
@@ -111,24 +136,32 @@ export class PaymentOrchestrator {
       throw error;
     }
 
+    let bill: Bill | undefined;
+    let outcome: PaymentOutcome;
     try {
-      const bill = await handler.bill(intent);
+      bill = await handler.bill(intent);
       const reference = `${intent.type}_${randomUUID()}`;
-      const outcome = await strategy.pay(bill, intent.payer, reference);
-      if (outcome.status === 'PENDING') {
-        await this.idempotencyKeys.complete(record._id, {
-          authorizationUrl: outcome.checkoutUrl,
-          accessCode: outcome.accessCode,
-          reference: outcome.reference,
-        });
-      } else {
-        await this.idempotencyKeys.close(record._id, IDEMPOTENCY_STATUS.PAID);
-      }
-      return outcome;
+      outcome = await strategy.pay(bill, intent.payer, reference);
     } catch (error) {
+      // Nothing was paid: give back anything the bill set aside.
+      if (bill) await handler.releaseBill?.(bill);
       await this.idempotencyKeys.close(record._id, IDEMPOTENCY_STATUS.FAILED); // let them try again
       throw error;
     }
+
+    if (outcome.status === 'PENDING') {
+      await this.idempotencyKeys.complete(record._id, {
+        authorizationUrl: outcome.checkoutUrl,
+        accessCode: outcome.accessCode,
+        reference: outcome.reference,
+      });
+    } else {
+      // Paid already (wallet): the feature's own work now.
+      await this.idempotencyKeys.close(record._id, IDEMPOTENCY_STATUS.PAID);
+      const payment = await this.transactions.findPayment(outcome.reference);
+      if (payment) await handler.onPaid(payment);
+    }
+    return outcome;
   }
 
   // The open checkout for a repeat tap, or null (and the key closed) if it's
@@ -181,11 +214,14 @@ export class PaymentOrchestrator {
     if (event.kind !== 'charge.success') {
       return { ...base, outcome: WebhookOutcome.IGNORED, detail: `${event.event} needs no action` };
     }
+    const handler = this.handler(tx.paymentType);
     if (tx.status === TransactionStatus.SUCCESS) {
+      // A redelivery: the feature's work is safe to run again, and finishes
+      // it if the first delivery stopped after the ledger was written.
+      await handler.onPaid(tx);
       return { ...base, outcome: WebhookOutcome.IGNORED, detail: 'already confirmed', transactionIds: [tx._id] };
     }
 
-    const handler = this.handlers.get(tx.paymentType)!;
     const expected = Number(tx.metadata?.chargedAmount ?? tx.amount);
     const problem =
       tx.status !== TransactionStatus.PENDING
@@ -202,7 +238,7 @@ export class PaymentOrchestrator {
       const charged = event.amount ?? expected;
       if (await this.transactions.claimRefund(tx._id, 0, charged)) {
         try {
-          await this.strategies.get(tx.method ?? PaymentMethod.PROVIDER)!.refund(tx, charged, `Refund: ${problem}`);
+          await this.strategyFor(tx).refund(tx, charged, `Refund: ${problem}`);
         } catch (error) {
           await this.transactions.claimRefund(tx._id, charged, -charged);
           throw error;
@@ -217,7 +253,7 @@ export class PaymentOrchestrator {
 
     // The strategy that took the money writes the transaction + ledger; then
     // the feature does its own work.
-    const transactionIds = await this.strategies.get(tx.method ?? PaymentMethod.PROVIDER)!.confirm(tx, { fees: event.fees });
+    const transactionIds = await this.strategyFor(tx).confirm(tx, { fees: event.fees });
     await handler.onPaid(tx);
     await this.idempotencyKeys.closeByReference(tx.reference, IDEMPOTENCY_STATUS.PAID);
     return { ...base, outcome: WebhookOutcome.CREDITED, detail: `${tx.paymentType} ${tx.amount} credited`, transactionIds };
@@ -261,7 +297,7 @@ export class PaymentOrchestrator {
       const reference = `WALLET_REFUND_${topUp.reference}_${already}`;
       await this.wallets.debitWallet(wallet._id, amount, TransactionSource.WALLET_REFUND, reference, { topUp: topUp.reference, reason });
       try {
-        await this.strategies.get(topUp.method ?? PaymentMethod.PROVIDER)!.refund(topUp, amount, reason);
+        await this.strategyFor(topUp).refund(topUp, amount, reason);
       } catch (error) {
         // Put the money back exactly as it was.
         await this.wallets.creditWallet(wallet._id, amount, TransactionSource.WALLET_REFUND, `${reference}_REVERSED`, { topUp: topUp.reference });
@@ -283,5 +319,103 @@ export class PaymentOrchestrator {
     }
     this.logger.log(`Sent ${refunded} kobo of player ${userId}'s wallet back to their card(s): ${reason}`);
     return { refunded };
+  }
+
+  // ─── Checkouts that were never paid ─────────────────────────────────────
+  // A provider checkout still PENDING after its time is up. Asks the provider
+  // first: paid after all → confirmed as normal; otherwise closed as FAILED
+  // and whatever its bill set aside is given back. A charge that still
+  // arrives later is refunded in full by confirm() (it's no longer pending).
+  async expire(reference: string): Promise<'CONFIRMED' | 'EXPIRED' | 'SKIPPED'> {
+    const tx = await this.transactions.findPayment(reference);
+    if (!tx || tx.status !== TransactionStatus.PENDING || !tx.provider) return 'SKIPPED';
+    const provider = this.providers.find(tx.provider);
+    if (provider) {
+      try {
+        const { data, call } = await provider.verify(reference);
+        await this.transactions.recordApiCall(tx._id, call);
+        if (data.status === 'success') {
+          const result = await this.confirm({
+            provider: provider.name,
+            event: 'verify:success',
+            kind: 'charge.success',
+            reference,
+            amount: data.amount,
+            fees: data.fees,
+            raw: {},
+          });
+          return result.outcome === WebhookOutcome.CREDITED ? 'CONFIRMED' : 'EXPIRED';
+        }
+      } catch (error) {
+        // Can't tell whether it was paid: leave it for the next run.
+        this.logger.warn(`Could not verify ${reference} before expiring it: ${(error as Error).message}`);
+        return 'SKIPPED';
+      }
+    }
+    if (!(await this.transactions.failPending(tx._id, 'Checkout expired unpaid'))) return 'SKIPPED';
+    await this.handler(tx.paymentType!).releaseBill?.({ base: tx.amount, metadata: tx.metadata });
+    await this.idempotencyKeys.closeByReference(reference, IDEMPOTENCY_STATUS.EXPIRED);
+    return 'EXPIRED';
+  }
+
+  // ─── Refunding a confirmed payment ──────────────────────────────────────
+  // CLAIMED → REVERSED (payee and i-One give back, in the ledger) → SENT
+  // (the payer has it: card refund asked of the provider, or wallet credited).
+  // Each step is idempotent and recorded on the payment, so a crash or a
+  // provider error is finished later by continueRefunds(), never doubled.
+  // Returns false if the payment was already being refunded.
+  async refundPayment(reference: string, parts: RefundParts, reason: string): Promise<boolean> {
+    const tx = await this.transactions.findPayment(reference);
+    if (!tx) throw new Error(`No payment ${reference}`);
+    const total = parts.entry + parts.commission;
+    if (parts.entry > tx.amount || parts.commission > Number(tx.metadata?.commission ?? 0) || total <= 0) {
+      throw new Error(`Refund of ${reference} is more than was paid`);
+    }
+    const claimed = await this.transactions.claimPaymentRefund(tx._id, {
+      state: PaymentRefundState.CLAIMED,
+      entry: parts.entry,
+      commission: parts.commission,
+      total,
+      reason,
+      claimedAt: new Date(),
+      attempts: 0,
+    });
+    if (!claimed) return false;
+    const fresh = await this.transactions.findPayment(reference);
+    await this.advanceRefund(fresh!);
+    return true;
+  }
+
+  // Finishes refunds that stopped part-way (job). Returns how many were moved on.
+  async continueRefunds(limit = 50): Promise<number> {
+    const stuck = await this.transactions.findUnfinishedRefunds(new Date(Date.now() - REFUND_STUCK_MS), limit);
+    let moved = 0;
+    for (const tx of stuck) {
+      try {
+        await this.advanceRefund(tx);
+        moved++;
+      } catch (error) {
+        this.logger.error(`Refund of ${tx.reference} still not finished: ${(error as Error).message}`);
+      }
+    }
+    return moved;
+  }
+
+  private async advanceRefund(tx: Transaction): Promise<void> {
+    const refund = tx.refund;
+    if (!refund) return;
+    const strategy = this.strategyFor(tx);
+    try {
+      if (refund.state === PaymentRefundState.CLAIMED) {
+        await strategy.reverseLedger(tx, { entry: refund.entry, commission: refund.commission });
+        await this.transactions.setRefundState(tx._id, PaymentRefundState.CLAIMED, PaymentRefundState.REVERSED);
+      }
+      await strategy.sendBack(tx, refund.total, refund.reason);
+      await this.transactions.setRefundState(tx._id, PaymentRefundState.REVERSED, PaymentRefundState.SENT, { sentAt: new Date() });
+      this.logger.log(`Refunded ${refund.total} kobo of ${tx.reference} (${refund.reason})`);
+    } catch (error) {
+      await this.transactions.recordRefundFailure(tx._id, (error as Error).message);
+      throw error;
+    }
   }
 }

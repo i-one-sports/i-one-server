@@ -83,6 +83,11 @@ export class SettingsService {
     return updated;
   }
 
+  async getOrganiserMinWithdrawal(): Promise<number> {
+    const settings = await this.getSettings();
+    return settings.organiserMinWithdrawal ?? 100000;
+  }
+
   async getMinContributionAmount(): Promise<number> {
     const settings = await this.getSettings();
     return settings.minContributionAmount ?? 50000;

@@ -2312,7 +2312,7 @@ How many sessions this person has refereed: distinct sessions with a finished ma
 
 An organiser (any player) runs a tournament across one or more listed pitches, over **one or more days** (not necessarily consecutive). The organiser picks the format and pitches, each pitch owner approves the booking, then entries open.
 
-**What money the app handles.** Only the **team entry fee** (registration and payment arrive in the next release). **Pitch hire and prizes are display-only**: each owner sets a tournament price per hour on their pitch, the app shows the total, and the organiser pays the owner directly. Prizes are whatever the organiser promises, handed out offline.
+**What money the app handles.** Only the **team entry fee**: each team pays it as a pool (any teammate pays any part, from their wallet or by card). It is credited to the organiser **held** until they confirm teams, then it's theirs to spend or withdraw. See [Team entries](#team-entries). **Pitch hire and prizes are display-only**: each owner sets a tournament price per hour on their pitch, the app shows the total, and the organiser pays the owner directly. Prizes are whatever the organiser promises, handed out offline.
 
 All amounts are kobo. All times in requests are **Lagos wall clock**; responses also give each day as UTC instants.
 
@@ -2328,7 +2328,8 @@ any state before LIVE ──organiser cancels──▶ CANCELLED
 
 - A submit where every pitch is the organiser's own goes straight to `OPEN` (nothing to approve).
 - From submit until the tournament ends, its pitches are **held** for every tournament day: sessions can't be booked into those windows (`409`) and vice versa. A `DRAFT` or `CANCELLED` tournament holds nothing.
-- `AWAITING_DECISION`, `TEAMS_LOCKED`, `SCHEDULED`, `LIVE` and `COMPLETED` are reached in later releases.
+- Entries close at `entry.closesAt` (or earlier with `POST /tournaments/:id/close-entries` once every spot has a ready team). Teams that aren't ready are dropped and refunded. Every spot ready → `TEAMS_LOCKED`; fewer → `AWAITING_DECISION`: the organiser has 24 h to extend (`POST /tournaments/:id/extend`, back to `OPEN`) or cancel; no answer → cancelled and refunded automatically.
+- `SCHEDULED`, `LIVE` and `COMPLETED` are reached in later releases.
 - Who can see it: a `DRAFT` only its organiser; `PENDING_PITCH_APPROVAL` the organiser and the owners asked; everything else everyone, guests included.
 
 ### Formats
@@ -2383,13 +2384,19 @@ any state before LIVE ──organiser cancels──▶ CANCELLED
   "teamsRegistered": 0,
   "spotsLeft": 8,
   "decisionDeadline": null,
-  "cancelledReason": null
+  "cancelledReason": null,
+  "fundsReleased": false,
+  "teams": [
+    { "_id": "…", "name": "Lions", "status": "READY", "players": 3, "minPlayers": 2, "maxPlayers": 3, "pool": { "target": 600000, "paid": 600000 } }
+  ]
 }
 ```
 
 - `hireTotal` = Σ over days of (window hours × `hirePerHour`), fixed at submit; `null` when the owner has no price. `pitchHireTotal` adds up the known ones, leaving out declined pitches. `pitchHireComplete` is `false` when any pitch has no price, so T04 can say "plus pitches without a price". All display only; the app never charges them.
 - `pitches[].status`: `PENDING` (waiting for the owner), `APPROVED`, `DECLINED`.
 - Signed-in `GET /tournaments/:id` adds `organizer` (public fields, `null` if their account was deleted) and `isOrganiser`.
+- `teams`: the teams still in, in registration order — names, player counts and how much of the fee is paid, no people. On `GET /tournaments/:id` and every stream event; **not** on lists (`GET /tournaments`, `/mine`).
+- `fundsReleased`: the organiser confirmed teams and the entry money was released to them.
 
 ---
 
@@ -2485,7 +2492,13 @@ T04 "Send for approval". Organiser only, `DRAFT` only. This step:
 ```json
 { "reason": "optional" }
 ```
-Organiser only, any state before `LIVE`. Releases every hold and tells the owners (`TOURNAMENT_CANCELLED`). While no team has registered (this release) nothing needs refunding. `400` if already cancelled or completed.
+Organiser only, any state before `LIVE`. Releases every hold and tells the owners (`TOURNAMENT_CANCELLED`). Every team still in is refunded in full: **entry + i-One's commission**, back the way each player paid (wallet instantly, card in 3–10 working days); the card processing fee isn't refundable. Players get a `TOURNAMENT_ENTRY_UPDATE` notification. `400` if already cancelled or completed.
+
+**After teams were confirmed** (`fundsReleased: true`) the released money has to come back first. If the organiser's wallet no longer holds all of it (they withdrew or spent some), nothing changes and they get:
+
+**`402`** `{ "message": "Every team gets its entry fee back. Top up ₦5,000 to your wallet, then cancel again.", "details": { "code": "TOP_UP_TO_CANCEL", "shortfall": 500000 } }`
+
+They top up (`POST /wallet/fund`) and cancel again.
 
 ### GET /tournaments
 Guest-readable. Tournaments that are `OPEN` or later, soonest first.
@@ -2517,11 +2530,102 @@ Guest-readable; same visibility as `GET /tournaments/:id`. It sends `{"type":"co
 | `status.changed` | every status move (submitted, opened, back to draft, cancelled …) |
 | `pitch.updated` | an owner approved while others are still pending |
 | `details.updated` | name / description / prize edited after submit |
-| `registration.updated`, `pool.updated`, `team.confirmed`, `fixtures.published`, `match.updated`, `standings.updated`, `bracket.updated`, `schedule.shifted`, `awards.updated` | later releases |
+| `registration.updated` | a team registered, someone joined / left, a team withdrew or was dropped |
+| `pool.updated` | a payment toward a team's fee (or a card checkout expired) |
+| `team.confirmed` | a team became ready (fee paid, enough players) |
+| `details.updated` | also: the organiser confirmed teams (`fundsReleased` flips) |
+| `fixtures.published`, `match.updated`, `standings.updated`, `bracket.updated`, `schedule.shifted`, `awards.updated` | later releases |
 
 - Every event carries the **whole** snapshot. Replace what's on screen; never merge.
 - If you can't watch it (not found or not visible to you) or the stream is full, the response is still `200 text/event-stream`, with a single `event: error` (e.g. `Tournament not found`) and then the stream closes.
 - Guests share a cap of 1,000 connections across tournaments; each tournament allows 500.
+
+---
+
+### Team entries
+
+A captain registers a team (taking one of the `teamCount` spots) and shares its **code**; teammates join with it. Each team pays the entry fee as a **pool**: any teammate pays any part of it, from their **wallet** or by **card**, until it's covered. A team is **ready** when the fee is fully paid **and** it has at least `playersPerSide` players (at most `squadSize`). A player can be in only one team per tournament.
+
+**What a share costs** (entry ₦6,000 per team, a ₦2,000 share, 15% commission):
+
+| | From wallet | By card |
+|---|---|---|
+| Toward the team's fee | ₦2,000 | ₦2,000 |
+| i-One commission | ₦300 | ₦300 |
+| Processing fee | — | ₦44.55 |
+| **Player pays** | **₦2,300** | **₦2,344.55** |
+
+The ₦2,000 goes to the organiser **held**: shown in their wallet as `heldBalance`, not spendable or withdrawable until they confirm teams.
+
+**Refunds** (back the way it was paid — wallet instantly, card in 3–10 working days; card processing fees are never refunded):
+
+| What happened | Back to the player for a ₦2,000 share |
+|---|---|
+| Tournament cancelled (by the organiser or automatically), or the team wasn't ready when entries closed | ₦2,300 (entry + commission) |
+| The captain withdrew the team | ₦2,000 (entry only) |
+| A card payment arrived after the team left / its checkout expired | everything charged |
+
+A player who leaves a team doesn't get their share back: it stays in the team's pool.
+
+#### POST /tournaments/:id/teams
+`{ "name": "Lions" }` → **`201`** my team (see `GET …/teams/mine`). The caller is the captain.
+- `400 ENTRIES_CLOSED` · `409 TOURNAMENT_FULL` (every spot taken — two captains racing for the last spot: one wins) · `409 ALREADY_IN_TEAM`.
+
+#### POST /tournaments/:id/teams/join
+`{ "code": "K7PQ2M" }` (any case) → **`201`** my team.
+- `404` wrong code · `409 TEAM_FULL` (already `squadSize` players) · `409 ALREADY_IN_TEAM` · `400 ENTRIES_CLOSED`. Joining a team you're already in returns it.
+
+#### GET /tournaments/:id/teams
+Guest-readable. `[{ "_id", "name", "status", "players", "minPlayers", "maxPlayers", "pool": { "target", "paid" } }]` — no people.
+
+#### GET /tournaments/:id/teams/mine
+```json
+{
+  "_id": "…", "name": "Lions", "status": "FORMING", "players": 3, "minPlayers": 2, "maxPlayers": 3,
+  "pool": { "target": 600000, "paid": 400000 },
+  "code": "K7PQ2M", "isCaptain": true,
+  "left": 200000,
+  "inProgress": 0,
+  "squad": [
+    { "_id": "…", "firstName": "Ada", "lastName": "…", "nickname": "…", "avatar": "…", "position": "MF", "isCaptain": true, "paid": 200000 }
+  ]
+}
+```
+`left` = still to pay; `inProgress` = in card checkouts right now (others can't pay that part until it's paid or expires after 15 min). `404` if you're not in a team.
+
+#### DELETE /tournaments/:id/teams/:teamId/players/:userId
+Leave (your own id) or, as captain, remove a player. Before entries close. The captain can't leave (`400 CAPTAIN_CANNOT_LEAVE`) — they withdraw the team.
+
+#### DELETE /tournaments/:id/teams/:teamId
+Captain only, before entries close. The team's spot frees up; every payment gets its **entry** back (commission kept). → `200 { "withdrawn": true }`.
+
+#### GET /tournaments/:id/teams/:teamId/pay/quote?amount=200000
+Team members only. `amount` defaults to what's left (and is capped at it).
+```json
+{
+  "left": 200000,
+  "wallet": { "amount": 200000, "commission": 30000, "processingFee": 0, "total": 230000 },
+  "card":   { "amount": 200000, "commission": 30000, "processingFee": 4455, "total": 234455 }
+}
+```
+`wallet`/`card` are `null` when nothing is left.
+
+#### POST /tournaments/:id/teams/:teamId/pay
+`{ "method": "WALLET" | "PROVIDER", "amount": 200000 }` — `amount` (kobo toward the fee) defaults to what's left.
+
+- **Wallet** → **`201`** `{ "status": "PAID", "reference", "quote": { … } }`, done at once.
+- **Card** → **`201`** `{ "status": "PENDING", "reference", "checkoutUrl", "accessCode", "quote": { … } }`. Open `checkoutUrl`; the payment counts when Paystack confirms it (the stream sends `pool.updated` / `team.confirmed`). A double tap returns the same checkout. Unpaid checkouts expire after 15 minutes and their share is freed.
+
+Errors: `402 INSUFFICIENT_BALANCE` `{ shortfall }` (wallet short — top up or pay by card; nothing is taken) · `409 MORE_THAN_LEFT` `{ left }` · `409 POOL_COVERED` (paid, or the rest is in a teammate's checkout) · `409 CHECKOUT_IN_PROGRESS` · `400 CONTRIBUTION_TOO_SMALL` (under ₦100 unless that's all that's left) · `400 ENTRIES_CLOSED` · `400 NOTHING_TO_PAY` (free tournament) · `403` not in the team.
+
+#### POST /tournaments/:id/close-entries
+Organiser. Every spot has a ready team → `TEAMS_LOCKED` now instead of waiting for `closesAt`. `400 TEAMS_NOT_READY` otherwise.
+
+#### POST /tournaments/:id/extend
+Organiser, `AWAITING_DECISION` only. `{ "closesAt": "2026-11-20T09:00:00.000Z" }` — in the future and at least 2 hours before the first match → back to `OPEN`.
+
+#### POST /tournaments/:id/teams/confirm
+Organiser, `TEAMS_LOCKED`, once. Releases the held entry money to them → **`201`** `{ "released": 4800000 }`. Their wallet: `heldBalance` → `balance`, and it becomes `withdrawable`. `409` if already confirmed.
 
 ---
 
@@ -3014,8 +3118,11 @@ The signed-in user's balance (any signed-in user; wallet created on first call).
 
 **Success Response** `200 OK`:
 ```json
-{ "balance": 1000000, "currency": "NGN", "kind": "PLAYER" }
+{ "balance": 1000000, "heldBalance": 0, "withdrawable": 0, "currency": "NGN", "kind": "PLAYER" }
 ```
+- `balance`: spendable.
+- `heldBalance`: tournament entry fees credited to an organiser but not released yet (released when they confirm teams).
+- `withdrawable`: owners — their balance; anyone else — released tournament earnings not yet withdrawn (never money they topped up).
 
 ---
 
@@ -3222,10 +3329,13 @@ Server-Sent Events stream of a POOL session's live paid / remaining.
 
 ---
 
+### Who can withdraw
+**Pitch owners** (their balance, as before) and **tournament organisers** who have entry fees (held or released). Organisers only ever withdraw **released earnings** — `withdrawable` on `GET /wallet/balance` — never money they topped up; minimum ₦1,000 (setting), no daily cap. Everyone else gets `403` on the bank-account and withdraw routes.
+
 ### POST /wallet/bank-accounts
 Add a bank account for withdrawals. Account is verified via Paystack before saving.
 
-**Auth required**: Yes (JWT cookie + `IsOwnerGuard`)
+**Auth required**: Yes (JWT cookie; owner, or organiser with entry fees)
 
 **Request Body**:
 ```json
@@ -3241,9 +3351,9 @@ Add a bank account for withdrawals. Account is verified via Paystack before savi
 ---
 
 ### GET /wallet/bank-accounts
-Get all active bank accounts for the authenticated owner.
+Get all active bank accounts for the authenticated user.
 
-**Auth required**: Yes (JWT cookie + `IsOwnerGuard`)
+**Auth required**: Yes (JWT cookie; owner, or organiser with entry fees)
 
 **Success Response** `200 OK`: Array of bank account documents.
 
@@ -3252,7 +3362,7 @@ Get all active bank accounts for the authenticated owner.
 ### PATCH /wallet/bank-accounts/:bankAccountId/default
 Set a bank account as the default for withdrawals.
 
-**Auth required**: Yes (JWT cookie + `IsOwnerGuard`)
+**Auth required**: Yes (JWT cookie; owner, or organiser with entry fees)
 
 **Path Parameters**:
 - `bankAccountId` — bank account ID
@@ -3264,7 +3374,7 @@ Set a bank account as the default for withdrawals.
 ### DELETE /wallet/bank-accounts/:bankAccountId
 Soft-delete a bank account.
 
-**Auth required**: Yes (JWT cookie + `IsOwnerGuard`)
+**Auth required**: Yes (JWT cookie; owner, or organiser with entry fees)
 
 **Path Parameters**:
 - `bankAccountId` — bank account ID
@@ -3276,7 +3386,7 @@ Soft-delete a bank account.
 ### POST /wallet/withdraw
 Withdraw funds to a bank account.
 
-**Auth required**: Yes (JWT cookie + `IsOwnerGuard`)
+**Auth required**: Yes (JWT cookie; owner, or organiser with entry fees)
 
 **Request Body**:
 ```json
@@ -3289,12 +3399,15 @@ Withdraw funds to a bank account.
 
 **Field Notes**:
 - `bankAccountId`: optional — if omitted, uses the default bank account
-- Amount must be ≤ wallet balance
+- Owners: amount must be ≤ wallet balance
+- Organisers: amount ≥ ₦1,000 and ≤ `withdrawable`
 
 **Success Response** `201 Created**: Transfer initiation result from Paystack.
 
 **Error Responses**:
-- `400` — insufficient balance
+- `400` — insufficient balance (owners)
+- `400 WITHDRAWAL_TOO_SMALL` `{ min }` / `400 MORE_THAN_WITHDRAWABLE` `{ available }` (organisers)
+- `403` — not an owner or organiser with entry fees
 - `404` — no default bank account found
 
 ---
@@ -4166,7 +4279,9 @@ Everything about a payment is stored, with secrets removed. Nothing here needs t
 **On the transaction** (`transactions`, payments made through the orchestrator):
 - `paymentType`, `method` (`PROVIDER` / `WALLET`), `provider` (`paystack`): what it was for, how, and who took the money.
 - `apiCalls`: every call we made to the provider for this payment (`initialize`, `verify`, `refund`…), each with `request`, `response`, `error`, `httpStatus`, `at`, `durationMs`. The last 20 are kept. `apiRequest` / `apiResponse` show the latest call.
-- `metadata`: `chargedAmount`, `processingFee`, `commission`, `failureReason`, `refundedAmount`.
+- `metadata`: `chargedAmount`, `processingFee`, `commission`, `failureReason`, `refundedAmount`; tournament entries also `tournamentId`, `teamId`, `payerWalletId` (wallet payments), `poolAppliedAt`.
+- `bucket: "HELD"`, `holdKey` (`tournament:<id>`): money credited to an organiser but not released. `HELD_RELEASED_<tournamentId>` is the release; `HELD_RETURNED_<tournamentId>` takes it back to held when a tournament is cancelled after release.
+- `refund`: a confirmed payment being refunded — `state` (`CLAIMED` → `REVERSED`, the payee's and i-One's shares taken back, → `SENT`, the payer has it), `entry`, `commission`, `total`, `reason`, `attempts`, `lastError`. Anything stuck before `SENT` is retried every minute. The ledger rows are `REFUND_<reference>`, `COMMISSION_REVERSAL_<reference>` and, for wallet payments, `REFUND_TO_WALLET_<reference>`.
 
 **On the webhook** (`webhookevents`, every delivery):
 - `payload`: what the provider sent, with secrets removed.
@@ -4445,7 +4560,10 @@ interface Set {
 interface Wallet {
   _id: string;
   userId: string;
-  balance: number;
+  kind: 'OWNER' | 'PLAYER' | 'PLATFORM';
+  balance: number;            // spendable, kobo
+  heldBalance: number;        // credited, not released yet (tournament entry fees)
+  earningsAvailable: number;  // released earnings not withdrawn (organisers withdraw ≤ min(this, balance))
   status: 'ACTIVE' | 'SUSPENDED' | 'CLOSED';
   currency: string;           // 'NGN'
   createdAt: string;
@@ -4464,7 +4582,10 @@ interface Transaction {
   balanceBefore: number;
   balanceAfter: number;
   status: 'PENDING' | 'SUCCESS' | 'FAILED' | 'REVERSED';
-  source: 'SESSION_PAYMENT' | 'TOURNAMENT_REGISTRATION' | 'WALLET_FUNDING' | 'ADMIN_FUNDING' | 'WITHDRAWAL' | 'TRANSFER' | 'REFUND';
+  source: 'SESSION_PAYMENT' | 'TOURNAMENT_REGISTRATION' | 'WALLET_FUNDING' | 'ADMIN_FUNDING' | 'WITHDRAWAL' | 'TRANSFER' | 'REFUND'
+    | 'MONTHLY_PASS' | 'WALLET_REFUND' | 'TOURNAMENT_ENTRY' | 'TOURNAMENT_REFUND' | 'HELD_RELEASED' | 'HELD_RETURNED'
+    | 'PLATFORM_COMMISSION' | 'COMMISSION_REVERSAL' | 'PROCESSING_FEE_COLLECTED' | 'PAYSTACK_FEE';
+  bucket?: 'HELD';            // moved held money (absent = balance)
   reference: string;
   paystackReference?: string;
   description: string;

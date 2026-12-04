@@ -5,6 +5,8 @@ import { LocationRepository } from 'src/locations/locations.repository';
 import { SessionRepository } from 'src/sessions/sessions.repository';
 import { UserRepository } from 'src/users/users.repository';
 import { NotificationsModule } from 'src/notifications/notifications.module';
+import { BillingModule } from 'src/billing/billing.module';
+import { SettingsModule } from 'src/settings/settings.module';
 import { TeamRepository } from './teams.repository';
 import { TournamentRepository } from './tournaments.repository';
 import { TournamentsService } from './tournaments.service';
@@ -12,10 +14,18 @@ import { TournamentStateService } from './tournament-state.service';
 import { TournamentEventService } from './tournament-event.service';
 import { TournamentsController } from './tournaments.controller';
 import { PitchOwnerBookingsController } from './pitch-owner-bookings.controller';
+import { TeamsController } from './teams.controller';
+import { TournamentAnnouncer } from './tournament-announcer';
+import { TournamentEntryHandler } from './tournament-entry.handler';
+import { TournamentEntriesService } from './tournament-entries.service';
+import { TournamentTeamsService } from './tournament-teams.service';
+import { TournamentEntryJobsService } from './tournament-entry-jobs.service';
 
 @Module({
   imports: [
     NotificationsModule,
+    BillingModule,
+    SettingsModule,
     MongooseModule.forFeature([
       { name: Tournament.name, schema: TournamentSchema },
       { name: Team.name, schema: TeamSchema },
@@ -24,7 +34,7 @@ import { PitchOwnerBookingsController } from './pitch-owner-bookings.controller'
       { name: User.name, schema: UserSchema },
     ]),
   ],
-  controllers: [TournamentsController, PitchOwnerBookingsController],
+  controllers: [TournamentsController, PitchOwnerBookingsController, TeamsController],
   providers: [
     TournamentRepository,
     TeamRepository,
@@ -34,6 +44,11 @@ import { PitchOwnerBookingsController } from './pitch-owner-bookings.controller'
     TournamentsService,
     TournamentStateService,
     TournamentEventService,
+    TournamentAnnouncer,
+    TournamentEntryHandler,
+    TournamentEntriesService,
+    TournamentTeamsService,
+    TournamentEntryJobsService,
   ],
   exports: [TournamentsService, TournamentStateService],
 })

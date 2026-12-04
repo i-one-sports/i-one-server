@@ -44,6 +44,8 @@ import { PaystackService } from '@app/common/providers/paystack.service';
 import { PaystackProvider } from './payments/providers/paystack.provider';
 import { PaymentProviders } from './payments/providers/payment-providers';
 import { ProviderPaymentStrategy } from './payments/strategies/provider-payment.strategy';
+import { WalletPaymentStrategy } from './payments/strategies/wallet-payment.strategy';
+import { WalletPostingService } from './services/wallet-posting.service';
 import { WalletTopUpHandler } from './payments/handlers/wallet-topup.handler';
 import { PaymentOrchestrator } from './payments/payment.orchestrator';
 import { BILL_HANDLERS, BILL_PAYMENT_STRATEGIES, BillHandler, BillPaymentStrategy } from './payments/payment.types';
@@ -100,13 +102,16 @@ import { SetsModule } from '../sets/sets.module';
     // ─── Payments: provider interface, strategies, handlers, orchestrator ───
     PaystackProvider,
     PaymentProviders,
+    WalletPostingService,
     ProviderPaymentStrategy,
+    WalletPaymentStrategy,
     WalletTopUpHandler,
-    // The orchestrator's two lookup tables: add a bill payment strategy / bill handler here.
+    // The orchestrator's two lookup tables: add a bill payment strategy / bill
+    // handler here (handlers in other modules call orchestrator.registerHandler).
     {
       provide: BILL_PAYMENT_STRATEGIES,
       useFactory: (...strategies: BillPaymentStrategy[]) => strategies,
-      inject: [ProviderPaymentStrategy],
+      inject: [ProviderPaymentStrategy, WalletPaymentStrategy],
     },
     {
       provide: BILL_HANDLERS,
@@ -118,6 +123,9 @@ import { SetsModule } from '../sets/sets.module';
   exports: [
     PaymentOrchestrator,
     WalletService,
+    WalletPostingService,
+    PlatformPostingService,
+    TransactionRepository,
     SessionPaymentService,
     SessionPaymentEventService,
     WithdrawalService,

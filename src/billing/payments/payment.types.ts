@@ -1,5 +1,6 @@
 import { Types } from 'mongoose';
 import { PaymentMethod, PaymentType, Transaction, TransactionSource } from '@app/common';
+import { ClientSession } from 'mongoose';
 
 // Controller → PaymentOrchestrator (picks) → BillPaymentStrategy (pays the
 // bill, writes the transaction + ledger) → PaymentProvider (provider strategy
@@ -30,6 +31,18 @@ export interface Bill {
   source: TransactionSource; // ledger source of the payee's credit
   description: string;
   metadata?: Record<string, string>;
+  // Credit the payee's HELD money under this key instead of their balance
+  // (e.g. `tournament:<id>`: the organiser can't spend or withdraw it until
+  // teams are confirmed).
+  hold?: { key: string };
+}
+
+// How much of a confirmed payment goes back. `entry` comes out of the payee's
+// wallet (held money if it was held), `commission` out of i-One's; the payer
+// gets entry + commission (the processing fee is never refunded).
+export interface RefundParts {
+  entry: number;
+  commission: number;
 }
 
 export type PaymentOutcome =
@@ -64,8 +77,15 @@ export interface BillPaymentStrategy {
   // (redelivered webhooks): every entry's reference derives from the payment's.
   // Returns the ledger rows it created or completed.
   confirm(payment: Transaction, received: { fees?: number }): Promise<Types.ObjectId[]>;
-  // Sends `amount` (omitted = all) of a payment back the way it came.
+  // Sends `amount` (omitted = all) of a payment back the way it came. Money
+  // only — no ledger (for charges that were never credited, and top-ups).
   refund(payment: Transaction, amount: number | undefined, reason: string): Promise<void>;
+  // Undoes a confirmed payment: takes `parts` back from the payee and i-One
+  // in the ledger, then gives the payer entry + commission back the way they
+  // paid. Each step is idempotent; the orchestrator tracks progress on the
+  // payment (Transaction.refund) and retries what's left.
+  reverseLedger(payment: Transaction, parts: RefundParts, tx?: ClientSession): Promise<void>;
+  sendBack(payment: Transaction, total: number, reason: string): Promise<void>;
 }
 
 // WHAT a bill is for. One per PaymentType. Builds the bill and does the
@@ -83,6 +103,10 @@ export interface BillHandler {
   // After the strategy confirmed it: the feature's own work (mark an entry
   // paid, activate a pass…). Safe to run twice.
   onPaid(payment: Transaction): Promise<void>;
+  // Gives back whatever bill() set aside (e.g. a pool reservation) when the
+  // bill will never be paid: paying it failed to start, or the checkout
+  // expired unpaid. Gets the bill's base and metadata (also on the payment).
+  releaseBill?(bill: { base: number; metadata?: Record<string, unknown> }): Promise<void>;
 }
 
 // Injection tokens: each handler/strategy registers itself under its key.
