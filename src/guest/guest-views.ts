@@ -40,7 +40,8 @@ export interface GuestPitch {
   pricingOption: string | null;
   pricePerHour: number | null; // kobo
   paymentPerPersonMonthly: number | null; // kobo
-  tournamentFee: number | null; // kobo
+  tournamentHirePerHour: number | null; // kobo, display only
+  city: string | null;
   friendly: boolean;
   tournament: boolean;
 }
@@ -62,7 +63,8 @@ export function toGuestPitch(pitch: unknown): GuestPitch {
     pricingOption: str(get(pitch, 'pricingOption')),
     pricePerHour: num(get(pitch, 'pricePerHour')),
     paymentPerPersonMonthly: num(get(pitch, 'paymentPerPersonMonthly')),
-    tournamentFee: num(get(pitch, 'tournamentFee')),
+    tournamentHirePerHour: num(get(pitch, 'tournamentHirePerHour')),
+    city: str(get(pitch, 'city')),
     friendly: bool(get(pitch, 'friendly')),
     tournament: bool(get(pitch, 'tournament')),
   };
@@ -191,84 +193,8 @@ export function toGuestMatch(match: unknown): GuestMatch {
   };
 }
 
-// ─── Tournaments ────────────────────────────────────────────────────────────
-
-export interface GuestTeamSlot {
-  teamId: string | null;
-  name: string | null;
-  logo: string | null;
-}
-
-const slot = (value: unknown): GuestTeamSlot | null =>
-  isObj(value)
-    ? { teamId: idOf(get(value, 'teamId')), name: str(get(value, 'name')), logo: str(get(value, 'logo')) }
-    : null;
-
-const scheduled = (value: unknown) => ({
-  matchIndex: num(get(value, 'matchIndex')),
-  round: num(get(value, 'round')),
-  home: slot(get(value, 'home')),
-  away: slot(get(value, 'away')),
-  homeScore: num(get(value, 'homeScore')),
-  awayScore: num(get(value, 'awayScore')),
-  completed: bool(get(value, 'completed')),
-  scheduledTime: date(get(value, 'scheduledTime')),
-});
-
-const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
-
-export function toGuestTournament(tournament: unknown) {
-  const teams = get(tournament, 'registeredTeams');
-  return {
-    _id: idOf(get(tournament, '_id')),
-    name: str(get(tournament, 'name')),
-    description: str(get(tournament, 'description')),
-    location: pitchRef(get(tournament, 'location')),
-    status: str(get(tournament, 'status')),
-    type: str(get(tournament, 'type')),
-    prizeMoney: num(get(tournament, 'prizeMoney')),
-    registrationFee: num(get(tournament, 'registrationFee')),
-    minutesPerMatch: num(get(tournament, 'minutesPerMatch')),
-    playersPerTeam: num(get(tournament, 'playersPerTeam')),
-    maxTeams: num(get(tournament, 'maxTeams')),
-    pitches: strings(get(tournament, 'pitches')),
-    teamPrizes: strings(get(tournament, 'teamPrizes')),
-    playerPrizes: strings(get(tournament, 'playerPrizes')),
-    rules: strings(get(tournament, 'rules')),
-    registrationDeadline: date(get(tournament, 'registrationDeadline')),
-    startDate: date(get(tournament, 'startDate')),
-    endDate: date(get(tournament, 'endDate')),
-    teamCount: count(teams),
-    // Team names and logos only (no captain, no join code).
-    teams: list(teams)
-      .filter((team) => isPopulated(team, 'name'))
-      .map((team) => ({ _id: idOf(get(team, '_id')), name: str(get(team, 'name')), logo: str(get(team, 'logo')) })),
-    bracket: list(get(tournament, 'bracket')).map((match) => ({
-      ...scheduled(match),
-      roundName: str(get(match, 'roundName')),
-      winner: slot(get(match, 'winner')),
-      nextMatchIndex: num(get(match, 'nextMatchIndex')),
-      nextMatchSlot: str(get(match, 'nextMatchSlot')),
-    })),
-    fixtures: list(get(tournament, 'fixtures')).map(scheduled),
-    standings: list(get(tournament, 'standings')).map((row) => ({
-      ...slot(row),
-      played: num(get(row, 'played')),
-      wins: num(get(row, 'wins')),
-      draws: num(get(row, 'draws')),
-      losses: num(get(row, 'losses')),
-      goalsFor: num(get(row, 'goalsFor')),
-      goalsAgainst: num(get(row, 'goalsAgainst')),
-      goalDifference: num(get(row, 'goalDifference')),
-      points: num(get(row, 'points')),
-    })),
-    totalFixtures: num(get(tournament, 'totalFixtures')),
-    completedFixtures: num(get(tournament, 'completedFixtures')),
-    winner: slot(get(tournament, 'winner')),
-  };
-}
-
-export type GuestTournament = ReturnType<typeof toGuestTournament>;
+// Tournaments: guests get TournamentSnapshot (src/tournaments/tournament-snapshot.ts),
+// which carries no people by design.
 
 // ─── Live-score stream events ───────────────────────────────────────────────
 

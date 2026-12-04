@@ -33,7 +33,6 @@ describe('WebhookService', () => {
       paystackService as any,
       {} as any,
       sessionPaymentService as any,
-      {} as any,
       webhookEventRepository as any,
       {} as any,
       {} as any,

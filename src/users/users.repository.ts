@@ -28,6 +28,17 @@ export class UserRepository extends AbstractRepository<User> {
     return this.findRaw().find({ _id: { $in: ids } }).select('firstName lastName nickname avatar position').lean();
   }
 
+  // Email and first name for notifying these users; deleted accounts are left out.
+  async contactsOf(ids: Types.ObjectId[]): Promise<Map<string, { email?: string; firstName?: string }>> {
+    if (!ids.length) return new Map();
+    const users = await this.model
+      .find({ _id: { $in: ids }, deletedAt: null })
+      .select('email firstName')
+      .lean<Array<{ _id: Types.ObjectId; email?: string; firstName?: string }>>()
+      .exec();
+    return new Map(users.map((u) => [u._id.toString(), { email: u.email, firstName: u.firstName }]));
+  }
+
   async positionsOf(ids: any[]): Promise<Map<string, string>> {
     const users = await this.findRaw().find({ _id: { $in: ids } }).select('position').lean();
     return new Map(users.map((u: any) => [u._id.toString(), u.position]));

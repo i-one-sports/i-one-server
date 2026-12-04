@@ -83,7 +83,21 @@ describe('MatchStatsService', () => {
       expect(by(rows, ada)).toMatchObject({ result: MATCH_OUTCOME.LOST });
     });
 
-    it('clean sheets go to defenders only, and the position is frozen on the row', async () => {
+    it('a goalkeeper keeps a clean sheet like a defender', async () => {
+      userRepository.positionsOf.mockResolvedValueOnce(
+        new Map([
+          [ada.toString(), 'GK'],
+          [bayo.toString(), 'FW'],
+          [chidi.toString(), 'DF'],
+          [dayo.toString(), 'DF'],
+        ]),
+      );
+      const rows = await service.buildRows(finished({ teamOneScore: 1, teamTwoScore: 0, goalScorers: [] }));
+      expect(by(rows, ada)).toMatchObject({ position: 'GK', conceded: 0, cleanSheet: true });
+      expect(by(rows, bayo)).toMatchObject({ position: 'FW', conceded: 0, cleanSheet: false });
+    });
+
+    it('clean sheets go to keepers and defenders only, and the position is frozen on the row', async () => {
       const rows = await service.buildRows(finished({ teamOneScore: 1, teamTwoScore: 0, goalScorers: [] }));
 
       // teamOne (ada ST, bayo MF) kept a clean sheet; teamTwo (chidi DF, dayo DF) conceded 1.

@@ -11,7 +11,6 @@ import { UsersService } from 'src/users/users.service';
 import { TournamentsController } from 'src/tournaments/tournaments.controller';
 import { TournamentsService } from 'src/tournaments/tournaments.service';
 import { TournamentEventService } from 'src/tournaments/tournament-event.service';
-import { TournamentPaymentService } from 'src/billing/services/tournament-payment.service';
 import { SessionsController } from 'src/sessions/sessions.controller';
 import { SessionsService } from 'src/sessions/sessions.service';
 import { SessionPaymentService } from 'src/billing/services/session-payment.service';
@@ -26,7 +25,7 @@ const SECRET = 'test-secret';
 
 const person = () => ({ _id: new Types.ObjectId(), firstName: 'Ada', nickname: 'ada9', email: 'ada@example.com', phoneNumber: '+234800' });
 const pitch = { _id: new Types.ObjectId(), name: 'Ikoyi Turf', address: '5 Pitch Rd', owner: person(), pricePerHour: 2_000_000 };
-const tournament = { _id: new Types.ObjectId(), name: 'Lagos Cup', organizer: person(), registeredTeams: [{ name: 'Lions', captain: person() }] };
+const tournament = { _id: new Types.ObjectId(), name: 'Lagos Cup', status: 'OPEN', teamsRegistered: 2 };
 const session = { _id: new Types.ObjectId(), location: pitch, members: [person(), person()], captain: person(), maxNumber: 10 };
 
 // Boots a real Nest app; the first request also warms up passport and the
@@ -48,13 +47,13 @@ describe('guest access over HTTP', () => {
         {
           provide: TournamentsService,
           useValue: {
-            findOne: jest.fn().mockResolvedValue(tournament),
-            listPublic: jest.fn().mockResolvedValue({ tournaments: [tournament], pagination: { page: 1, total: 1 } }),
-            findByCode: jest.fn().mockResolvedValue(tournament),
+            // Signed in: the detail with the organiser; guests: the public snapshot only.
+            detail: jest.fn().mockResolvedValue({ ...tournament, organizer: person(), isOrganiser: false }),
+            publicSnapshot: jest.fn().mockResolvedValue(tournament),
+            list: jest.fn().mockResolvedValue({ tournaments: [tournament], pagination: { page: 1, limit: 20, total: 1 } }),
           },
         },
         { provide: TournamentEventService, useValue: {} },
-        { provide: TournamentPaymentService, useValue: {} },
         {
           provide: SessionsService,
           useValue: {
@@ -115,11 +114,12 @@ describe('guest access over HTTP', () => {
   });
 
   it.each([
-    ['get', '/tournaments/code/LAGOS1'],
+    ['get', '/tournaments/mine'],
+    ['post', '/tournaments'],
+    ['post', `/tournaments/${tournament._id}/submit`],
     ['get', '/sessions/my-current'],
     ['get', `/sessions/members/${session._id}`],
     ['post', `/sessions/join/${session._id}`],
-    ['post', `/tournaments/${tournament._id}/team`],
     ['get', '/location/all'],
   ] as const)('guest %s %s → 401', async (method, path) => {
     const res = await request(app.getHttpServer())[method](path);

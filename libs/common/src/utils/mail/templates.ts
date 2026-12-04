@@ -290,6 +290,87 @@ function sessionAutoCancelledTemplate(vars: MailVariables): RenderedTemplate {
   };
 }
 
+// Tournament emails share one layout: a headline, a line for the reader, the
+// facts, and what to do next. They go out as batches through whichever
+// provider MAIL_PROVIDER picks. Some providers render each recipient with
+// real values; others render the template once with placeholders and fill
+// them in per recipient, taking the field names from the first one. To work
+// with any of them a template never branches on a value — wording that
+// differs per person (approved/declined) is passed in as variables — and
+// every tournament email carries the same fields (TOURNAMENT_EMAIL_FIELDS). Values arrive
+// already HTML-escaped for the HTML part, so nothing is escaped again here.
+export const TOURNAMENT_EMAIL_FIELDS = [
+  'firstName', 'tournamentName', 'when', 'pitchName', 'hire', 'decision', 'reasonLine', 'nextLine',
+] as const;
+
+type TournamentRow = 'tournamentName' | 'pitchName' | 'when' | 'hire';
+const TOURNAMENT_ROW_LABELS: Record<TournamentRow, string> = {
+  tournamentName: 'Tournament',
+  pitchName: 'Pitch',
+  when: 'When',
+  hire: 'Pitch hire',
+};
+
+function tournamentEmail(
+  vars: MailVariables,
+  parts: { subject: string; headline: string; intro: string; next: string; rows: TournamentRow[] },
+): RenderedTemplate {
+  const rows = parts.rows.map((key) => [TOURNAMENT_ROW_LABELS[key], String(vars[key] ?? '')] as [string, string]);
+  const greeting = `Hi ${vars.firstName}, ${parts.intro}`;
+  const body = `
+    <h1 style="margin:0 0 12px; font-size:20px; line-height:1.3; font-weight:700; color:${TEXT_PRIMARY}; text-align:center;">${parts.headline}</h1>
+    <p style="margin:0 0 24px; color:${TEXT_SECONDARY}; text-align:center;">${greeting}</p>
+    ${detailsTable(rows)}
+    <p style="margin:0; color:${TEXT_SECONDARY}; font-size:13px; text-align:center;">${parts.next}</p>
+  `;
+  return { subject: parts.subject, html: renderLayout(body), text: `${greeting}\n\n${textRows(rows)}\n\n${parts.next}` };
+}
+
+// To a pitch owner: an organiser asked to use their pitch.
+function tournamentBookingRequestTemplate(vars: MailVariables): RenderedTemplate {
+  return tournamentEmail(vars, {
+    subject: `Tournament booking request: ${vars.pitchName}`,
+    headline: 'Tournament booking request',
+    intro: `${vars.tournamentName} wants to use ${vars.pitchName}.`,
+    next: 'Open the i-One app to approve or decline. The organiser pays the pitch hire to you directly; the slot stays held until you decide.',
+    rows: ['tournamentName', 'pitchName', 'when', 'hire'],
+  });
+}
+
+// To the organiser: an owner approved or declined (decision, reasonLine and
+// nextLine are filled in by the sender).
+function tournamentBookingDecidedTemplate(vars: MailVariables): RenderedTemplate {
+  return tournamentEmail(vars, {
+    subject: `${vars.pitchName} ${vars.decision} for ${vars.tournamentName}`,
+    headline: `Pitch ${vars.decision}`,
+    intro: `the owner of ${vars.pitchName} ${vars.decision} your booking.${vars.reasonLine}`,
+    next: String(vars.nextLine),
+    rows: ['tournamentName', 'pitchName', 'when'],
+  });
+}
+
+// To the organiser: every pitch approved, entries are open.
+function tournamentOpenTemplate(vars: MailVariables): RenderedTemplate {
+  return tournamentEmail(vars, {
+    subject: `${vars.tournamentName} is open for entries`,
+    headline: 'Entries are open',
+    intro: `every pitch owner approved ${vars.tournamentName}. Teams can now register.`,
+    next: 'Share the tournament from the i-One app to fill your spots.',
+    rows: ['tournamentName', 'when'],
+  });
+}
+
+// To a pitch owner: the organiser cancelled, the slot is free again.
+function tournamentCancelledTemplate(vars: MailVariables): RenderedTemplate {
+  return tournamentEmail(vars, {
+    subject: `${vars.tournamentName} was cancelled`,
+    headline: 'Tournament cancelled',
+    intro: `${vars.tournamentName} was cancelled by the organiser.`,
+    next: `${vars.pitchName} is free again for those dates.`,
+    rows: ['tournamentName', 'pitchName', 'when'],
+  });
+}
+
 function accountDeletedTemplate(vars: MailVariables): RenderedTemplate {
   const body = `
     <h1 style="margin:0 0 12px; font-size:20px; line-height:1.3; font-weight:700; color:${TEXT_PRIMARY}; text-align:center;">Your i-One account has been deleted</h1>
@@ -315,6 +396,10 @@ export const LOCAL_TEMPLATES: Record<string, (vars: MailVariables) => RenderedTe
   'verification-rejected': verificationRejectedTemplate,
   'session-created': sessionCreatedTemplate,
   'session-rescheduled': sessionRescheduledTemplate,
+  'tournament-booking-request': tournamentBookingRequestTemplate,
+  'tournament-booking-decided': tournamentBookingDecidedTemplate,
+  'tournament-open': tournamentOpenTemplate,
+  'tournament-cancelled': tournamentCancelledTemplate,
 };
 
 // Renders a template with the subject and text from plain values and the HTML

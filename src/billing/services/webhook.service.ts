@@ -2,7 +2,6 @@ import { Injectable, Logger, BadRequestException } from '@nestjs/common';
 import { PaystackService } from '@app/common/providers/paystack.service';
 import { WalletService } from './wallet.service';
 import { SessionPaymentService } from './session-payment.service';
-import { TournamentPaymentService } from './tournament-payment.service';
 import { MonthlyPassService } from './monthly-pass.service';
 import { WebhookEventRepository } from '../repositories/webhook-event.repository';
 import { TransactionRepository } from '../repositories/transaction.repository';
@@ -22,7 +21,6 @@ export class WebhookService {
     private readonly paystackService: PaystackService,
     private readonly walletService: WalletService,
     private readonly sessionPaymentService: SessionPaymentService,
-    private readonly tournamentPaymentService: TournamentPaymentService,
     private readonly webhookEventRepository: WebhookEventRepository,
     private readonly transactionRepository: TransactionRepository,
     private readonly walletRepository: WalletRepository,
@@ -157,10 +155,13 @@ export class WebhookService {
       return;
     }
 
-    // Branch 2: Tournament registration fee
+    // Branch 2: legacy v1 tournament registration. v1 was removed unused; a
+    // late charge from an old checkout page must not be silently dropped.
     if (metadata.type === 'TOURNAMENT_REGISTRATION') {
-      await this.tournamentPaymentService.confirmPayment(data.reference, amount);
-      this.logger.log(`Tournament registration confirmed: ref ${data.reference}`);
+      this.logger.error(
+        `CRITICAL: legacy v1 tournament registration charge ${data.reference} (${amount} kobo) — ` +
+        'no longer handled; refund it manually',
+      );
       return;
     }
 

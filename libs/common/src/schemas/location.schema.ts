@@ -6,6 +6,7 @@ import {
   LOCATION_PRICING_OPTION,
   LOCATION_STATUS,
   LOCATION_TIER,
+  PITCH_CITY,
   PITCH_CONDITION,
 } from '../types/common';
 
@@ -91,12 +92,21 @@ export class Location extends AbstractDocument {
   @Prop({ type: Boolean, default: true })
   friendly: boolean;
 
+  // Optional on older pitches (backfilled by migrate:pitch-cities); needed to
+  // take tournament bookings, since tournaments are discovered by city.
+  @Prop({ type: String, enum: Object.values(PITCH_CITY), required: false, index: true })
+  city?: PITCH_CITY;
+
+  // Whether the owner takes tournament bookings at this pitch.
   @Prop({ type: Boolean, default: true })
   tournament: boolean;
 
-  // Kobo — see Wallet.balance for the app-wide currency unit convention.
-  @Prop({ type: Number, required: false })
-  tournamentFee: number;
+  // Kobo per hour. The owner's price for hiring this pitch for a tournament —
+  // separate from the session price. Shown to organisers; the organiser pays
+  // the owner directly, the app never collects it. A pitch without one isn't
+  // offered for tournaments.
+  @Prop({ type: Number, required: false, min: 1 })
+  tournamentHirePerHour?: number;
 
   @Prop({ type: SchemaTypes.ObjectId, ref: 'User', required: false })
   owner?: Types.ObjectId;

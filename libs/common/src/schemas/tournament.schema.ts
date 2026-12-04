@@ -1,159 +1,221 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
-import { TournamentStatus, TournamentType } from '../typings/global.interface';
 import { SchemaTypes, Types } from 'mongoose';
 import { AbstractDocument } from './abstract.schema';
+import {
+  TournamentFeeMode,
+  TournamentFormat,
+  TournamentPitchStatus,
+  TournamentPrizeType,
+  TournamentStatus,
+} from '../typings/global.interface';
+import { PITCH_CITY } from '../types/common';
 
-// Denormalized team slot stored inside each bracket match.
-// Storing name/logo here avoids populate queries when serving the bracket.
-export interface TeamSlot {
-  teamId: Types.ObjectId;
-  name: string;
-  logo: string;
+// One playing day. A tournament has 1..n days, not necessarily consecutive.
+// date/startTime/mustFinishBy are what the organiser typed (Lagos wall clock);
+// startsAt/endsAt are the same window as instants, derived on save. A finish
+// time at or before the start time means the window runs past midnight.
+@Schema({ _id: false })
+export class TournamentDay {
+  @Prop({ type: String, required: true, match: /^\d{4}-\d{2}-\d{2}$/ })
+  date: string;
+
+  @Prop({ type: String, required: true, match: /^\d{2}:\d{2}$/ })
+  startTime: string;
+
+  @Prop({ type: String, required: true, match: /^\d{2}:\d{2}$/ })
+  mustFinishBy: string;
+
+  @Prop({ type: Date, required: true })
+  startsAt: Date;
+
+  @Prop({ type: Date, required: true })
+  endsAt: Date;
 }
+export const TournamentDaySchema = SchemaFactory.createForClass(TournamentDay);
 
-export interface BracketMatch {
-  matchIndex: number;       // Sequential 0-based index, unique within tournament
-  round: number;            // 1-based round number
-  roundName: string;        // e.g. 'Quarter-final', 'Semi-final', 'Final'
-  home: TeamSlot | null;
-  away: TeamSlot | null;
-  homeScore: number | null;
-  awayScore: number | null;
-  winner: TeamSlot | null;
-  completed: boolean;
-  scheduledTime: Date | null;
-  nextMatchIndex: number | null;  // null for the final
-  nextMatchSlot: 'home' | 'away' | null;
-}
-
-// One round-robin fixture in a league tournament.
-export interface LeagueFixture {
-  matchIndex: number;       // Sequential 0-based index, unique within tournament
-  round: number;            // 1-based matchday number
-  home: TeamSlot;
-  away: TeamSlot;
-  homeScore: number | null;
-  awayScore: number | null;
-  completed: boolean;
-  scheduledTime: Date | null;
-}
-
-// Denormalized league table row — updated in place ($inc) as results come in,
-// so the table never needs to be recomputed from match history.
-export interface LeagueStanding {
-  teamId: Types.ObjectId;
-  name: string;
-  logo: string;
-  played: number;
-  wins: number;
-  draws: number;
-  losses: number;
-  goalsFor: number;
-  goalsAgainst: number;
-  goalDifference: number;
-  points: number;
-}
-
-@Schema({ timestamps: true })
-export class Tournament extends AbstractDocument {
-  @Prop({ required: true })
-  name: string;
-
-  @Prop({ default: '' })
-  description: string;
+// A booking request for one listed pitch, covering every tournament day.
+// Any listed pitch can be picked, as for sessions. The hire price is
+// display-only — the organiser pays the owner directly — snapshotted at
+// submit so a later price change doesn't move it; null when the owner hasn't
+// set one. A pitch with no owner has nobody to ask and is approved at once.
+@Schema()
+export class TournamentPitch {
+  _id: Types.ObjectId;
 
   @Prop({ type: SchemaTypes.ObjectId, ref: 'Location', required: true })
   location: Types.ObjectId;
 
-  // Kobo — see Wallet.balance for the app-wide currency unit convention.
-  @Prop({ default: 0 })
-  prizeMoney: number;
+  @Prop({ type: SchemaTypes.ObjectId, ref: 'User' })
+  owner?: Types.ObjectId;
 
-  @Prop({ required: true, unique: true, match: /^[a-zA-Z0-9_-]+$/ })
-  code: string;
+  @Prop({ type: String, required: true })
+  name: string;
 
-  // Kobo.
-  @Prop({ default: 0 })
-  registrationFee: number;
+  // Kobo per hour, copied from Location.tournamentHirePerHour (null: not set).
+  @Prop({ type: Number, min: 0, default: null })
+  hirePerHour: number | null;
 
-  @Prop({ type: String, enum: Object.values(TournamentStatus), default: TournamentStatus.REGISTRATION })
-  status: TournamentStatus;
+  // Kobo: Σ over days of window hours × hirePerHour. Shown, never charged.
+  @Prop({ type: Number, min: 0, default: null })
+  hireTotal: number | null;
 
-  // Determines whether the tournament runs as a knockout bracket or a
-  // round-robin league — drives which of bracket/{fixtures,standings} is used.
-  @Prop({ type: String, enum: Object.values(TournamentType), default: TournamentType.KNOCKOUT })
-  type: TournamentType;
+  @Prop({ type: String, enum: Object.values(TournamentPitchStatus), default: TournamentPitchStatus.PENDING })
+  status: TournamentPitchStatus;
 
-  @Prop({ default: 90 })
-  minutesPerMatch: number;
+  @Prop({ type: Date })
+  decidedAt?: Date;
 
-  @Prop({ default: 5 })
-  playersPerTeam: number;
+  @Prop({ type: String, trim: true })
+  declineReason?: string;
+}
+export const TournamentPitchSchema = SchemaFactory.createForClass(TournamentPitch);
 
-  // Knockout: must be 8, 16, or 32. League: any number >= 2.
-  @Prop({ default: 8 })
-  maxTeams: number;
+@Schema({ _id: false })
+export class TournamentEntry {
+  @Prop({ type: String, enum: Object.values(TournamentFeeMode), required: true })
+  mode: TournamentFeeMode;
 
-  @Prop({ type: [String], default: [] })
-  pitches: string[];
+  // Kobo per team (0 when FREE). i-One's commission and the processing fee
+  // are added on top of each contribution at checkout, like sessions.
+  @Prop({ type: Number, required: true, min: 0 })
+  amount: number;
 
-  @Prop({ type: [String], default: [] })
-  teamPrizes: string[];
+  @Prop({ type: Date, required: true })
+  closesAt: Date;
+}
+export const TournamentEntrySchema = SchemaFactory.createForClass(TournamentEntry);
 
-  @Prop({ type: [String], default: [] })
-  playerPrizes: string[];
+@Schema({ _id: false })
+export class TournamentPrizePlace {
+  @Prop({ type: Number, required: true, enum: [1, 2, 3] })
+  place: number;
 
-  @Prop({ type: [String], default: [] })
-  rules: string[];
+  // Kobo. Display only — prizes are handed out offline.
+  @Prop({ type: Number, required: true, min: 1 })
+  amount: number;
+}
+export const TournamentPrizePlaceSchema = SchemaFactory.createForClass(TournamentPrizePlace);
 
-  @Prop({ type: [{ type: Types.ObjectId, ref: 'Team' }], default: [] })
-  registeredTeams: Types.ObjectId[];
+// What the organiser promises the winners. Shown to players; the app never
+// holds or pays it.
+@Schema({ _id: false })
+export class TournamentPrize {
+  @Prop({ type: String, enum: Object.values(TournamentPrizeType), required: true })
+  type: TournamentPrizeType;
 
-  // ─── Knockout-only ─────────────────────────────────────────────────────────
-  // Full bracket — all rounds embedded. Team names/logos are denormalized
-  // into each match slot so the bracket can be served without extra queries.
-  @Prop({ type: [Object], default: [] })
-  bracket: BracketMatch[];
+  @Prop({ type: [TournamentPrizePlaceSchema], default: [] })
+  places: TournamentPrizePlace[];
 
-  // ─── League-only ───────────────────────────────────────────────────────────
-  // Round-robin fixture list, generated on start.
-  @Prop({ type: [Object], default: [] })
-  fixtures: LeagueFixture[];
+  @Prop({ type: String, trim: true })
+  description?: string;
+}
+export const TournamentPrizeSchema = SchemaFactory.createForClass(TournamentPrize);
 
-  // Denormalized league table — each row updated in place via $inc as
-  // results are recorded, so the table is always O(1) to update and read.
-  @Prop({ type: [Object], default: [] })
-  standings: LeagueStanding[];
+@Schema({ _id: false })
+export class TournamentGroups {
+  @Prop({ type: Number, required: true, min: 2 })
+  count: number;
 
-  // O(1) "is the league finished?" check — incremented alongside each
-  // result instead of scanning fixtures for completed === true.
-  @Prop({ default: 0 })
-  totalFixtures: number;
+  @Prop({ type: Number, required: true, min: 1 })
+  advancePerGroup: number;
+}
+export const TournamentGroupsSchema = SchemaFactory.createForClass(TournamentGroups);
 
-  @Prop({ default: 0 })
-  completedFixtures: number;
+@Schema({ timestamps: true })
+export class Tournament extends AbstractDocument {
+  @Prop({ type: String, required: true, trim: true })
+  name: string;
 
-  // Set when the tournament is completed (final winner for knockout,
-  // table-topper for league)
-  @Prop({ type: Object, default: null })
-  winner: TeamSlot | null;
+  @Prop({ type: String, default: '' })
+  description: string;
 
   @Prop({ type: SchemaTypes.ObjectId, ref: 'User', required: true })
   organizer: Types.ObjectId;
 
-  @Prop({ required: true })
-  registrationDeadline: Date;
+  @Prop({ type: String, enum: Object.values(TournamentFormat), required: true })
+  format: TournamentFormat;
 
-  @Prop({ required: true })
-  startDate: Date;
+  @Prop({ type: Number, required: true, min: 2, max: 32 })
+  teamCount: number;
 
-  @Prop({ required: true })
-  endDate: Date;
+  // Players per team including subs, e.g. 7 for 5-a-side.
+  @Prop({ type: Number, required: true, min: 1 })
+  squadSize: number;
+
+  @Prop({ type: Number, required: true, min: 1 })
+  playersPerSide: number;
+
+  // Whole match, e.g. 30 for 2 × 15.
+  @Prop({ type: Number, required: true, min: 1 })
+  matchLengthMin: number;
+
+  @Prop({ type: Number, default: 10, min: 0 })
+  changeoverMin: number;
+
+  // GROUPS_KNOCKOUT only.
+  @Prop({ type: TournamentGroupsSchema })
+  groups?: TournamentGroups;
+
+  @Prop({ type: Boolean, default: false })
+  thirdPlaceMatch: boolean;
+
+  @Prop({ type: [TournamentDaySchema], default: [] })
+  days: TournamentDay[];
+
+  // First day's start and last day's end, for listing and time checks.
+  @Prop({ type: Date, required: true })
+  startsAt: Date;
+
+  @Prop({ type: Date, required: true })
+  endsAt: Date;
+
+  @Prop({ type: [TournamentPitchSchema], default: [] })
+  pitches: TournamentPitch[];
+
+  // Chosen by the organiser; players browse by city. Any picked pitch that
+  // has a city must be in this one.
+  @Prop({ type: String, enum: Object.values(PITCH_CITY), required: true })
+  city: PITCH_CITY;
+
+  @Prop({ type: TournamentEntrySchema, required: true })
+  entry: TournamentEntry;
+
+  @Prop({ type: TournamentPrizeSchema, required: true })
+  prize: TournamentPrize;
+
+  @Prop({ type: String, enum: Object.values(TournamentStatus), default: TournamentStatus.DRAFT })
+  status: TournamentStatus;
+
+  @Prop({ type: Date })
+  statusChangedAt?: Date;
+
+  @Prop({ type: Date })
+  submittedAt?: Date;
+
+  // AWAITING_DECISION only: auto-cancel if the organiser hasn't chosen by then.
+  @Prop({ type: Date })
+  decisionDeadline?: Date;
+
+  // Set when the organiser confirms teams; entry money credited to them
+  // becomes withdrawable from then on.
+  @Prop({ type: Date })
+  fundsReleasedAt?: Date;
+
+  @Prop({ type: String, trim: true })
+  cancelledReason?: string;
+
+  @Prop({ type: [{ type: SchemaTypes.ObjectId, ref: 'Team' }], default: [] })
+  registeredTeams: Types.ObjectId[];
 
   createdAt?: Date;
   updatedAt?: Date;
 }
 
 export const TournamentSchema = SchemaFactory.createForClass(Tournament);
-TournamentSchema.index({ location: 1, status: 1 });
-TournamentSchema.index({ organizer: 1 });
+TournamentSchema.index({ status: 1, startsAt: 1 });
+TournamentSchema.index({ city: 1, status: 1, startsAt: 1 });
+TournamentSchema.index({ organizer: 1, status: 1 });
+TournamentSchema.index({ 'pitches.location': 1, status: 1 });
+TournamentSchema.index({ 'pitches.owner': 1, 'pitches.status': 1 });
+// Owner approve/decline find the tournament by booking id.
+TournamentSchema.index({ 'pitches._id': 1 });

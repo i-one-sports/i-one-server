@@ -5,9 +5,10 @@ import mongoose, { Model, Types } from 'mongoose';
 import {
   Location, LocationSchema, LOCATION_STATUS, LOCATION_TIER, Match, MatchSchema, MATCH_STATUS, MATCH_TYPE,
   OWNER_ONBOARDING_STATUS, PLAYER_POSITION, Session, SessionSchema, SESSION_PAYMENT_MODE, SESSION_STATUS,
-  Team, TeamSchema, Tournament, TournamentSchema, TournamentStatus, TournamentType, User, UserSchema, USER_ROLE,
+  Team, TeamSchema, PITCH_CITY, Tournament, TournamentSchema, TournamentStatus, TournamentFormat, TournamentFeeMode, TournamentPitchStatus, TournamentPrizeType, User, UserSchema, USER_ROLE,
 } from '@app/common';
 import { Set as TeamSet, SetSchema } from '@app/common/schemas/sets.schema';
+import { lagosDateKey } from '@app/common/utils/lagos-time';
 import { Stat, StatSchema } from '@app/common/schemas/stats.schema';
 
 const DOMAIN = 'i-one-test.com'; // a real TLD: Paystack rejects reserved ones like .test
@@ -90,7 +91,7 @@ async function main() {
       $set: {
         name: PITCH_NAME, nameLower: PITCH_NAME.toLowerCase(), address: 'Admiralty Way, Lekki Phase 1, Lagos',
         owner, tier: LOCATION_TIER.FREE, status: LOCATION_STATUS.ACTIVE, openingHour: '06:00', closingHour: '23:00',
-        friendly: true, tournament: true, pitchSize: '5-a-side', pitchMax: '10',
+        friendly: true, tournament: true, tournamentHirePerHour: 1_000_000, city: PITCH_CITY.LAGOS, pitchSize: '5-a-side', pitchMax: '10',
         location: { type: 'Point', coordinates: LEKKI },
       },
       $setOnInsert: { _id: new Types.ObjectId() },
@@ -152,16 +153,29 @@ async function main() {
   await ensureStat(db.stat, demo, 1, 2, 1);
 
   // ── Tournament in registration, two teams in ───────────────────────────
+  // Free, at the owner's own pitch (so nothing to approve), one day a week out.
+  // Written directly, like the sessions above: the demo pitch is the owner's
+  // and the day doesn't overlap the seeded sessions.
+  const day = lagosAt(7, 10);
+  const dayEnd = lagosAt(7, 16);
+  const date = lagosDateKey(day);
   const tournament = await db.tournament.findOneAndUpdate(
-    { code: TOURNAMENT_CODE },
+    { name: 'i-One Demo Cup', organizer: owner },
     {
       $set: {
-        name: 'i-One Demo Cup', description: 'Five-a-side knockout at the Demo Arena.', code: TOURNAMENT_CODE,
-        location: pitch._id, organizer: owner, status: TournamentStatus.REGISTRATION, type: TournamentType.KNOCKOUT,
-        maxTeams: 8, playersPerTeam: 5, minutesPerMatch: 40, registrationFee: 0, prizeMoney: 10_000_000,
-        teamPrizes: ['Trophy and medals for the winners'], rules: ['Five-a-side, rolling substitutes'],
-        registrationDeadline: lagosAt(5, 23), startDate: lagosAt(7, 10), endDate: lagosAt(8, 10),
-        bracket: [], fixtures: [], standings: [], winner: null,
+        name: 'i-One Demo Cup', description: 'Five-a-side knockout at the Demo Arena.', organizer: owner,
+        status: TournamentStatus.OPEN, statusChangedAt: new Date(), submittedAt: new Date(),
+        format: TournamentFormat.KNOCKOUT, teamCount: 8, squadSize: 7, playersPerSide: 5, matchLengthMin: 30, changeoverMin: 10,
+        thirdPlaceMatch: false,
+        days: [{ date, startTime: '10:00', mustFinishBy: '16:00', startsAt: day, endsAt: dayEnd }],
+        startsAt: day, endsAt: dayEnd,
+        pitches: [{
+          _id: new Types.ObjectId(), location: pitch._id, owner, name: PITCH_NAME,
+          hirePerHour: 1_000_000, hireTotal: 6_000_000, status: TournamentPitchStatus.APPROVED, decidedAt: new Date(),
+        }],
+        city: PITCH_CITY.LAGOS,
+        entry: { mode: TournamentFeeMode.FREE, amount: 0, closesAt: lagosAt(5, 23) },
+        prize: { type: TournamentPrizeType.WINNER_TAKES_ALL, places: [{ place: 1, amount: 10_000_000 }] },
       },
       $setOnInsert: { _id: new Types.ObjectId() },
     },
@@ -189,7 +203,7 @@ App Review demo ready.
   Pitch:       ${PITCH_NAME} (${pitch._id}) — free, Lekki, Lagos
   Open session ${open._id}: tomorrow 17:00–19:00 Lagos, 6/10 players — the reviewer can join
   Past game    ${past._id}: 3 days ago, Team Blue 3–2, demo player scored 2
-  Tournament   i-One Demo Cup (${TOURNAMENT_CODE}), registration open, 2 teams
+  Tournament   i-One Demo Cup, open for entries (free, 1 day, own pitch), 2 teams
   No wallet history is seeded (real-money ledger).`);
 }
 

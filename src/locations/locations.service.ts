@@ -10,7 +10,7 @@ import {
   Location,
 } from '@app/common';
 import { MatchRepository } from '../matches/matches.repository';
-import { CreateLocationDto, UpdateLocationPricingDto, UpdateOpeningHoursDto, UpdatePitchConditionDto, ViewNearbyLocationsDto } from './dto/location.dto';
+import { CreateLocationDto, UpdateLocationPricingDto, UpdateOpeningHoursDto, UpdateTournamentPricingDto, UpdatePitchCityDto, UpdatePitchConditionDto, ViewNearbyLocationsDto } from './dto/location.dto';
 import { handleError } from 'src/helpers/errorHandler';
 import { SessionRepository } from 'src/sessions/sessions.repository';
 import { SessionPaymentService } from 'src/billing/services/session-payment.service';
@@ -60,6 +60,7 @@ export class LocationsService {
       paymentPerPersonMonthly,
       pitchMax,
       pitchSize,
+      city,
     } = locationData;
 
     const alreadyExists = await this.locationRepository.findOne({
@@ -98,6 +99,7 @@ export class LocationsService {
         pitchPhoto,
         pitchMax,
         pitchSize,
+        ...(city && { city }),
         owner: ownerId,
         status: LOCATION_STATUS.ACTIVE,
       };
@@ -452,6 +454,42 @@ export class LocationsService {
       activePasses: live.activeCount,
       lastPassEndsAt: live.lastEndsAt,
     };
+  }
+
+  // Tournament hire price is the owner's own number, separate from the session
+  // price. Bookings already requested keep the price they were made at.
+  async updateTournamentPricing(locationId: string, ownerId: string, dto: UpdateTournamentPricingDto) {
+    const location = await this.verifyOwnership(locationId, ownerId);
+    // verifyOwnership lets a pitch with no owner through; a hire price must
+    // belong to a real owner.
+    if (!location.owner || location.owner.toString() !== ownerId) {
+      throw new CustomHttpException('Only the owner of this pitch can set its tournament price', HttpStatus.FORBIDDEN);
+    }
+
+    const updated = await this.locationRepository.findOneAndUpdate(
+      { _id: locationId },
+      dto.tournamentHirePerHour === null
+        ? { $unset: { tournamentHirePerHour: '' } }
+        : { tournamentHirePerHour: dto.tournamentHirePerHour },
+    );
+    await this.cacheService.delete(this.nameSearchCacheKey(location.nameLower));
+
+    return {
+      message: dto.tournamentHirePerHour === null ? 'Tournament price cleared' : 'Tournament price updated',
+      tournamentHirePerHour: updated?.tournamentHirePerHour ?? null,
+    };
+  }
+
+  // Which of our cities the pitch is in (tournaments are discovered by city).
+  // Tournament bookings already requested keep the city they were made with.
+  async updatePitchCity(locationId: string, ownerId: string, dto: UpdatePitchCityDto) {
+    const location = await this.verifyOwnership(locationId, ownerId);
+    if (!location.owner || location.owner.toString() !== ownerId) {
+      throw new CustomHttpException('Only the owner of this pitch can set its city', HttpStatus.FORBIDDEN);
+    }
+    const updated = await this.locationRepository.findOneAndUpdate({ _id: locationId }, { city: dto.city });
+    await this.cacheService.delete(this.nameSearchCacheKey(location.nameLower));
+    return { message: 'City updated', city: updated?.city ?? null };
   }
 
   async getMyLocation(userId: Types.ObjectId) {

@@ -1,770 +1,656 @@
 import { HttpStatus, Injectable, Logger } from '@nestjs/common';
-import { TournamentRepository } from './tournaments.repository';
-import { TeamRepository } from './teams.repository';
-import { UserRepository } from 'src/users/users.repository';
-import { CreateTournamentDto, CreateTeamAndRegisterDto, JoinTeamDto, RecordMatchResultDto, ManualAdvanceDto, ScheduleMatchDto } from './dto/tournament.dto';
-import { CustomHttpException, Tournament, TournamentStatus, TournamentType, TournamentUpdateEvent, generateUniqueCode } from '@app/common';
+import { InjectConnection } from '@nestjs/mongoose';
+import { Connection, Types } from 'mongoose';
+import {
+  CustomHttpException,
+  PUBLIC_USER_FIELDS,
+  Tournament,
+  TournamentPitch,
+  TournamentPrize,
+  TournamentFormat,
+  TournamentPitchStatus,
+  TournamentStatus,
+} from '@app/common';
+import { lagosTimeLabel } from '@app/common/utils/lagos-time';
 import { LocationRepository } from 'src/locations/locations.repository';
-import { Types } from 'mongoose';
-import { BracketMatch, LeagueFixture, LeagueStanding, TeamSlot } from '@app/common/schemas/tournament.schema';
-import { TournamentEventService } from './tournament-event.service';
-import { TournamentPaymentService } from 'src/billing/services/tournament-payment.service';
+import { withinOpeningHours } from 'src/locations/opening-hours';
+import { SessionRepository } from 'src/sessions/sessions.repository';
+import { NotificationOutboxService } from 'src/notifications/notification-outbox.service';
+import { EmailBatchParams, NOTIFICATION_TYPE } from 'src/notifications/notification.types';
+import { NotificationService } from 'src/notifications/notification.service';
+import { UserRepository } from 'src/users/users.repository';
+import { DayInput, DayWindow } from './schedule/days';
+import { estimate } from './schedule/estimate';
+import {
+  CreateTournamentDto,
+  EstimateTournamentDto,
+  ListTournamentsQueryDto,
+  TournamentPrizeDto,
+  UpdateTournamentDto,
+} from './dto/tournament.dto';
+import { SetupInput, setupProblem, timingProblem, windowsOrProblem } from './tournament-setup';
+import { TournamentSnapshot, toTournamentSnapshot } from './tournament-snapshot';
+import { TournamentStateService } from './tournament-state.service';
+import { HOLDING_STATUSES, TournamentRepository } from './tournaments.repository';
 
-const KNOCKOUT_SIZES = [8, 16, 32];
+const S = TournamentStatus;
+// Once submitted, only these can change (the rest is what players and owners agreed to).
+const EDITABLE_AFTER_SUBMIT = ['name', 'description', 'prize'] as const;
+// The organiser can cancel any time before the first match.
+const CANCELLABLE = [S.DRAFT, S.PENDING_PITCH_APPROVAL, S.OPEN, S.AWAITING_DECISION, S.TEAMS_LOCKED, S.SCHEDULED];
+// Name, description and prize stay editable until play starts.
+const EDITABLE_STATUSES = CANCELLABLE;
+
+const bad = (message: string) => new CustomHttpException(message, HttpStatus.BAD_REQUEST);
+const oid = (id: string | Types.ObjectId) => {
+  if (!Types.ObjectId.isValid(id)) throw bad('Invalid id');
+  return new Types.ObjectId(id.toString());
+};
+
+const toPrize = (prize: TournamentPrizeDto): TournamentPrize => ({
+  type: prize.type,
+  places: (prize.places ?? []).map(({ place, amount }) => ({ place, amount })),
+  description: prize.description?.trim() || undefined,
+});
+
+interface Announcement {
+  to: Types.ObjectId;
+  type: NOTIFICATION_TYPE;
+  title: string; // push / in-app
+  body: string;
+  key: string; // dedupe: the same key is never sent twice
+  pitch?: TournamentPitch; // fills the email's pitch and hire rows
+  payload?: Record<string, string>;
+  email?: Partial<Record<'decision' | 'reasonLine' | 'nextLine', string>>; // per-person email wording
+}
+
+const dayLabel = new Intl.DateTimeFormat('en-GB', { timeZone: 'Africa/Lagos', weekday: 'short', day: 'numeric', month: 'short' });
+const formatNaira = (kobo: number) => `₦${(kobo / 100).toLocaleString('en-NG', { maximumFractionDigits: 2 })}`;
+
+// "Sat 21 Nov, 2:00 PM – 5:00 PM (+1 more day)" in Lagos time.
+function whenLabel(t: Pick<Tournament, 'days'>): string {
+  const first = t.days[0];
+  if (!first) return '';
+  const more = t.days.length > 1 ? ` (+${t.days.length - 1} more day${t.days.length > 2 ? 's' : ''})` : '';
+  return `${dayLabel.format(new Date(first.startsAt))}, ${lagosTimeLabel(new Date(first.startsAt))} – ${lagosTimeLabel(new Date(first.endsAt))}${more}`;
+}
+
+const hireLabel = (pitch: TournamentPitch) =>
+  pitch.hireTotal === null || pitch.hireTotal === undefined ? 'Not set — agree it with the owner' : `${formatNaira(pitch.hireTotal)} (paid directly to the owner)`;
+
+export interface TournamentDetail extends TournamentSnapshot {
+  organizer: unknown;
+  isOrganiser: boolean;
+}
 
 @Injectable()
 export class TournamentsService {
   private readonly logger = new Logger(TournamentsService.name);
 
   constructor(
-    private readonly tournamentRepository: TournamentRepository,
-    private readonly teamRepository: TeamRepository,
-    private readonly locationRepository: LocationRepository,
-    private readonly userRepository: UserRepository,
-    private readonly tournamentEventService: TournamentEventService,
-    private readonly tournamentPaymentService: TournamentPaymentService,
+    private readonly tournaments: TournamentRepository,
+    private readonly locations: LocationRepository,
+    private readonly sessions: SessionRepository,
+    private readonly state: TournamentStateService,
+    private readonly outbox: NotificationOutboxService,
+    private readonly notifications: NotificationService,
+    private readonly users: UserRepository,
+    @InjectConnection() private readonly connection: Connection,
   ) {}
 
-  // Fire-and-forget broadcast — same pipeline matches.service.ts uses for
-  // emitMatchScoreUpdate (Redis pub/sub → SSE), so viewers don't have to poll
-  // GET /tournaments/:id for bracket/fixture/standings changes.
-  private broadcast(event: TournamentUpdateEvent): void {
-    this.tournamentEventService
-      .emitTournamentUpdate(event)
-      .catch((err) => this.logger.error('Failed to emit tournament update event', err));
+  // ─── Estimate (T03) ──────────────────────────────────────────────────────
+  estimate(dto: EstimateTournamentDto) {
+    const days = windowsOrProblem(dto.days);
+    if ('problem' in days) throw bad(days.problem);
+    const result = estimate({ ...dto, changeoverMin: dto.changeoverMin ?? 10, days: days.windows });
+    return { ...result, ...(dto.pitchCount && { pickedFits: result.options[dto.pitchCount - 1]?.fits ?? false }) };
   }
 
-  // ─── Helpers ───────────────────────────────────────────────────────────────
-
-  private shuffle<T>(arr: T[]): T[] {
-    const a = [...arr];
-    for (let i = a.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [a[i], a[j]] = [a[j], a[i]];
-    }
-    return a;
-  }
-
-  private getRoundNames(maxTeams: number): string[] {
-    const rounds: Record<number, string[]> = {
-      8:  ['Quarter-final', 'Semi-final', 'Final'],
-      16: ['Round of 16', 'Quarter-final', 'Semi-final', 'Final'],
-      32: ['Round of 32', 'Round of 16', 'Quarter-final', 'Semi-final', 'Final'],
-    };
-    return rounds[maxTeams];
-  }
-
-  private buildBracket(teams: TeamSlot[], maxTeams: number): BracketMatch[] {
-    const totalRounds = Math.log2(maxTeams);
-    const roundNames = this.getRoundNames(maxTeams);
-
-    // Compute starting matchIndex for each round
-    const offsets: number[] = [0];
-    for (let r = 1; r < totalRounds; r++) {
-      offsets[r] = offsets[r - 1] + maxTeams / Math.pow(2, r);
-    }
-
-    const shuffled: (TeamSlot | null)[] = this.shuffle([...teams]);
-    // Pad with nulls (byes) if fewer teams than maxTeams
-    while (shuffled.length < maxTeams) shuffled.push(null);
-
-    const bracket: BracketMatch[] = [];
-
-    for (let r = 0; r < totalRounds; r++) {
-      const matchesInRound = maxTeams / Math.pow(2, r + 1);
-      const isLastRound = r === totalRounds - 1;
-
-      for (let pos = 0; pos < matchesInRound; pos++) {
-        const idx = offsets[r] + pos;
-        const match: BracketMatch = {
-          matchIndex: idx,
-          round: r + 1,
-          roundName: roundNames[r],
-          home: r === 0 ? shuffled[pos * 2] : null,
-          away: r === 0 ? shuffled[pos * 2 + 1] : null,
-          homeScore: null,
-          awayScore: null,
-          winner: null,
-          completed: false,
-          scheduledTime: null,
-          nextMatchIndex: isLastRound ? null : offsets[r + 1] + Math.floor(pos / 2),
-          nextMatchSlot: isLastRound ? null : (pos % 2 === 0 ? 'home' : 'away'),
-        };
-
-        // Auto-advance byes in round 1
-        if (r === 0) {
-          if (match.home && !match.away) {
-            match.winner = match.home;
-            match.completed = true;
-          } else if (!match.home && match.away) {
-            match.winner = match.away;
-            match.completed = true;
-          }
-        }
-
-        bracket.push(match);
-      }
-    }
-
-    return bracket;
-  }
-
-  // Single round-robin via the circle method: fix team[0], rotate the rest.
-  // n teams (n even after padding with a bye) → n-1 rounds of n/2 fixtures.
-  private buildFixtures(teams: TeamSlot[]): LeagueFixture[] {
-    const slots: (TeamSlot | null)[] = this.shuffle([...teams]);
-    if (slots.length % 2 !== 0) slots.push(null); // bye for odd team counts
-
-    const n = slots.length;
-    const half = n / 2;
-    let arr = [...slots];
-    const fixtures: LeagueFixture[] = [];
-    let matchIndex = 0;
-
-    for (let round = 0; round < n - 1; round++) {
-      for (let i = 0; i < half; i++) {
-        const home = arr[i];
-        const away = arr[n - 1 - i];
-        if (!home || !away) continue; // bye — no fixture this round
-
-        fixtures.push({
-          matchIndex: matchIndex++,
-          round: round + 1,
-          home,
-          away,
-          homeScore: null,
-          awayScore: null,
-          completed: false,
-          scheduledTime: null,
-        });
-      }
-      // Rotate all but the fixed first slot
-      arr = [arr[0], arr[n - 1], ...arr.slice(1, n - 1)];
-    }
-
-    return fixtures;
-  }
-
-  private initStandings(teams: TeamSlot[]): LeagueStanding[] {
-    return teams.map((t) => ({
-      teamId: t.teamId,
-      name: t.name,
-      logo: t.logo,
-      played: 0,
-      wins: 0,
-      draws: 0,
-      losses: 0,
-      goalsFor: 0,
-      goalsAgainst: 0,
-      goalDifference: 0,
-      points: 0,
-    }));
-  }
-
-  // ─── Tournament CRUD ───────────────────────────────────────────────────────
-
-  async create(dto: CreateTournamentDto, locationId: string, organizerId: string): Promise<Tournament> {
-    const location = await this.locationRepository.findOne({ _id: locationId });
-    if (!location) throw new CustomHttpException('Location not found', HttpStatus.NOT_FOUND);
-
-    if (dto.type === TournamentType.KNOCKOUT && !KNOCKOUT_SIZES.includes(dto.maxTeams)) {
-      throw new CustomHttpException('maxTeams must be 8, 16, or 32 for knockout tournaments', HttpStatus.BAD_REQUEST);
-    }
-
-    const code = await generateUniqueCode((c) => this.tournamentRepository.findOne({ code: c }).then(Boolean));
-
-    return this.tournamentRepository.create({
-      _id: new Types.ObjectId(),
-      name: dto.name,
-      description: dto.description ?? '',
-      location: new Types.ObjectId(locationId),
-      organizer: new Types.ObjectId(organizerId),
-      type: dto.type,
-      prizeMoney: dto.prizeMoney,
-      registrationFee: dto.registrationFee,
-      minutesPerMatch: dto.minutesPerMatch,
-      playersPerTeam: dto.playersPerTeam,
-      maxTeams: dto.maxTeams,
-      pitches: dto.pitches ?? [],
-      teamPrizes: dto.teamPrizes ?? [],
-      playerPrizes: dto.playerPrizes ?? [],
-      rules: dto.rules ?? [],
-      code,
-      status: TournamentStatus.REGISTRATION,
+  // ─── Create / edit ───────────────────────────────────────────────────────
+  async create(dto: CreateTournamentDto, organiserId: string): Promise<TournamentDetail> {
+    const fields = await this.buildSetup(dto, oid(organiserId));
+    const created = await this.tournaments.create({
+      ...fields,
+      name: dto.name.trim(),
+      description: dto.description?.trim() ?? '',
+      organizer: oid(organiserId),
+      status: S.DRAFT,
+      statusChangedAt: new Date(),
       registeredTeams: [],
-      bracket: [],
-      fixtures: [],
-      standings: [],
-      totalFixtures: 0,
-      completedFixtures: 0,
-      winner: null,
-      registrationDeadline: dto.registrationDeadline,
-      startDate: dto.startDate,
-      endDate: new Date(dto.startDate.getTime() + dto.durationDays * 86_400_000),
-    });
+    } as Tournament);
+    return this.detail(created._id.toString(), organiserId);
   }
 
-  // Tournament discovery (also open to guests): upcoming and live by
-  // default, soonest first, with the pitch's name and address.
-  async listPublic(statusFilter: string | undefined, page = 1, limit = 20) {
-    const allowed = [TournamentStatus.REGISTRATION, TournamentStatus.STARTED, TournamentStatus.COMPLETED];
-    const requested = allowed.find((status) => status === statusFilter);
-    const filter = requested
-      ? { status: requested }
-      : { status: { $in: [TournamentStatus.REGISTRATION, TournamentStatus.STARTED] } };
-    const pageNum = Math.max(1, Number(page) || 1);
-    const limitNum = Math.min(50, Math.max(1, Number(limit) || 20));
+  async update(id: string, dto: UpdateTournamentDto, userId: string): Promise<TournamentDetail> {
+    const current = await this.getOwnedByOrganiser(id, userId);
 
-    const [tournaments, total] = await Promise.all([
-      this.tournamentRepository
-        .findRaw()
-        .find(filter)
-        .select('name status type maxTeams registeredTeams startDate endDate registrationDeadline prizeMoney registrationFee location winner')
-        .populate('location', 'name address location pitchPhoto')
-        .sort({ startDate: 1 })
-        .skip((pageNum - 1) * limitNum)
-        .limit(limitNum)
-        .lean(),
-      this.tournamentRepository.findRaw().countDocuments(filter),
-    ]);
-
-    return {
-      tournaments,
-      pagination: { page: pageNum, limit: limitNum, total, totalPages: Math.ceil(total / limitNum) },
-    };
-  }
-
-  // List tournaments for a location — lean, no population needed
-  async findByLocation(locationId: string) {
-    return this.tournamentRepository
-      .findRaw()
-      .find({ location: new Types.ObjectId(locationId) })
-      .select('name status type maxTeams registeredTeams startDate endDate registrationDeadline prizeMoney registrationFee code winner')
-      .lean();
-  }
-
-  // Full tournament detail — one query, populate only team names/logos for Teams tab
-  async findOne(id: string) {
-    const tournament = await this.tournamentRepository
-      .findRaw()
-      .findById(id)
-      .populate('organizer', 'firstName lastName nickname')
-      .populate('registeredTeams', 'name logo captain')
-      .lean();
-
-    if (!tournament) throw new CustomHttpException('Tournament not found', HttpStatus.NOT_FOUND);
-    return tournament;
-  }
-
-  // Discovery by the player-facing tournament code. Deliberately excludes
-  // Team.code from the registeredTeams populate — this endpoint only needs
-  // JwtAuthGuard, so leaking team codes here would let any authenticated
-  // user join any team, defeating the "captain shares it privately" model.
-  async findByCode(code: string) {
-    const tournament = await this.tournamentRepository
-      .findRaw()
-      .findOne({ code: code.toUpperCase() })
-      .populate('organizer', 'firstName lastName nickname')
-      .populate('registeredTeams', 'name logo captain')
-      .lean();
-
-    if (!tournament) throw new CustomHttpException('Tournament not found', HttpStatus.NOT_FOUND);
-    return tournament;
-  }
-
-  // ─── Team Registration ─────────────────────────────────────────────────────
-
-  async createTeamAndRegister(tournamentId: string, dto: CreateTeamAndRegisterDto, userId: string) {
-    if (dto.captainId !== userId)
-      throw new CustomHttpException('Only the captain can register their own team', HttpStatus.FORBIDDEN);
-
-    const tournament = await this.tournamentRepository
-      .findRaw()
-      .findById(tournamentId)
-      .select('status maxTeams registeredTeams location registrationFee')
-      .lean() as any;
-
-    if (!tournament) throw new CustomHttpException('Tournament not found', HttpStatus.NOT_FOUND);
-    if (tournament.status !== TournamentStatus.REGISTRATION)
-      throw new CustomHttpException('Tournament is not in registration phase', HttpStatus.BAD_REQUEST);
-    if (tournament.registeredTeams.length >= tournament.maxTeams)
-      throw new CustomHttpException('Tournament is full', HttpStatus.BAD_REQUEST);
-
-    const captain = await this.userRepository.findOne({ _id: dto.captainId });
-    if (!captain) throw new CustomHttpException('Captain not found', HttpStatus.NOT_FOUND);
-
-    // Only remaining creation-time membership check: the captain isn't already
-    // on another team in this tournament. Roster size and one-team-per-
-    // tournament enforcement for everyone else lives entirely in
-    // joinTeamByCode — a newly created team only ever has the captain.
-    const conflictingTeam = await this.teamRepository
-      .findRaw()
-      .findOne({ tournamentId: new Types.ObjectId(tournamentId), players: dto.captainId })
-      .select('_id')
-      .lean();
-    if (conflictingTeam)
-      throw new CustomHttpException('You are already registered to a team in this tournament', HttpStatus.BAD_REQUEST);
-
-    const teamCode = await generateUniqueCode((c) => this.teamRepository.findOne({ code: c }).then(Boolean));
-
-    const team = await this.teamRepository.create({
-      _id: new Types.ObjectId(),
-      name: dto.teamName,
-      logo: dto.logo ?? '',
-      captain: dto.captainId as any,
-      players: [dto.captainId] as any,
-      code: teamCode,
-      tournamentId: new Types.ObjectId(tournamentId),
-    });
-
-    await this.tournamentRepository
-      .findRaw()
-      .updateOne(
-        { _id: tournamentId },
-        { $addToSet: { registeredTeams: team._id } },
+    if (current.status !== S.DRAFT) {
+      if (!EDITABLE_STATUSES.includes(current.status)) throw bad(`A ${current.status} tournament can't be edited`);
+      const locked = Object.keys(dto).filter(
+        (key) => dto[key as keyof UpdateTournamentDto] !== undefined && !(EDITABLE_AFTER_SUBMIT as readonly string[]).includes(key),
       );
-
-    // If the tournament charges a registration fee, create a PENDING payment record.
-    // The captain calls POST /tournaments/:id/team/:teamId/pay to get the checkout URL.
-    if (tournament.registrationFee > 0) {
-      const location = await this.locationRepository.findOne({ _id: tournament.location });
-      if (location?.owner) {
-        await this.tournamentPaymentService.createPendingPayment(
-          new Types.ObjectId(tournamentId),
-          team._id,
-          captain._id,
-          tournament.location,
-          location.owner as Types.ObjectId,
-          tournament.registrationFee,
-        );
+      if (locked.length) {
+        throw bad(`Once sent for approval only the name, description and prize can change (not ${locked.join(', ')})`);
       }
     }
 
-    return team;
+    const merged: CreateTournamentDto = {
+      name: dto.name ?? current.name,
+      description: dto.description ?? current.description,
+      format: dto.format ?? current.format,
+      teamCount: dto.teamCount ?? current.teamCount,
+      groups: dto.groups !== undefined ? dto.groups : current.groups,
+      thirdPlaceMatch: dto.thirdPlaceMatch ?? current.thirdPlaceMatch,
+      squadSize: dto.squadSize ?? current.squadSize,
+      playersPerSide: dto.playersPerSide ?? current.playersPerSide,
+      matchLengthMin: dto.matchLengthMin ?? current.matchLengthMin,
+      changeoverMin: dto.changeoverMin ?? current.changeoverMin,
+      days: dto.days ?? current.days.map(({ date, startTime, mustFinishBy }) => ({ date, startTime, mustFinishBy })),
+      city: dto.city ?? current.city,
+      pitchIds: dto.pitchIds ?? current.pitches.map((p) => p.location.toString()),
+      entry: dto.entry ?? current.entry,
+      prize: dto.prize ?? current.prize,
+    };
+
+    let set: Partial<Tournament>;
+    if (current.status === S.DRAFT) {
+      const fields = await this.buildSetup(merged, current.organizer, current);
+      set = { ...fields, name: merged.name.trim(), description: merged.description?.trim() ?? '' };
+    } else {
+      const problem = setupProblem(this.setupInput(merged));
+      if (problem) throw bad(problem);
+      set = { name: merged.name.trim(), description: merged.description?.trim() ?? '', prize: toPrize(merged.prize) };
+    }
+
+    // Guarded on the status we validated against, so a concurrent submit or
+    // approval can't be overwritten with DRAFT-only changes.
+    const updated = await this.tournaments
+      .findRaw()
+      .findOneAndUpdate({ _id: current._id, status: current.status }, { $set: set }, { new: true, lean: true })
+      .exec();
+    if (!updated) throw new CustomHttpException('This tournament just changed — refresh and try again', HttpStatus.CONFLICT);
+    if (updated.status !== S.DRAFT) await this.state.publish(updated, 'details.updated');
+    return this.detail(id, userId);
   }
 
-  async unregisterTeam(tournamentId: string, teamId: string, userId: string) {
-    const tournament = await this.tournamentRepository
-      .findRaw()
-      .findById(tournamentId)
-      .select('status organizer')
-      .lean() as any;
+  // ─── Submit (T04 "Send for approval") ────────────────────────────────────
+  // Re-checks everything against the clock and the pitches as they are now,
+  // then holds every pitch for every day in one transaction — the same
+  // pattern as session booking (bump Location.bookingVersion first, so two
+  // bookings of the same pitch serialise and the loser sees the winner).
+  async submit(id: string, userId: string): Promise<TournamentDetail> {
+    const current = await this.getOwnedByOrganiser(id, userId);
+    if (current.status !== S.DRAFT) throw bad(`Only a draft can be sent for approval (this one is ${current.status})`);
+    if (current.pitches.some((p) => p.status === TournamentPitchStatus.DECLINED)) {
+      throw bad('Remove the pitches that were declined, or swap them for others, before sending again');
+    }
 
-    if (!tournament) throw new CustomHttpException('Tournament not found', HttpStatus.NOT_FOUND);
-    if (tournament.status !== TournamentStatus.REGISTRATION)
-      throw new CustomHttpException('Cannot unregister after tournament has started', HttpStatus.BAD_REQUEST);
+    const now = new Date();
+    const windows = this.windowsFrom(current.days);
+    const timing = timingProblem(windows, new Date(current.entry.closesAt), now);
+    if (timing) throw bad(timing);
 
-    const team = await this.teamRepository.findOne({ _id: teamId });
-    if (!team) throw new CustomHttpException('Team not found', HttpStatus.NOT_FOUND);
+    // Prices, owners and hours as they are right now.
+    const fields = await this.buildSetup(this.toDto(current), current.organizer, current);
+    const plan = estimate({ ...current, days: windows, pitchCount: fields.pitches.length });
+    if (!plan.options[fields.pitches.length - 1]?.fits) {
+      throw bad(
+        plan.minPitches
+          ? `This needs at least ${plan.minPitches} pitches to finish on time — add a pitch, shorten matches or extend the finish time`
+          : "This can't finish in the time given — add a day, shorten matches or extend the finish time",
+      );
+    }
 
-    const isCaptain = team.captain.toString() === userId;
-    const isOrganizer = tournament.organizer.toString() === userId;
-    if (!isCaptain && !isOrganizer)
-      throw new CustomHttpException('Only the team captain or the organizer can unregister this team', HttpStatus.FORBIDDEN);
+    const allOwn = fields.pitches.every((p) => p.status === TournamentPitchStatus.APPROVED);
+    const to = allOwn ? S.OPEN : S.PENDING_PITCH_APPROVAL;
 
-    await this.tournamentRepository
-      .findRaw()
-      .updateOne({ _id: tournamentId }, { $pull: { registeredTeams: new Types.ObjectId(teamId) } });
+    // 3 operations however many pitches and days: bump every pitch at once
+    // (so concurrent bookings of any of them serialise, as in session
+    // booking), then one clash query against sessions and one against other
+    // tournaments, covering every pitch × every day.
+    const locationIds = fields.pitches.map((p) => p.location);
+    const ranges = windows.map((w) => ({ start: w.startsAt, stop: w.endsAt }));
+    const overlapping = (start: Date, stop: Date) => windows.find((w) => w.startsAt < stop && w.endsAt > start);
+    const pitchName = (location: Types.ObjectId) => fields.pitches.find((p) => p.location.equals(location))?.name ?? 'A pitch';
 
-    return { message: 'Team unregistered' };
-  }
+    const submitted = await this.connection.transaction(async (tx) => {
+      await this.locations.findRaw().updateMany({ _id: { $in: locationIds } }, { $inc: { bookingVersion: 1 } }, { session: tx });
 
-  async joinTeamByCode(dto: JoinTeamDto, userId: string) {
-    const team = await this.teamRepository.findOne({ code: dto.code.toUpperCase() }) as any;
-    if (!team) throw new CustomHttpException('Invalid team code', HttpStatus.NOT_FOUND);
-
-    const tournament = await this.tournamentRepository
-      .findRaw()
-      .findById(team.tournamentId)
-      .select('status playersPerTeam registeredTeams')
-      .lean() as any;
-
-    // unregisterTeam doesn't delete the Team doc, only pulls it from
-    // registeredTeams — without this check, joining a code from an
-    // unregistered team would silently add the player to a team that no
-    // longer counts toward the tournament.
-    const isStillRegistered = tournament?.registeredTeams?.some(
-      (id: Types.ObjectId) => id.toString() === team._id.toString(),
-    );
-    if (!tournament || !isStillRegistered)
-      throw new CustomHttpException('Team is no longer registered to a tournament', HttpStatus.NOT_FOUND);
-
-    if (tournament.status !== TournamentStatus.REGISTRATION)
-      throw new CustomHttpException('Tournament is not in registration phase', HttpStatus.BAD_REQUEST);
-
-    // team.players are ObjectId instances from a lean query, not strings —
-    // .toString() comparison matters here, same as the captain checks above.
-    if (team.players.some((p: any) => p.toString() === userId))
-      throw new CustomHttpException('You are already on this team', HttpStatus.BAD_REQUEST);
-
-    if (team.players.length >= tournament.playersPerTeam)
-      throw new CustomHttpException('Team is full', HttpStatus.BAD_REQUEST);
-
-    const conflictingTeam = await this.teamRepository
-      .findRaw()
-      .findOne({ tournamentId: team.tournamentId, players: userId })
-      .select('_id')
-      .lean();
-    if (conflictingTeam)
-      throw new CustomHttpException('You are already registered to a team in this tournament', HttpStatus.BAD_REQUEST);
-
-    return this.teamRepository.findOneAndUpdate({ _id: team._id }, { $addToSet: { players: userId } });
-  }
-
-  async leaveTeam(userId: string) {
-    const team = await this.teamRepository.findOne({ players: userId }) as any;
-    if (!team) throw new CustomHttpException('You are not on any team', HttpStatus.NOT_FOUND);
-
-    if (team.captain.toString() === userId)
-      throw new CustomHttpException('Captain cannot leave the team — unregister the team instead', HttpStatus.BAD_REQUEST);
-
-    const tournament = await this.tournamentRepository
-      .findRaw()
-      .findById(team.tournamentId)
-      .select('status')
-      .lean() as any;
-    if (tournament?.status !== TournamentStatus.REGISTRATION)
-      throw new CustomHttpException('Cannot leave after tournament has started', HttpStatus.BAD_REQUEST);
-
-    await this.teamRepository.findOneAndUpdate({ _id: team._id }, { $pull: { players: userId } });
-    return { message: 'You have left the team' };
-  }
-
-  // ─── Bracket / Fixtures ────────────────────────────────────────────────────
-
-  async startTournament(tournamentId: string, organizerId: string) {
-    // Fetch only what we need
-    const tournament = await this.tournamentRepository
-      .findRaw()
-      .findById(tournamentId)
-      .select('status organizer type maxTeams registeredTeams location')
-      .lean();
-
-    if (!tournament) throw new CustomHttpException('Tournament not found', HttpStatus.NOT_FOUND);
-    if (tournament.organizer.toString() !== organizerId)
-      throw new CustomHttpException('Only the organizer can start the tournament', HttpStatus.FORBIDDEN);
-    if (tournament.status !== TournamentStatus.REGISTRATION)
-      throw new CustomHttpException('Tournament already started', HttpStatus.BAD_REQUEST);
-    if (tournament.registeredTeams.length < 2)
-      throw new CustomHttpException('Need at least 2 teams to start', HttpStatus.BAD_REQUEST);
-
-    // Fetch team names/logos in one query
-    const teams = await this.teamRepository
-      .findRaw()
-      .find({ _id: { $in: tournament.registeredTeams } })
-      .select('name logo')
-      .lean();
-
-    const teamSlots: TeamSlot[] = teams.map((t: any) => ({
-      teamId: t._id,
-      name: t.name,
-      logo: t.logo ?? '',
-    }));
-
-    if (tournament.type === TournamentType.LEAGUE) {
-      const fixtures = this.buildFixtures(teamSlots);
-      const standings = this.initStandings(teamSlots);
-
-      await this.tournamentRepository
-        .findRaw()
-        .updateOne(
-          { _id: tournamentId },
-          {
-            $set: {
-              status: TournamentStatus.STARTED,
-              fixtures,
-              standings,
-              totalFixtures: fixtures.length,
-              completedFixtures: 0,
-            },
-          },
+      const session = await this.sessions.findAnyClash(locationIds, ranges, tx);
+      if (session) {
+        const day = overlapping(session.startTime, session.stopTime);
+        throw new CustomHttpException(
+          `${pitchName(session.location)} already has a session booked on ${day?.date} between ${day?.startTime} and ${day?.mustFinishBy}`,
+          HttpStatus.CONFLICT,
         );
+      }
+      const other = await this.tournaments.findAnyClash(locationIds, ranges, tx, current._id);
+      if (other) {
+        const shared = other.pitches.find(
+          (p) => p.status !== TournamentPitchStatus.DECLINED && locationIds.some((id) => id.equals(p.location)),
+        );
+        const day = other.days.map((d) => overlapping(d.startsAt, d.endsAt)).find(Boolean);
+        throw new CustomHttpException(
+          `${shared ? pitchName(shared.location) : 'A pitch'} is held for another tournament (${other.name}) on ${day?.date}`,
+          HttpStatus.CONFLICT,
+        );
+      }
+      return this.state.transition(current._id, S.DRAFT, to, {
+        tx,
+        set: { pitches: fields.pitches, submittedAt: now },
+      });
+    });
 
-      this.broadcast({
-        tournamentId,
-        locationId: tournament.location,
-        status: TournamentStatus.STARTED,
-        event: 'started',
+    await this.state.publish(submitted, 'status.changed');
+    await this.notifyOwnersOfRequest(submitted);
+    return this.detail(id, userId);
+  }
+
+  // ─── Owner approval (T05) ────────────────────────────────────────────────
+  async ownerBookings(ownerId: string, status?: TournamentPitchStatus) {
+    const owner = oid(ownerId);
+    const found = await this.tournaments.findBookingsForOwner(owner, status);
+    return found.flatMap((t) =>
+      t.pitches
+        .filter((p) => !!p.owner?.equals(owner) && (!status || p.status === status))
+        .map((p) => ({
+          bookingId: p._id.toString(),
+          status: p.status,
+          pitch: { locationId: p.location.toString(), name: p.name },
+          hirePerHour: p.hirePerHour,
+          hireTotal: p.hireTotal,
+          decidedAt: p.decidedAt ?? null,
+          tournament: {
+            _id: t._id.toString(),
+            name: t.name,
+            status: t.status,
+            organizer: t.organizer,
+            days: toTournamentSnapshot(t).days,
+          },
+        })),
+    );
+  }
+
+  async approveBooking(bookingId: string, ownerId: string) {
+    const { tournament, pitch } = await this.getBookingForOwner(bookingId, ownerId);
+    const now = new Date();
+
+    const updated = await this.tournaments
+      .findRaw()
+      .findOneAndUpdate(
+        {
+          _id: tournament._id,
+          status: S.PENDING_PITCH_APPROVAL,
+          pitches: { $elemMatch: { _id: pitch._id, status: TournamentPitchStatus.PENDING } },
+        },
+        { $set: { 'pitches.$.status': TournamentPitchStatus.APPROVED, 'pitches.$.decidedAt': now } },
+        { new: true, lean: true },
+      )
+      .exec();
+    if (!updated) throw this.bookingNoLongerPending();
+
+    // The last approval opens entries. Owners approving at the same moment
+    // both try; the condition lets exactly one of them move it.
+    let latest: Tournament = updated;
+    if (updated.pitches.every((p) => p.status === TournamentPitchStatus.APPROVED)) {
+      latest = await this.state
+        .transition(updated._id, S.PENDING_PITCH_APPROVAL, S.OPEN, {
+          where: { pitches: { $not: { $elemMatch: { status: { $ne: TournamentPitchStatus.APPROVED } } } } },
+        })
+        .catch(async () => (await this.tournaments.findRaw().findById(updated._id).lean<Tournament>()) ?? updated);
+      if (latest.status === S.OPEN) {
+        await this.announce(latest, [{
+          to: latest.organizer, type: NOTIFICATION_TYPE.TOURNAMENT_OPEN,
+          title: `${latest.name} is open for entries`, body: 'Every pitch owner approved. Teams can now register.',
+          key: `tournament-open:${latest._id}:${latest.submittedAt?.getTime()}`,
+        }]);
+      }
+    }
+    if (latest.status !== S.OPEN) await this.state.publish(latest, 'pitch.updated');
+
+    await this.announce(updated, [{
+      to: updated.organizer, type: NOTIFICATION_TYPE.TOURNAMENT_BOOKING_DECIDED,
+      title: `${pitch.name} approved`, body: `The owner approved your booking for ${updated.name}.`,
+      key: `tournament-booking-decided:${pitch._id}:${now.getTime()}`, pitch,
+      email: { decision: 'approved', nextLine: 'Entries open as soon as every pitch is approved.' },
+    }]);
+    return { bookingId, status: TournamentPitchStatus.APPROVED, tournamentStatus: latest.status };
+  }
+
+  // Declining sends the tournament back to DRAFT and releases every hold;
+  // the organiser swaps the pitch and sends it again.
+  async declineBooking(bookingId: string, ownerId: string, reason?: string) {
+    const { tournament, pitch } = await this.getBookingForOwner(bookingId, ownerId);
+    const now = new Date();
+
+    const updated = await this.state
+      .transition(tournament._id, S.PENDING_PITCH_APPROVAL, S.DRAFT, {
+        where: { pitches: { $elemMatch: { _id: pitch._id, status: TournamentPitchStatus.PENDING } } },
+        set: {
+          'pitches.$[booking].status': TournamentPitchStatus.DECLINED,
+          'pitches.$[booking].decidedAt': now,
+          ...(reason?.trim() && { 'pitches.$[booking].declineReason': reason.trim() }),
+        },
+        arrayFilters: [{ 'booking._id': pitch._id }],
+      })
+      .catch(() => {
+        throw this.bookingNoLongerPending();
       });
 
-      return { message: 'Tournament started', fixtures, standings };
-    }
-
-    const bracket = this.buildBracket(teamSlots, tournament.maxTeams);
-
-    await this.tournamentRepository
-      .findRaw()
-      .updateOne(
-        { _id: tournamentId },
-        { $set: { status: TournamentStatus.STARTED, bracket } },
-      );
-
-    this.broadcast({
-      tournamentId,
-      locationId: tournament.location,
-      status: TournamentStatus.STARTED,
-      event: 'started',
-    });
-
-    return { message: 'Tournament started', bracket };
+    await this.announce(updated, [{
+      to: updated.organizer, type: NOTIFICATION_TYPE.TOURNAMENT_BOOKING_DECIDED,
+      title: `${pitch.name} declined`,
+      body: `The owner declined your booking for ${updated.name}${reason?.trim() ? `: ${reason.trim()}` : ''}. Pick another pitch and send it again.`,
+      key: `tournament-booking-decided:${pitch._id}:${now.getTime()}`, pitch,
+      email: {
+        decision: 'declined',
+        reasonLine: reason?.trim() ? ` Reason: ${reason.trim()}` : '',
+        nextLine: 'Your tournament is back in draft. Pick another pitch in the i-One app and send it again.',
+      },
+    }]);
+    return { bookingId, status: TournamentPitchStatus.DECLINED, tournamentStatus: updated.status };
   }
 
-  // ─── Match Result ──────────────────────────────────────────────────────────
-
-  async recordResult(tournamentId: string, matchIndex: number, dto: RecordMatchResultDto, organizerId: string) {
-    // Load only what's needed to find match metadata — avoids loading teams/etc
-    const tournament = await this.tournamentRepository
-      .findRaw()
-      .findById(tournamentId)
-      .select('organizer status type location bracket fixtures totalFixtures completedFixtures')
-      .lean() as any;
-
-    if (!tournament) throw new CustomHttpException('Tournament not found', HttpStatus.NOT_FOUND);
-    if (tournament.organizer.toString() !== organizerId)
-      throw new CustomHttpException('Only the organizer can record results', HttpStatus.FORBIDDEN);
-    if (tournament.status !== TournamentStatus.STARTED)
-      throw new CustomHttpException('Tournament is not in progress', HttpStatus.BAD_REQUEST);
-
-    if (tournament.type === TournamentType.LEAGUE) {
-      return this.recordLeagueResult(tournamentId, tournament, matchIndex, dto);
+  // ─── Cancel ──────────────────────────────────────────────────────────────
+  // Before any team can have paid (entries open in PR 2, which adds refunds
+  // here). Releases every pitch hold.
+  async cancel(id: string, userId: string, reason?: string): Promise<TournamentDetail> {
+    const current = await this.getOwnedByOrganiser(id, userId);
+    if (!CANCELLABLE.includes(current.status)) throw bad(`A ${current.status} tournament can't be cancelled`);
+    if (current.registeredTeams.length) {
+      throw bad('Teams have registered — cancelling with refunds is not available yet');
     }
 
-    const match: BracketMatch = tournament.bracket.find((m: BracketMatch) => m.matchIndex === matchIndex);
-    if (!match) throw new CustomHttpException('Match not found', HttpStatus.NOT_FOUND);
-    if (match.completed) throw new CustomHttpException('Match already completed', HttpStatus.BAD_REQUEST);
-    if (!match.home || !match.away) throw new CustomHttpException('Match is not ready — waiting for both teams', HttpStatus.BAD_REQUEST);
-    if (dto.homeScore === dto.awayScore)
-      throw new CustomHttpException('Draws are not allowed in knockout — use manual advance to pick a winner', HttpStatus.BAD_REQUEST);
+    const cancelled = await this.state.transition(current._id, current.status, S.CANCELLED, {
+      where: { registeredTeams: { $size: 0 } },
+      set: { cancelledReason: reason?.trim() || 'Cancelled by the organiser' },
+    });
 
-    const winner: TeamSlot = dto.homeScore > dto.awayScore ? match.home : match.away;
-    const isFinal = match.nextMatchIndex === null;
+    // Owners who were holding a slot for it hear that it's free again.
+    if (HOLDING_STATUSES.includes(current.status)) {
+      await this.announce(
+        cancelled,
+        cancelled.pitches
+          .filter((p) => p.status !== TournamentPitchStatus.DECLINED && p.owner && !p.owner.equals(cancelled.organizer))
+          .map((pitch) => ({
+            to: pitch.owner!, type: NOTIFICATION_TYPE.TOURNAMENT_CANCELLED,
+            title: `${cancelled.name} was cancelled`, body: `Your pitch ${pitch.name} is free again for those dates.`,
+            key: `tournament-cancelled:${cancelled._id}:${pitch._id}`, pitch,
+          })),
+      );
+    }
+    return this.detail(id, userId);
+  }
 
-    const arrayFilters: any[] = [{ 'match.matchIndex': matchIndex }];
-    const setOp: Record<string, any> = {
-      'bracket.$[match].homeScore': dto.homeScore,
-      'bracket.$[match].awayScore': dto.awayScore,
-      'bracket.$[match].winner': winner,
-      'bracket.$[match].completed': true,
+  // ─── Reading ─────────────────────────────────────────────────────────────
+  async list(query: ListTournamentsQueryDto) {
+    const page = query.page ?? 1;
+    const limit = query.limit ?? 20;
+    const { tournaments, total } = await this.tournaments.listPublic({
+      format: query.format,
+      date: query.date,
+      city: query.city,
+      q: query.q?.trim() || undefined,
+      page,
+      limit,
+    });
+    return { tournaments: tournaments.map(toTournamentSnapshot), pagination: { page, limit, total } };
+  }
+
+  async mine(userId: string) {
+    return (await this.tournaments.findOrganisedBy(oid(userId))).map(toTournamentSnapshot);
+  }
+
+  // Drafts are only visible to their organiser; a tournament waiting for
+  // approval also to the owners asked.
+  async detail(id: string, viewerId?: string): Promise<TournamentDetail> {
+    const tournament = await this.tournaments
+      .findRaw()
+      .findById(oid(id))
+      .populate('organizer', PUBLIC_USER_FIELDS)
+      .lean<Omit<Tournament, 'organizer'> & { organizer: { _id: Types.ObjectId } | null }>()
+      .exec();
+    // The organiser can be null after their account was deleted.
+    const organiserId = tournament?.organizer?._id.toString();
+    if (!tournament || !this.canSee(tournament, viewerId, organiserId)) {
+      throw new CustomHttpException('Tournament not found', HttpStatus.NOT_FOUND);
+    }
+    return {
+      ...toTournamentSnapshot({ ...tournament, organizer: tournament.organizer?._id } as Tournament),
+      organizer: tournament.organizer,
+      isOrganiser: !!viewerId && organiserId === viewerId,
     };
-
-    if (!isFinal) {
-      const slot = match.nextMatchSlot === 'home' ? 'home' : 'away';
-      arrayFilters.push({ 'next.matchIndex': match.nextMatchIndex });
-      setOp[`bracket.$[next].${slot}`] = winner;
-    } else {
-      setOp['winner'] = winner;
-      setOp['status'] = TournamentStatus.COMPLETED;
-    }
-
-    await this.tournamentRepository
-      .findRaw()
-      .updateOne({ _id: tournamentId }, { $set: setOp }, { arrayFilters });
-
-    this.broadcast({
-      tournamentId,
-      locationId: tournament.location,
-      status: isFinal ? TournamentStatus.COMPLETED : TournamentStatus.STARTED,
-      event: 'result',
-      matchIndex,
-      homeScore: dto.homeScore,
-      awayScore: dto.awayScore,
-      winner,
-      isFinal,
-    });
-
-    return { message: 'Result recorded', winner, isFinal };
   }
 
-  // League result: one atomic $set + $inc updates the fixture and both teams'
-  // standings rows in place — O(1) regardless of league size, no table recompute.
-  private async recordLeagueResult(tournamentId: string, tournament: any, matchIndex: number, dto: RecordMatchResultDto) {
-    const fixture: LeagueFixture = tournament.fixtures.find((f: LeagueFixture) => f.matchIndex === matchIndex);
-    if (!fixture) throw new CustomHttpException('Fixture not found', HttpStatus.NOT_FOUND);
-    if (fixture.completed) throw new CustomHttpException('Fixture already completed', HttpStatus.BAD_REQUEST);
-    if (!fixture.home || !fixture.away) throw new CustomHttpException('Fixture is not ready — waiting for both teams', HttpStatus.BAD_REQUEST);
-
-    const homeOutcome = dto.homeScore > dto.awayScore ? 'win' : dto.homeScore < dto.awayScore ? 'loss' : 'draw';
-    const awayOutcome = homeOutcome === 'win' ? 'loss' : homeOutcome === 'loss' ? 'win' : 'draw';
-    const pointsFor = (outcome: 'win' | 'draw' | 'loss') => (outcome === 'win' ? 3 : outcome === 'draw' ? 1 : 0);
-
-    const isFinal = tournament.completedFixtures + 1 === tournament.totalFixtures;
-
-    await this.tournamentRepository
-      .findRaw()
-      .updateOne(
-        { _id: tournamentId },
-        {
-          $set: {
-            'fixtures.$[fx].homeScore': dto.homeScore,
-            'fixtures.$[fx].awayScore': dto.awayScore,
-            'fixtures.$[fx].completed': true,
-          },
-          $inc: {
-            completedFixtures: 1,
-            'standings.$[home].played': 1,
-            'standings.$[home].wins': homeOutcome === 'win' ? 1 : 0,
-            'standings.$[home].draws': homeOutcome === 'draw' ? 1 : 0,
-            'standings.$[home].losses': homeOutcome === 'loss' ? 1 : 0,
-            'standings.$[home].goalsFor': dto.homeScore,
-            'standings.$[home].goalsAgainst': dto.awayScore,
-            'standings.$[home].goalDifference': dto.homeScore - dto.awayScore,
-            'standings.$[home].points': pointsFor(homeOutcome),
-            'standings.$[away].played': 1,
-            'standings.$[away].wins': awayOutcome === 'win' ? 1 : 0,
-            'standings.$[away].draws': awayOutcome === 'draw' ? 1 : 0,
-            'standings.$[away].losses': awayOutcome === 'loss' ? 1 : 0,
-            'standings.$[away].goalsFor': dto.awayScore,
-            'standings.$[away].goalsAgainst': dto.homeScore,
-            'standings.$[away].goalDifference': dto.awayScore - dto.homeScore,
-            'standings.$[away].points': pointsFor(awayOutcome),
-          },
-        },
-        {
-          arrayFilters: [
-            { 'fx.matchIndex': matchIndex },
-            { 'home.teamId': fixture.home.teamId },
-            { 'away.teamId': fixture.away.teamId },
-          ],
-        },
-      );
-
-    this.broadcast({
-      tournamentId,
-      locationId: tournament.location,
-      status: isFinal ? TournamentStatus.COMPLETED : TournamentStatus.STARTED,
-      event: 'result',
-      matchIndex,
-      homeScore: dto.homeScore,
-      awayScore: dto.awayScore,
-      isFinal,
-    });
-
-    if (isFinal) {
-      await this.completeLeague(tournamentId, tournament.location);
-    }
-
-    return { message: 'Result recorded', isFinal };
+  // For guests: the public snapshot only, and only once it's listed.
+  async publicSnapshot(id: string): Promise<TournamentSnapshot> {
+    const tournament = await this.tournaments.findRaw().findById(oid(id)).lean<Tournament>().exec();
+    if (!tournament || !this.canSee(tournament)) throw new CustomHttpException('Tournament not found', HttpStatus.NOT_FOUND);
+    return toTournamentSnapshot(tournament);
   }
 
-  // Final matchday just completed — read the (now fully updated) table once,
-  // rank it, and persist the winner. One-time O(n log n) cost at completion.
-  private async completeLeague(tournamentId: string, locationId?: string | Types.ObjectId) {
-    const doc = await this.tournamentRepository
-      .findRaw()
-      .findById(tournamentId)
-      .select('standings')
-      .lean() as any;
+  // Who may open the live stream: anyone who may see the tournament.
+  async assertCanWatch(id: string, viewerId?: string): Promise<void> {
+    const tournament = await this.tournaments.findRaw().findById(oid(id)).select('status organizer pitches.owner').lean<Tournament>().exec();
+    if (!tournament || !this.canSee(tournament, viewerId, tournament.organizer?.toString())) {
+      throw new CustomHttpException('Tournament not found', HttpStatus.NOT_FOUND);
+    }
+  }
 
-    const ranked = [...doc.standings].sort(
-      (a: LeagueStanding, b: LeagueStanding) =>
-        b.points - a.points || b.goalDifference - a.goalDifference || b.goalsFor - a.goalsFor,
+  // ─── Helpers ─────────────────────────────────────────────────────────────
+  private canSee(t: Pick<Tournament, 'status' | 'pitches'>, viewerId?: string, organiserId?: string): boolean {
+    if (viewerId && organiserId === viewerId) return true;
+    if (t.status === S.DRAFT) return false;
+    if (t.status === S.PENDING_PITCH_APPROVAL) return !!viewerId && t.pitches.some((p) => p.owner?.toString() === viewerId);
+    return true;
+  }
+
+  private async getOwnedByOrganiser(id: string, userId: string): Promise<Tournament> {
+    const tournament = await this.tournaments.findRaw().findById(oid(id)).lean<Tournament>().exec();
+    if (!tournament) throw new CustomHttpException('Tournament not found', HttpStatus.NOT_FOUND);
+    if (tournament.organizer.toString() !== userId) {
+      throw new CustomHttpException('Only the organiser can do this', HttpStatus.FORBIDDEN);
+    }
+    return tournament;
+  }
+
+  private async getBookingForOwner(bookingId: string, ownerId: string) {
+    const tournament = await this.tournaments.findByBookingId(oid(bookingId));
+    const pitch = tournament?.pitches.find((p) => p._id.toString() === bookingId);
+    if (!tournament || !pitch) throw new CustomHttpException('Booking not found', HttpStatus.NOT_FOUND);
+    if (pitch.owner?.toString() !== ownerId) {
+      throw new CustomHttpException('Only the owner of this pitch can decide this booking', HttpStatus.FORBIDDEN);
+    }
+    return { tournament, pitch };
+  }
+
+  private bookingNoLongerPending() {
+    return new CustomHttpException('This booking has already been decided or withdrawn', HttpStatus.CONFLICT);
+  }
+
+  private windowsFrom(days: DayInput[]): DayWindow[] {
+    const result = windowsOrProblem(days.map(({ date, startTime, mustFinishBy }) => ({ date, startTime, mustFinishBy })));
+    if ('problem' in result) throw bad(result.problem);
+    return result.windows;
+  }
+
+  private setupInput(dto: CreateTournamentDto): SetupInput {
+    return {
+      format: dto.format,
+      teamCount: dto.teamCount,
+      groups: dto.groups,
+      thirdPlaceMatch: dto.thirdPlaceMatch,
+      squadSize: dto.squadSize,
+      playersPerSide: dto.playersPerSide,
+      matchLengthMin: dto.matchLengthMin,
+      changeoverMin: dto.changeoverMin ?? 10,
+      days: dto.days,
+      entry: { mode: dto.entry.mode, amount: dto.entry.amount, closesAt: new Date(dto.entry.closesAt) },
+      prize: dto.prize,
+    };
+  }
+
+  private toDto(t: Tournament): CreateTournamentDto {
+    return {
+      name: t.name,
+      description: t.description,
+      format: t.format,
+      teamCount: t.teamCount,
+      groups: t.groups,
+      thirdPlaceMatch: t.thirdPlaceMatch,
+      squadSize: t.squadSize,
+      playersPerSide: t.playersPerSide,
+      matchLengthMin: t.matchLengthMin,
+      changeoverMin: t.changeoverMin,
+      days: t.days.map(({ date, startTime, mustFinishBy }) => ({ date, startTime, mustFinishBy })),
+      city: t.city,
+      pitchIds: t.pitches.map((p) => p.location.toString()),
+      entry: t.entry,
+      prize: t.prize,
+    };
+  }
+
+  // Validates the settings and builds the stored fields: day windows, pitch
+  // requests with the owners' current prices (if set), and the city check.
+  // Approvals already given survive an edit only if the pitch and days are
+  // unchanged; the organiser's own pitches never need approval.
+  private async buildSetup(dto: CreateTournamentDto, organiser: Types.ObjectId, previous?: Tournament) {
+    const input = this.setupInput(dto);
+    const problem = setupProblem(input);
+    if (problem) throw bad(problem);
+    const windows = this.windowsFrom(input.days);
+
+    const ids = dto.pitchIds.map(oid);
+    const found = await this.locations.findListed(ids);
+    if (found.length !== ids.length) throw bad('Some of these pitches are not listed on i-One');
+
+    // Listed by the organiser's city; a pitch that knows its city must agree.
+    const elsewhere = found.find((p) => p.city && p.city !== dto.city);
+    if (elsewhere) throw bad(`${elsewhere.name} is in ${elsewhere.city}, not ${dto.city}`);
+
+    for (const location of found) {
+      const outside = windows.find((w) => !withinOpeningHours(location, w.startsAt, w.endsAt));
+      if (outside) {
+        throw bad(`${location.name} isn't open ${outside.startTime}–${outside.mustFinishBy} (hours ${location.openingHour}–${location.closingHour})`);
+      }
+    }
+
+    const sameDays =
+      !!previous &&
+      previous.days.map((d) => `${d.date} ${d.startTime} ${d.mustFinishBy}`).join() ===
+        windows.map((d) => `${d.date} ${d.startTime} ${d.mustFinishBy}`).join();
+    const totalHours = windows.reduce((sum, w) => sum + w.minutes, 0) / 60;
+
+    const pitches: TournamentPitch[] = ids.map((id) => {
+      const location = found.find((p) => p._id.equals(id))!;
+      const before = previous?.pitches.find((p) => p.location.equals(id));
+      // Nobody to ask (no owner), or it's the organiser's own: approved.
+      const own = !location.owner || location.owner.equals(organiser);
+      const keepApproval = sameDays && before?.status === TournamentPitchStatus.APPROVED;
+      // A decline stands for the same dates (the organiser must remove or
+      // swap that pitch); new dates are a new request.
+      const keepDecline = sameDays && before?.status === TournamentPitchStatus.DECLINED;
+      const status =
+        own || keepApproval
+          ? TournamentPitchStatus.APPROVED
+          : keepDecline
+            ? TournamentPitchStatus.DECLINED
+            : TournamentPitchStatus.PENDING;
+      return {
+        _id: before?._id ?? new Types.ObjectId(),
+        location: location._id as Types.ObjectId,
+        ...(location.owner && { owner: location.owner }),
+        name: location.name,
+        hirePerHour: location.tournamentHirePerHour ?? null,
+        hireTotal: location.tournamentHirePerHour ? Math.round(location.tournamentHirePerHour * totalHours) : null,
+        status,
+        ...(status !== TournamentPitchStatus.PENDING && { decidedAt: before?.decidedAt ?? new Date() }),
+        ...(keepDecline && before?.declineReason && { declineReason: before.declineReason }),
+      };
+    });
+
+    return {
+      format: dto.format,
+      teamCount: dto.teamCount,
+      groups: dto.format === TournamentFormat.GROUPS_KNOCKOUT ? dto.groups : undefined,
+      thirdPlaceMatch: dto.thirdPlaceMatch === true,
+      squadSize: dto.squadSize,
+      playersPerSide: dto.playersPerSide,
+      matchLengthMin: dto.matchLengthMin,
+      changeoverMin: dto.changeoverMin ?? 10,
+      days: windows.map(({ date, startTime, mustFinishBy, startsAt, endsAt }) => ({ date, startTime, mustFinishBy, startsAt, endsAt })),
+      startsAt: windows[0].startsAt,
+      endsAt: windows[windows.length - 1].endsAt,
+      pitches,
+      city: dto.city,
+      entry: { mode: dto.entry.mode, amount: dto.entry.amount, closesAt: new Date(dto.entry.closesAt) },
+      prize: toPrize(dto.prize),
+    };
+  }
+
+  private async notifyOwnersOfRequest(t: Tournament) {
+    await this.announce(
+      t,
+      t.pitches
+        .filter((p) => p.status === TournamentPitchStatus.PENDING && p.owner)
+        .map((pitch) => ({
+          to: pitch.owner!, type: NOTIFICATION_TYPE.TOURNAMENT_BOOKING_REQUEST,
+          title: `Tournament booking request: ${pitch.name}`,
+          body: `${t.name} wants your pitch ${whenLabel(t)}. Tap to approve or decline.`,
+          key: `tournament-booking-request:${pitch._id}:${t.submittedAt?.getTime()}`, pitch,
+          payload: { bookingId: pitch._id.toString() },
+        })),
     );
-    const champion = ranked[0];
-    const winner: TeamSlot | null = champion
-      ? { teamId: champion.teamId, name: champion.name, logo: champion.logo }
-      : null;
-
-    await this.tournamentRepository
-      .findRaw()
-      .updateOne({ _id: tournamentId }, { $set: { status: TournamentStatus.COMPLETED, winner } });
-
-    this.broadcast({
-      tournamentId,
-      locationId,
-      status: TournamentStatus.COMPLETED,
-      event: 'completed',
-      winner,
-      isFinal: true,
-    });
   }
 
-  async manualAdvance(tournamentId: string, matchIndex: number, dto: ManualAdvanceDto, organizerId: string) {
-    const tournament = await this.tournamentRepository
-      .findRaw()
-      .findById(tournamentId)
-      .select('organizer status type location bracket')
-      .lean() as any;
-
-    if (!tournament) throw new CustomHttpException('Tournament not found', HttpStatus.NOT_FOUND);
-    if (tournament.organizer.toString() !== organizerId)
-      throw new CustomHttpException('Only the organizer can advance teams', HttpStatus.FORBIDDEN);
-    if (tournament.status !== TournamentStatus.STARTED)
-      throw new CustomHttpException('Tournament is not in progress', HttpStatus.BAD_REQUEST);
-    if (tournament.type !== TournamentType.KNOCKOUT)
-      throw new CustomHttpException('Manual advance only applies to knockout tournaments — leagues accept draws as valid results', HttpStatus.BAD_REQUEST);
-
-    const match: BracketMatch = tournament.bracket.find((m: BracketMatch) => m.matchIndex === matchIndex);
-    if (!match) throw new CustomHttpException('Match not found', HttpStatus.NOT_FOUND);
-    if (match.completed) throw new CustomHttpException('Match already completed', HttpStatus.BAD_REQUEST);
-    if (!match.home || !match.away) throw new CustomHttpException('Match is not ready — waiting for both teams', HttpStatus.BAD_REQUEST);
-
-    const winner: TeamSlot = dto.winner === 'home' ? match.home : match.away;
-    const isFinal = match.nextMatchIndex === null;
-
-    const arrayFilters: any[] = [{ 'match.matchIndex': matchIndex }];
-    const setOp: Record<string, any> = {
-      'bracket.$[match].winner': winner,
-      'bracket.$[match].completed': true,
-    };
-
-    if (!isFinal) {
-      const slot = match.nextMatchSlot === 'home' ? 'home' : 'away';
-      arrayFilters.push({ 'next.matchIndex': match.nextMatchIndex });
-      setOp[`bracket.$[next].${slot}`] = winner;
-    } else {
-      setOp['winner'] = winner;
-      setOp['status'] = TournamentStatus.COMPLETED;
-    }
-
-    await this.tournamentRepository
-      .findRaw()
-      .updateOne({ _id: tournamentId }, { $set: setOp }, { arrayFilters });
-
-    this.broadcast({
-      tournamentId,
-      locationId: tournament.location,
-      status: isFinal ? TournamentStatus.COMPLETED : TournamentStatus.STARTED,
-      event: 'advance',
-      matchIndex,
-      winner,
-      isFinal,
-    });
-
-    return { message: 'Team advanced', winner, isFinal };
-  }
-
-  async scheduleMatch(tournamentId: string, matchIndex: number, dto: ScheduleMatchDto, organizerId: string) {
-    const tournament = await this.tournamentRepository
-      .findRaw()
-      .findById(tournamentId)
-      .select('organizer status type location')
-      .lean() as any;
-
-    if (!tournament) throw new CustomHttpException('Tournament not found', HttpStatus.NOT_FOUND);
-    if (tournament.organizer.toString() !== organizerId)
-      throw new CustomHttpException('Only the organizer can schedule matches', HttpStatus.FORBIDDEN);
-    if (tournament.status !== TournamentStatus.STARTED)
-      throw new CustomHttpException('Tournament is not in progress', HttpStatus.BAD_REQUEST);
-
-    const field = tournament.type === TournamentType.LEAGUE ? 'fixtures' : 'bracket';
-
-    await this.tournamentRepository
-      .findRaw()
-      .updateOne(
-        { _id: tournamentId },
-        { $set: { [`${field}.$[match].scheduledTime`]: dto.scheduledTime } },
-        { arrayFilters: [{ 'match.matchIndex': matchIndex }] },
+  // Every tournament notification goes out three ways, like session ones:
+  // in-app (the user's notifications stream) and push via the outbox, and an
+  // email. Emails go only for notifications newly queued (the dedupe key), so
+  // a retried request never emails twice. Never throws: the change that
+  // caused it has already happened.
+  private async announce(t: Tournament, items: Announcement[]): Promise<void> {
+    if (!items.length) return;
+    try {
+      const queued = await this.outbox.enqueueManyReturningKeys(
+        items.map((item) => ({
+          params: {
+            type: item.type,
+            targetUserId: item.to.toString(),
+            title: item.title,
+            body: item.body,
+            payload: { tournamentId: t._id.toString(), ...item.payload },
+          },
+          options: { dedupeKey: item.key },
+        })),
       );
 
-    this.broadcast({
-      tournamentId,
-      locationId: tournament.location,
-      status: tournament.status,
-      event: 'scheduled',
-      matchIndex,
-      scheduledTime: dto.scheduledTime,
-    });
-
-    return { message: 'Match scheduled' };
+      const contacts = await this.users.contactsOf(items.map((item) => item.to));
+      const byType = new Map<NOTIFICATION_TYPE, EmailBatchParams['recipients']>();
+      for (const item of items.filter((i) => queued.has(i.key))) {
+        const contact = contacts.get(item.to.toString());
+        if (!contact?.email) continue;
+        const recipients = byType.get(item.type) ?? [];
+        recipients.push({
+          to: contact.email,
+          // Every recipient gets every field (TOURNAMENT_EMAIL_FIELDS): batch
+          // providers take the field names from the first recipient.
+          variables: {
+            firstName: contact.firstName || 'there',
+            tournamentName: t.name,
+            when: whenLabel(t),
+            pitchName: item.pitch?.name ?? '',
+            hire: item.pitch ? hireLabel(item.pitch) : '',
+            decision: '',
+            reasonLine: '',
+            nextLine: '',
+            ...item.email,
+          },
+        });
+        byType.set(item.type, recipients);
+      }
+      for (const [type, recipients] of byType) await this.notifications.sendEmailBatch({ type, recipients });
+    } catch (error) {
+      this.logger.error(`Failed to send tournament notifications for ${t._id}: ${(error as Error).message}`);
+    }
   }
 }

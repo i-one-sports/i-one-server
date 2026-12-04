@@ -20,6 +20,10 @@ const BATCH_TEMPLATE_BY_TYPE: Partial<Record<NOTIFICATION_TYPE, string>> = {
   [NOTIFICATION_TYPE.SESSION_AT_RISK]: 'session-at-risk',
   [NOTIFICATION_TYPE.SESSION_AUTO_CANCELLED]: 'session-auto-cancelled',
   [NOTIFICATION_TYPE.ACCOUNT_DELETED]: 'account-deleted',
+  [NOTIFICATION_TYPE.TOURNAMENT_BOOKING_REQUEST]: 'tournament-booking-request',
+  [NOTIFICATION_TYPE.TOURNAMENT_BOOKING_DECIDED]: 'tournament-booking-decided',
+  [NOTIFICATION_TYPE.TOURNAMENT_OPEN]: 'tournament-open',
+  [NOTIFICATION_TYPE.TOURNAMENT_CANCELLED]: 'tournament-cancelled',
 };
 
 @Injectable()

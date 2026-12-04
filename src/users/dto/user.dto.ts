@@ -111,7 +111,7 @@ export class registerUserRequest {
 
   @IsEnum(PLAYER_POSITION)
   @IsNotEmpty()
-  position: PLAYER_POSITION; // MF, ST, DF
+  position: PLAYER_POSITION; // GK, DF, MF, FW, ST
 
   @IsNotEmpty()
   location: LocationCoordinates;

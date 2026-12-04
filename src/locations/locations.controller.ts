@@ -16,7 +16,7 @@ import {
 } from '@nestjs/common';
 import { JwtAuthGuard } from 'src/auth/guards/jwt.guard';
 import { LocationsService } from './locations.service';
-import { CreateLocationDto, UpdateLocationPricingDto, UpdateMonthlyPassSalesDto, UpdateOpeningHoursDto, UpdatePitchConditionDto, ViewNearbyLocationsDto } from './dto/location.dto';
+import { CreateLocationDto, UpdateLocationPricingDto, UpdateMonthlyPassSalesDto, UpdateOpeningHoursDto, UpdateTournamentPricingDto, UpdatePitchCityDto, UpdatePitchConditionDto, ViewNearbyLocationsDto } from './dto/location.dto';
 import { CurrentUser, IsOwner, UploadType, User, IsOwnerGuard } from '@app/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import * as multer from 'multer'
@@ -211,6 +211,30 @@ export class LocationsController {
       @Body() data: UpdateMonthlyPassSalesDto,
     ) {
       return this.locationsService.setMonthlyPassSalesPaused(locationId, user._id.toString(), data.paused);
+    }
+
+    // Which of our cities the pitch is in. Needed before it can take
+    // tournament bookings — tournaments are listed by city.
+    @UseGuards(IsOwnerGuard)
+    @Patch(':locationId/city')
+    async updatePitchCity(
+      @IsOwner() user: User,
+      @Param('locationId') locationId: string,
+      @Body() data: UpdatePitchCityDto,
+    ) {
+      return this.locationsService.updatePitchCity(locationId, user._id.toString(), data);
+    }
+
+    // The owner's tournament hire price (kobo/hr) and whether the pitch takes
+    // tournament bookings. Display only — the organiser pays the owner directly.
+    @UseGuards(IsOwnerGuard)
+    @Patch(':locationId/tournament-pricing')
+    async updateTournamentPricing(
+      @IsOwner() user: User,
+      @Param('locationId') locationId: string,
+      @Body() data: UpdateTournamentPricingDto,
+    ) {
+      return this.locationsService.updateTournamentPricing(locationId, user._id.toString(), data);
     }
 
     @UseGuards(IsOwnerGuard)

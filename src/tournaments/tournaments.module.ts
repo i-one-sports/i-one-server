@@ -1,36 +1,40 @@
-import { Team, TeamSchema, Tournament, TournamentSchema, User, UserSchema, Location, LocationSchema } from '@app/common';
+import { Location, LocationSchema, Session, SessionSchema, Team, TeamSchema, Tournament, TournamentSchema, User, UserSchema } from '@app/common';
 import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
-import { TeamRepository } from './teams.repository';
-import { UserRepository } from 'src/users/users.repository';
-import { TeamsService } from './teams.service';
-import { TournamentsService } from './tournaments.service';
-import { TournamentRepository } from './tournaments.repository';
-import { TournamentsController } from './tournaments.controller';
 import { LocationRepository } from 'src/locations/locations.repository';
+import { SessionRepository } from 'src/sessions/sessions.repository';
+import { UserRepository } from 'src/users/users.repository';
+import { NotificationsModule } from 'src/notifications/notifications.module';
+import { TeamRepository } from './teams.repository';
+import { TournamentRepository } from './tournaments.repository';
+import { TournamentsService } from './tournaments.service';
+import { TournamentStateService } from './tournament-state.service';
 import { TournamentEventService } from './tournament-event.service';
-import { BillingModule } from 'src/billing/billing.module';
+import { TournamentsController } from './tournaments.controller';
+import { PitchOwnerBookingsController } from './pitch-owner-bookings.controller';
 
 @Module({
   imports: [
-    BillingModule,
+    NotificationsModule,
     MongooseModule.forFeature([
-      { name: User.name, schema: UserSchema },
       { name: Tournament.name, schema: TournamentSchema },
       { name: Team.name, schema: TeamSchema },
       { name: Location.name, schema: LocationSchema },
+      { name: Session.name, schema: SessionSchema },
+      { name: User.name, schema: UserSchema },
     ]),
   ],
-  controllers: [TournamentsController],
+  controllers: [TournamentsController, PitchOwnerBookingsController],
   providers: [
-    TeamRepository,
-    UserRepository,
-    LocationRepository,
     TournamentRepository,
-    TeamsService,
+    TeamRepository,
+    LocationRepository,
+    SessionRepository,
+    UserRepository,
     TournamentsService,
+    TournamentStateService,
     TournamentEventService,
   ],
-  exports: [TeamsService, TournamentsService],
+  exports: [TournamentsService, TournamentStateService],
 })
 export class TournamentsModule {}

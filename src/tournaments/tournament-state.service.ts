@@ -1,0 +1,111 @@
+import { HttpStatus, Injectable, Logger } from '@nestjs/common';
+import { CustomHttpException, Tournament, TournamentEventType, TournamentStatus } from '@app/common';
+import { ClientSession, FilterQuery, Types, UpdateQuery } from 'mongoose';
+import { TournamentRepository } from './tournaments.repository';
+import { TournamentEventService } from './tournament-event.service';
+import { toTournamentSnapshot } from './tournament-snapshot';
+
+const S = TournamentStatus;
+
+// Every legal status move. Anything else is a bug in the caller.
+export const TRANSITIONS: Record<TournamentStatus, TournamentStatus[]> = {
+  // → OPEN directly when every pitch is the organiser's own (nothing to approve).
+  [S.DRAFT]: [S.PENDING_PITCH_APPROVAL, S.OPEN, S.CANCELLED],
+  // → DRAFT when an owner declines: the organiser swaps the pitch and resubmits.
+  [S.PENDING_PITCH_APPROVAL]: [S.OPEN, S.DRAFT, S.CANCELLED],
+  [S.OPEN]: [S.TEAMS_LOCKED, S.AWAITING_DECISION, S.CANCELLED],
+  [S.AWAITING_DECISION]: [S.OPEN, S.CANCELLED],
+  [S.TEAMS_LOCKED]: [S.SCHEDULED, S.CANCELLED],
+  [S.SCHEDULED]: [S.LIVE, S.CANCELLED],
+  [S.LIVE]: [S.COMPLETED],
+  [S.COMPLETED]: [],
+  [S.CANCELLED]: [],
+};
+
+export function canMove(from: TournamentStatus, to: TournamentStatus): boolean {
+  return TRANSITIONS[from].includes(to);
+}
+
+export interface TransitionOptions {
+  set?: UpdateQuery<Tournament>['$set'];
+  // Extra conditions the document must still meet (checked atomically).
+  where?: FilterQuery<Tournament>;
+  // For `$[name]` paths in `set`.
+  arrayFilters?: Array<Record<string, unknown>>;
+  // Inside a transaction: the caller must publish after it commits.
+  tx?: ClientSession;
+}
+
+@Injectable()
+export class TournamentStateService {
+  private readonly logger = new Logger(TournamentStateService.name);
+
+  constructor(
+    private readonly tournaments: TournamentRepository,
+    private readonly events: TournamentEventService,
+  ) {}
+
+  // Moves the tournament from one of `from` to `to` in one atomic update:
+  // if it isn't in `from` any more (someone else moved it first), nothing is
+  // written and the caller gets a 409 naming the current status. Publishes
+  // status.changed unless it runs inside a transaction.
+  async transition(
+    id: Types.ObjectId,
+    from: TournamentStatus | TournamentStatus[],
+    to: TournamentStatus,
+    options: TransitionOptions = {},
+  ): Promise<Tournament> {
+    const fromList = Array.isArray(from) ? from : [from];
+    for (const f of fromList) {
+      if (!canMove(f, to)) throw new Error(`Illegal tournament transition ${f} → ${to}`);
+    }
+
+    const updated = await this.tournaments
+      .findRaw()
+      .findOneAndUpdate(
+        { ...options.where, _id: id, status: { $in: fromList } },
+        { $set: { ...options.set, status: to, statusChangedAt: new Date() } },
+        {
+          new: true,
+          lean: true,
+          ...(options.arrayFilters && { arrayFilters: options.arrayFilters }),
+          ...(options.tx && { session: options.tx }),
+        },
+      )
+      .exec();
+
+    if (!updated) {
+      const current = await this.tournaments.findRaw().findById(id).select('status').lean<{ status: TournamentStatus }>();
+      if (!current) throw new CustomHttpException('Tournament not found', HttpStatus.NOT_FOUND);
+      throw new CustomHttpException(
+        `This tournament is ${current.status} and can't be moved to ${to} — refresh and try again`,
+        HttpStatus.CONFLICT,
+      );
+    }
+
+    if (!options.tx) await this.publish(updated, 'status.changed');
+    return updated;
+  }
+
+  // Sends the tournament's public snapshot to everyone watching. Never
+  // throws: the write has already happened; a missed event is corrected by
+  // the next one (each carries the full snapshot).
+  async publish(tournament: Tournament | Types.ObjectId, event: TournamentEventType): Promise<void> {
+    try {
+      const doc =
+        tournament instanceof Types.ObjectId
+          ? await this.tournaments.findRaw().findById(tournament).lean<Tournament>()
+          : tournament;
+      if (!doc) return;
+      await this.events.emit({
+        tournamentId: doc._id.toString(),
+        event,
+        status: doc.status,
+        snapshot: toTournamentSnapshot(doc),
+        at: new Date().toISOString(),
+      });
+    } catch (error) {
+      this.logger.error(`Failed to publish ${event} for tournament ${String(tournament)}: ${(error as Error).message}`);
+    }
+  }
+}
