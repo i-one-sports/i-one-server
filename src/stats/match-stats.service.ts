@@ -7,6 +7,9 @@ import { MatchRepository } from 'src/matches/matches.repository';
 import { SetRepository } from 'src/sets/sets.repository';
 import { UserRepository } from 'src/users/users.repository';
 
+// Keepers and defenders earn a clean sheet when their side concedes nothing.
+const CLEAN_SHEET_POSITIONS = new Set<PLAYER_POSITION | undefined>([PLAYER_POSITION.GOALKEEPER, PLAYER_POSITION.DEFENDER]);
+
 // Results that feed stats. PENDING_CONFIRMATION (Referee mode on a captain's
 // phone) counts straight away; a dispute voids it.
 export const COUNTING_RESULTS = [MATCH_RESULT_STATUS.CONFIRMED, MATCH_RESULT_STATUS.PENDING_CONFIRMATION];
@@ -125,7 +128,7 @@ export class MatchStatsService {
           assists: assists.get(user) ?? 0,
           conceded,
           ...(position && { position }),
-          cleanSheet: position === PLAYER_POSITION.DEFENDER && conceded === 0,
+          cleanSheet: CLEAN_SHEET_POSITIONS.has(position) && conceded === 0,
           result: outcome(teamId),
           playedAt: match.endedAt,
           void: false,

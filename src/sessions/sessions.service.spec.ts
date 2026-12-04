@@ -1,3 +1,4 @@
+import { TournamentRepository } from 'src/tournaments/tournaments.repository';
 import { HttpStatus } from '@nestjs/common';
 import { Types } from 'mongoose';
 import {
@@ -22,7 +23,10 @@ describe('SessionsService', () => {
     updateMany: jest.Mock;
     delete: jest.Mock;
     findRaw: jest.Mock;
+    findSlotClash: jest.Mock;
   };
+  let tournamentRepository: { findSlotClash: jest.Mock };
+  let tournamentClash: { _id: Types.ObjectId; name: string } | null;
   let locationRepository: { find: jest.Mock; findOne: jest.Mock; findRaw: jest.Mock };
   // Raw models behind findRaw(), used by bookSlot inside the transaction.
   let sessionModel: { findOne: jest.Mock; findOneAndUpdate: jest.Mock };
@@ -64,8 +68,11 @@ describe('SessionsService', () => {
       updateMany: jest.fn(),
       delete: jest.fn(),
       findRaw: jest.fn(),
+      findSlotClash: jest.fn(async () => slotClash),
     };
     slotClash = null;
+    tournamentClash = null;
+    tournamentRepository = { findSlotClash: jest.fn(async () => tournamentClash) };
     sessionModel = {
       findOne: jest.fn(() => ({ lean: () => Promise.resolve(slotClash) })),
       findOneAndUpdate: jest.fn().mockResolvedValue({ _id: sessionId }),
@@ -116,6 +123,7 @@ describe('SessionsService', () => {
       connection as any,
       setsService as unknown as SetsService,
       monthlyPassService as unknown as MonthlyPassService,
+      tournamentRepository as unknown as TournamentRepository,
     );
     sessionRepository.findRaw.mockReturnValue(sessionModel);
   });
@@ -767,16 +775,18 @@ describe('SessionsService', () => {
         { $inc: { bookingVersion: 1 } },
         { session: tx },
       );
-      expect(sessionModel.findOne).toHaveBeenCalledWith(
-        {
-          _id: { $ne: sessionId },
-          location: locationId,
-          status: { $nin: [SESSION_STATUS.CANCELLED, SESSION_STATUS.REFUNDED] },
-          startTime: { $lt: new Date('2026-05-03T11:00:00.000Z') },
-          stopTime: { $gt: startTime },
-        },
-        { _id: 1 },
-        { session: tx },
+      expect(sessionRepository.findSlotClash).toHaveBeenCalledWith(
+        locationId,
+        startTime,
+        new Date('2026-05-03T11:00:00.000Z'),
+        tx,
+        sessionId,
+      );
+      expect(tournamentRepository.findSlotClash).toHaveBeenCalledWith(
+        locationId,
+        startTime,
+        new Date('2026-05-03T11:00:00.000Z'),
+        tx,
       );
       expect(sessionModel.findOneAndUpdate).toHaveBeenCalledWith(
         { _id: sessionId },
@@ -785,12 +795,20 @@ describe('SessionsService', () => {
       );
 
       const order = (m: jest.Mock) => m.mock.invocationCallOrder[0];
-      expect(order(locationModel.updateOne)).toBeLessThan(order(sessionModel.findOne));
-      expect(order(sessionModel.findOne)).toBeLessThan(order(sessionModel.findOneAndUpdate));
+      expect(order(locationModel.updateOne)).toBeLessThan(order(sessionRepository.findSlotClash));
+      expect(order(sessionRepository.findSlotClash)).toBeLessThan(order(tournamentRepository.findSlotClash));
+      expect(order(tournamentRepository.findSlotClash)).toBeLessThan(order(sessionModel.findOneAndUpdate));
     });
 
     it('rejects a clash at the same pitch with 409 and saves nothing', async () => {
       slotClash = { _id: new Types.ObjectId() };
+
+      await expect(configure()).rejects.toMatchObject({ status: HttpStatus.CONFLICT });
+      expect(sessionModel.findOneAndUpdate).not.toHaveBeenCalled();
+    });
+
+    it('rejects a slot held by a tournament with 409 and saves nothing', async () => {
+      tournamentClash = { _id: new Types.ObjectId(), name: 'Lekki Super Cup' };
 
       await expect(configure()).rejects.toMatchObject({ status: HttpStatus.CONFLICT });
       expect(sessionModel.findOneAndUpdate).not.toHaveBeenCalled();

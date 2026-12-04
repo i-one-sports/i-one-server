@@ -56,15 +56,42 @@ export enum UploadType {
   // RESOURCE_AVATAR = 'resources'
 }
 
+// Tournament lifecycle. Legal moves live in TournamentStateService.
 export enum TournamentStatus {
-  REGISTRATION = 'registration',
-  STARTED = 'started',
-  COMPLETED = 'completed',
+  DRAFT = 'DRAFT',
+  PENDING_PITCH_APPROVAL = 'PENDING_PITCH_APPROVAL',
+  OPEN = 'OPEN',
+  AWAITING_DECISION = 'AWAITING_DECISION',
+  TEAMS_LOCKED = 'TEAMS_LOCKED',
+  SCHEDULED = 'SCHEDULED',
+  LIVE = 'LIVE',
+  COMPLETED = 'COMPLETED',
+  CANCELLED = 'CANCELLED',
 }
 
-export enum TournamentType {
-  KNOCKOUT = 'knockout',
-  LEAGUE = 'league',
+export enum TournamentFormat {
+  KNOCKOUT = 'KNOCKOUT',
+  LEAGUE = 'LEAGUE',
+  GROUPS_KNOCKOUT = 'GROUPS_KNOCKOUT',
+}
+
+// Only the team entry fee moves through the app; pitch hire and prizes are
+// shown to players but settled offline between organiser, owners and winners.
+export enum TournamentFeeMode {
+  FREE = 'FREE',
+  PER_TEAM = 'PER_TEAM',
+}
+
+export enum TournamentPrizeType {
+  WINNER_TAKES_ALL = 'WINNER_TAKES_ALL',
+  TOP_THREE = 'TOP_THREE',
+  OTHER = 'OTHER',
+}
+
+export enum TournamentPitchStatus {
+  PENDING = 'PENDING',
+  APPROVED = 'APPROVED',
+  DECLINED = 'DECLINED',
 }
 
 export interface MatchScoreUpdateEvent {
@@ -139,17 +166,27 @@ export type MatchLifecycleEvent =
 
 export type MatchStreamEvent = MatchScoreUpdateEvent | MatchLifecycleEvent;
 
-// Broadcast over the same Redis pub/sub → SSE pipeline as MatchScoreUpdateEvent,
-// on its own channel — covers bracket (knockout) and fixture/standings (league) changes.
-export interface TournamentUpdateEvent {
-  tournamentId: string | Types.ObjectId;
-  locationId?: string | Types.ObjectId;
+export type TournamentEventType =
+  | 'status.changed'
+  | 'details.updated'
+  | 'pitch.updated'
+  | 'registration.updated'
+  | 'pool.updated'
+  | 'team.confirmed'
+  | 'fixtures.published'
+  | 'match.updated'
+  | 'standings.updated'
+  | 'bracket.updated'
+  | 'schedule.shifted'
+  | 'awards.updated';
+
+// Broadcast over Redis pub/sub → SSE on the tournament channel. Every event
+// carries the full public snapshot (not a diff), so a viewer that missed
+// events is correct again after the next one.
+export interface TournamentUpdateEvent<TSnapshot = unknown> {
+  tournamentId: string;
+  event: TournamentEventType;
   status: TournamentStatus;
-  event: 'started' | 'result' | 'advance' | 'scheduled' | 'completed';
-  matchIndex?: number;
-  homeScore?: number | null;
-  awayScore?: number | null;
-  winner?: { teamId: string | Types.ObjectId; name: string; logo: string } | null;
-  isFinal?: boolean;
-  scheduledTime?: Date | null;
+  snapshot: TSnapshot;
+  at: string; // ISO time the change was published
 }

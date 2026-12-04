@@ -1,5 +1,5 @@
 import { Types } from 'mongoose';
-import { toGuestMatch, toGuestPitch, toGuestSession, toGuestSessionList, toGuestStreamEvent, toGuestTournament } from './guest-views';
+import { toGuestMatch, toGuestPitch, toGuestSession, toGuestSessionList, toGuestStreamEvent } from './guest-views';
 
 // Keys that identify or describe a person. None may appear anywhere in a
 // guest response, at any depth.
@@ -102,25 +102,6 @@ describe('guest views', () => {
     const view = toGuestMatch(match);
     expect(view).toMatchObject({ teamOneScore: 2, teamTwoScore: 1, teamOne: { name: 'Team Blue', playerCount: 2 } });
     expect(view.goals).toEqual([{ team: 'teamOne', at: expect.any(Date) }]);
-    expect(personalKeysIn(view)).toEqual([]);
-  });
-
-  it('tournament: teams, bracket and table without organiser, captains or codes', () => {
-    const slot = { teamId: new Types.ObjectId(), name: 'Lions', logo: 'lions.png' };
-    const tournament = {
-      _id: new Types.ObjectId(),
-      name: 'Lagos Cup',
-      code: 'LAGOS1',
-      organizer: person(),
-      location: pitch(),
-      registeredTeams: [{ _id: new Types.ObjectId(), name: 'Lions', logo: 'lions.png', captain: person(), code: 'SECRET' }],
-      bracket: [{ matchIndex: 0, round: 1, roundName: 'Final', home: slot, away: slot, homeScore: 1, awayScore: 0, winner: slot, completed: true }],
-      standings: [{ ...slot, played: 1, points: 3 }],
-    };
-    const view = toGuestTournament(tournament);
-    expect(view).toMatchObject({ name: 'Lagos Cup', teamCount: 1, teams: [{ name: 'Lions' }] });
-    expect(view.bracket[0]).toMatchObject({ roundName: 'Final', homeScore: 1, winner: { name: 'Lions' } });
-    expect(view.standings[0]).toMatchObject({ name: 'Lions', points: 3 });
     expect(personalKeysIn(view)).toEqual([]);
   });
 

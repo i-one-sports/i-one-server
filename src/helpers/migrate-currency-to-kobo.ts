@@ -18,8 +18,6 @@ import { SessionPaymentSchema, SessionPayment } from '@app/common/schemas/sessio
 import { WalletSchema, Wallet } from '@app/common/schemas/wallet.schema';
 import { TransactionSchema, Transaction } from '@app/common/schemas/transaction.schema';
 import { LedgerEntrySchema, LedgerEntry } from '@app/common/schemas/ledger-entry.schema';
-import { TournamentPaymentSchema, TournamentPayment } from '@app/common/schemas/tournament-payment.schema';
-import { TournamentSchema, Tournament } from '@app/common/schemas/tournament.schema';
 import { PlatformCommissionSchema, PlatformCommission } from '@app/common/schemas/platform-commission.schema';
 
 const MONGO_URI = process.env.MONGODB_URI;
@@ -37,8 +35,6 @@ const SessionPaymentModel = model<SessionPayment>('SessionPayment', SessionPayme
 const WalletModel = model<Wallet>('Wallet', WalletSchema);
 const TransactionModel = model<Transaction>('Transaction', TransactionSchema);
 const LedgerEntryModel = model<LedgerEntry>('LedgerEntry', LedgerEntrySchema);
-const TournamentPaymentModel = model<TournamentPayment>('TournamentPayment', TournamentPaymentSchema);
-const TournamentModel = model<Tournament>('Tournament', TournamentSchema);
 const PlatformCommissionModel = model<PlatformCommission>('PlatformCommission', PlatformCommissionSchema);
 
 // $mul only touches documents where the field actually exists and isn't
@@ -72,14 +68,12 @@ async function migrate() {
 
     console.log('Converting currency fields from naira to kobo (×100)...\n');
 
-    await multiplyFields(LocationModel, ['paymentPerPersonHourly', 'paymentPerPersonMonthly', 'tournamentFee'], 'Location');
+    await multiplyFields(LocationModel, ['paymentPerPersonHourly', 'paymentPerPersonMonthly'], 'Location');
     await multiplyFields(SessionModel, ['paymentAmount'], 'Session');
     await multiplyFields(SessionPaymentModel, ['amount', 'baseAmount', 'commissionAmount'], 'SessionPayment');
     await multiplyFields(WalletModel, ['balance', 'ledgerBalance'], 'Wallet');
     await multiplyFields(TransactionModel, ['amount', 'balanceBefore', 'balanceAfter'], 'Transaction');
     await multiplyFields(LedgerEntryModel, ['amount', 'balanceAfter'], 'LedgerEntry');
-    await multiplyFields(TournamentPaymentModel, ['amount'], 'TournamentPayment');
-    await multiplyFields(TournamentModel, ['prizeMoney', 'registrationFee'], 'Tournament');
     await multiplyFields(PlatformCommissionModel, ['baseAmount', 'commissionAmount'], 'PlatformCommission');
 
     await MigrationModel.create({ _id: MIGRATION_ID, appliedAt: new Date() });

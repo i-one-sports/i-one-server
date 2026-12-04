@@ -27,6 +27,14 @@ export enum NOTIFICATION_TYPE {
   SESSION_AUTO_CANCELLED = 'SESSION_AUTO_CANCELLED',
   // Confirmation that the user's account was deleted (Apple 5.1.1(v)).
   ACCOUNT_DELETED = 'ACCOUNT_DELETED',
+  // A tournament organiser asked to use the owner's pitch.
+  TOURNAMENT_BOOKING_REQUEST = 'TOURNAMENT_BOOKING_REQUEST',
+  // An owner approved or declined the organiser's pitch request.
+  TOURNAMENT_BOOKING_DECIDED = 'TOURNAMENT_BOOKING_DECIDED',
+  // All pitches approved — the tournament is open for entries.
+  TOURNAMENT_OPEN = 'TOURNAMENT_OPEN',
+  // The organiser cancelled; owners' held slots are released.
+  TOURNAMENT_CANCELLED = 'TOURNAMENT_CANCELLED',
   // future types added here as new notifications are built
 }
 

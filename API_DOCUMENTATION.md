@@ -58,7 +58,7 @@ Signed-out users can browse (App Store guideline 5.1.1(v)). Only these `GET` rou
 | Area | Routes |
 |---|---|
 | Pitches | `GET /location/nearby`, `GET /location/:locationId` |
-| Tournaments | `GET /tournaments`, `GET /tournaments/:id`, `GET /tournaments/location/:locationId` |
+| Tournaments | `GET /tournaments`, `GET /tournaments/:id`, `GET /tournaments/:id/stream` |
 | Sessions & schedules | `GET /sessions/nearby-sessions`, `GET /sessions/all`, `GET /sessions/by-location/:locationId`, `GET /sessions/:sessionId` |
 | Live scores | `GET /matches/matchups/:sessionId`, `GET /matches/details/:matchId`, SSE `GET /matches/stream/:matchId`, SSE `GET /matches/stream/session/:sessionId` |
 
@@ -66,13 +66,13 @@ A guest gets a **different, smaller response** from the same route. It never con
 
 | Guest view | Fields |
 |---|---|
-| Pitch | `_id, name, address, coordinates, pitchPhoto, pitchCondition, pitchSize, pitchMax, openingHour, closingHour, tier, pricingOption, pricePerHour, paymentPerPersonMonthly, tournamentFee, friendly, tournament` (prices in kobo) |
+| Pitch | `_id, name, address, coordinates, pitchPhoto, pitchCondition, pitchSize, pitchMax, openingHour, closingHour, tier, pricingOption, pricePerHour, paymentPerPersonMonthly, tournamentHirePerHour, city, friendly, tournament` (prices in kobo; `tournamentHirePerHour` is display only) |
 | Session | `_id, location` (pitch view, or its id), `startTime, stopTime, timeDuration, playersPerTeam, matchType, status, inProgress, finished, isFull, maxNumber, memberCount, spotsLeft, paymentRequired, paymentMode, paymentTarget, paymentAmount, requiresPass` (monthly pitch: a pass is needed to join). No member list |
 | Match | `_id, session, sequence, status, isStarted, matchType, teamOne/teamTwo { _id, name, playerCount }, teamOneScore, teamTwoScore, startedAt, endedAt, winner` (team id), `decidedBy, penaltyWinner, goals[{ team, at }]` (which team scored, never who) |
-| Tournament | `_id, name, description, location, status, type, prizeMoney, registrationFee, minutesPerMatch, playersPerTeam, maxTeams, pitches, teamPrizes, playerPrizes, rules, registrationDeadline, startDate, endDate, teamCount, teams[{ _id, name, logo }], bracket, fixtures, standings, totalFixtures, completedFixtures, winner`. No organiser, captains or codes |
+| Tournament | The public snapshot (see [Tournaments](#tournaments)) — no organiser or owners |
 | Stream events | `score` (scores, and `latestScorer: { team }` only), `match_started`, `match_finished` (no referee), `heartbeat`. `referee_changed` is not sent to guests. The `connected` message has `userId: null` |
 
-List routes keep their shape: `GET /sessions/all` → `{ sessions: [guest sessions], pagination }`; `GET /tournaments` → `{ tournaments: [guest tournaments], pagination }`; the others return arrays of guest views.
+List routes keep their shape: `GET /sessions/all` → `{ sessions: [guest sessions], pagination }`; `GET /tournaments` → `{ tournaments: [snapshots], pagination }`; the others return arrays of guest views.
 
 Guest stream connections share a server-wide cap; when it's full the stream returns `429` ("Too many viewers right now — sign in or try again shortly").
 
@@ -94,7 +94,7 @@ The app gets live updates over **Server-Sent Events (SSE)**: a long-lived HTTP `
 | `GET /matches/stream` | Admin / owner dashboards only — **not** for player screens | The same, for every match | `{"type":"connected"}` |
 | `GET /sessions/:sessionId/stream` | A session screen (lobby / waiting to pay) is open | Who's in and where each member is with paying (`PAID` / `PENDING` / `COVERED` / refunds), plus the pool for pool sessions. The whole snapshot on connect, then a fresh one on every join, leave, payment, refund, cancel and when teams are made | `{"type":"session_snapshot"}` |
 | `GET /wallet/session/:sessionId/payment-stream` | Older pool payment screens only — new screens use the session stream above, which carries the same pool snapshot | The whole pool snapshot on connect, then a fresh snapshot on every change | `{"type":"pool_snapshot"}` |
-| `GET /tournaments/stream/:id` | A tournament screen is open | Bracket / fixture / standings changes | `{"type":"connected"}` |
+| `GET /tournaments/:id/stream` | A tournament screen is open | Every change to the tournament (status, pitch approvals, details; later teams, payments, matches), each with the whole snapshot | `{"type":"connected"}` |
 
 All of them send `{"type":"heartbeat"}` every **30 seconds**.
 
@@ -126,7 +126,7 @@ function handle(stream: 'notifications' | 'match' | 'session' | 'payment' | 'tou
     case 'match':         return onMatch(msg);               // msg.type: score | match_started | match_finished | referee_changed
     case 'session':       return onSession(msg);             // msg.type: session_snapshot | session_update
     case 'payment':       return onPool(msg.snapshot);       // msg.type: pool_snapshot | pool_update
-    case 'tournament':    return onTournament(msg);          // msg.event: started | result | advance | scheduled | completed
+    case 'tournament':    return onTournament(msg.snapshot); // msg.event: status.changed | pitch.updated | details.updated | …
   }
 }
 ```
@@ -220,7 +220,7 @@ function onSession(msg) {
 | `/matches/stream/session/:sessionId` | `GET /matches/matchups/:sessionId` |
 | `/sessions/:sessionId/stream` | Nothing — it sends the full snapshot when it connects |
 | `/wallet/session/:sessionId/payment-stream` | Nothing — it sends the full snapshot when it connects |
-| `/tournaments/stream/:id` | `GET /tournaments/:id` |
+| `/tournaments/:id/stream` | `GET /tournaments/:id` (events also carry the whole snapshot) |
 
 Treat REST as the truth and SSE as "something changed". Score events carry the **whole score**, so replace what's on screen — never add to it. Then a duplicated or out-of-order message can't make the screen wrong.
 
@@ -237,6 +237,10 @@ What to do with each notification type:
 | `SESSION_VOTE_OPEN` | Open the vote screen: `GET /votes/:sessionId` |
 | `SESSION_VOTE_RESULT` | Reload `GET /votes/:sessionId` — `result` is now filled in |
 | `BADGE_UNLOCKED` | Show the badge pop-up, then `POST /badges/:badgeId/seen` with `payload.badgeId` |
+| `TOURNAMENT_BOOKING_REQUEST` | Pitch owner: open the request (`payload.tournamentId`, `payload.bookingId`) and approve or decline (`POST /pitch-owner/tournament-bookings/:bookingId/approve` / `decline`). Also sent by email |
+| `TOURNAMENT_BOOKING_DECIDED` | Organiser: reload `GET /tournaments/:tournamentId`; if a pitch was declined the tournament is back in `DRAFT` (swap it and submit again). Also sent by email |
+| `TOURNAMENT_OPEN` | Organiser: entries are open; reload `GET /tournaments/:tournamentId`. Also sent by email |
+| `TOURNAMENT_CANCELLED` | Pitch owner: the slot is free again; reload their tournament bookings. Also sent by email |
 | `SESSION_REMINDER`, `SESSION_BROADCAST`, `SESSION_CREATED`, `SESSION_CONFIGURED`, `SESSION_RESCHEDULED`, `ADMIN_BROADCAST`, verification types | Show as a banner / in the notification list; refresh the related screen if it's open |
 
 ### Recording a match (referee / scoreboard phone)
@@ -404,7 +408,7 @@ Register a new user account.
 ```
 
 **Field Notes**:
-- `position`: `"DF"` | `"MF"` | `"ST"`
+- `position`: `"GK"` | `"DF"` | `"MF"` | `"FW"` | `"ST"` (one per player; `GK` and `FW` added for tournaments — forwards/wingers are `FW`, the striker `ST`)
 - `phoneNumber`: Nigerian format (`+234...`)
 - `avatar`: optional — upload first with `POST /user/avatar`, then include URL here
 - Registration automatically queues an email verification OTP. The OTP expires
@@ -590,12 +594,12 @@ Full URL: `DELETE {baseUrl}/user/account` (e.g. `https://…/i-one/user/account`
 | `details.code` | When | Message |
 |---|---|---|
 | `IN_SESSION` | In a session that's still open and hasn't ended (a game that's over no longer counts) | "You must leave your current session before deleting your account" |
-| `IN_TOURNAMENT` | On a team in a tournament that is in `registration` or `started` | "You are part of an active tournament ({name}). Leave or finish it before deleting your account" |
-| `ORGANISING_TOURNAMENT` | Organiser of a tournament in `registration` or `started` | "You're running {name}. Finish or cancel it before deleting your account." |
+| `IN_TOURNAMENT` | On a team in a tournament from submit until it ends (`PENDING_PITCH_APPROVAL` … `LIVE`) | "You are part of an active tournament ({name}). Leave or finish it before deleting your account" |
+| `ORGANISING_TOURNAMENT` | Organiser of a tournament from submit until it ends (`PENDING_PITCH_APPROVAL` … `LIVE`) | "You're running {name}. Finish or cancel it before deleting your account." |
 | `WALLET_BALANCE` | Wallet balance above ₦0 | "You have ₦12,500 in your wallet. Withdraw it before deleting your account." |
 | `WITHDRAWAL_PENDING` | A withdrawal from the last 7 days that Paystack hasn't confirmed yet | "Your withdrawal of ₦5,000 is still being processed. Try again once it has arrived." |
 | `PITCH_HAS_BOOKINGS` | Owner: one of their pitches has an upcoming or ongoing session | "{pitch} has upcoming sessions. Cancel them before deleting your account." |
-| `PITCH_HAS_TOURNAMENT` | Owner: a tournament at one of their pitches is in `registration` or `started` | "{pitch} has a tournament in progress ({name}). Wait until it has finished before deleting your account." |
+| `PITCH_HAS_TOURNAMENT` | Owner: a tournament holds one of their pitches (requested or approved, from submit until it ends) | "{pitch} has a tournament in progress ({name}). Wait until it has finished before deleting your account." |
 
 Example:
 ```json
@@ -933,7 +937,8 @@ Register a new sports location. Owner only.
   "pitchPhoto": "https://s3.amazonaws.com/pitches/photo.jpg",
   "friendly": true,
   "tournament": true,
-  "tournamentFee": 500000,
+  "tournamentHirePerHour": 800000,
+  "city": "Lagos",
   "tier": "paid",
   "pricingOption": "hourly",
   "pricePerHour": 2000000,
@@ -1373,6 +1378,7 @@ Configure a session that was started. Only the session captain can call this.
 - Any other value for either field returns `400`.
 - `maxNumber` is computed as `setNumber × playersPerTeam`
 - Returns `409` if the time slot overlaps another session at the same pitch. Sessions at other pitches, and cancelled or refunded sessions, don't block the slot. Back-to-back sessions (one ends at 11:00, the next starts at 11:00) are fine. The check and the save happen as one atomic step per pitch, so if two captains book the same slot at the same moment, exactly one succeeds and the other gets this `409`.
+- Also `409` ("This pitch is booked for a tournament (…) at that time") if a tournament holds the pitch then — from the organiser's submit until the tournament ends, approved or still waiting for the owner. A draft or cancelled tournament doesn't block. Same atomic step, so a session and a tournament booking the same slot at once can't both win.
 - Returns `400` if the session doesn't fit inside the location's `openingHour`–`closingHour` window (Lagos time). Sessions can cross midnight when the pitch is open overnight or 24 hours.
 - `paymentRequired`, `paymentMode`, `paymentTarget` and `paymentAmount` are automatically derived from the location's `tier` and `pricingOption` — no need to pass them manually
 - For `hourly` pricing, `timeDuration` must be in full-hour blocks only (`60`, `120`, `180`, ...)
@@ -1678,7 +1684,7 @@ The pitch owner is told: a `SESSION_RESCHEDULED` push / in-app notification, and
 
 **Error Responses**:
 - `403` — caller is neither the captain nor the location owner
-- `409` — overlaps with another session at the same pitch (same rules as configuring a session: other pitches and cancelled/refunded sessions don't count, and the session's own current slot doesn't block it). Concurrent reschedules into the same slot are atomic: one wins, the rest get `409`.
+- `409` — overlaps with another session, or a tournament holding the pitch, at the same pitch (same rules as configuring a session: other pitches and cancelled/refunded sessions don't count, and the session's own current slot doesn't block it). Concurrent reschedules into the same slot are atomic: one wins, the rest get `409`.
 - `409` — payment has already started for this session and the new duration would change the price (or would switch an older per-player session to pooled). Payment terms are frozen once payment opens: reschedule to the same duration, or cancel and create a new session. Rescheduling to the same duration keeps all payment state untouched.
 - `400` — new time doesn't fit inside the location's operating hours (Lagos time; crossing midnight is fine for overnight or 24-hour pitches)
 
@@ -2303,508 +2309,265 @@ How many sessions this person has refereed: distinct sessions with a finished ma
 
 ## Tournaments
 
-Tournaments are per-location competitions that run as either a **knockout** (single-elimination bracket) or a **league** (round-robin with a standings table) — selected via `type` at creation time. The organizer creates the tournament, teams register, then the organizer starts it: this generates a knockout bracket (random draw) or a full round-robin fixture list + standings table, depending on `type`. Results are recorded match-by-match and the bracket/table updates atomically and incrementally — no full recompute on every result.
+An organiser (any player) runs a tournament across one or more listed pitches, over **one or more days** (not necessarily consecutive). The organiser picks the format and pitches, each pitch owner approves the booking, then entries open.
+
+**What money the app handles.** Only the **team entry fee** (registration and payment arrive in the next release). **Pitch hire and prizes are display-only**: each owner sets a tournament price per hour on their pitch, the app shows the total, and the organiser pays the owner directly. Prizes are whatever the organiser promises, handed out offline.
+
+All amounts are kobo. All times in requests are **Lagos wall clock**; responses also give each day as UTC instants.
 
 ### Status flow
-`registration` → `started` → `completed`
 
-### Tournament types
-- **`knockout`** — single elimination bracket. Supported sizes: **8, 16, or 32 teams**. Winners advance automatically when scores are recorded; the organizer can also manually advance a team (for draws / overrides — see `/advance`). Draws are rejected on `/result`.
-- **`league`** — single round-robin. Any `maxTeams >= 2`. Every team plays every other team once; results (including draws) feed directly into a live standings table (3 points for a win, 1 for a draw). The table-topper is set as `winner` once the final fixture is recorded. `/advance` does not apply to leagues.
+```
+DRAFT ──submit──▶ PENDING_PITCH_APPROVAL ──every owner approves──▶ OPEN
+  ▲                        │ any owner declines
+  └────────────────────────┘ (back to DRAFT: swap the pitch, submit again)
+OPEN ──entries close──▶ TEAMS_LOCKED | AWAITING_DECISION ─▶ SCHEDULED ─▶ LIVE ─▶ COMPLETED
+any state before LIVE ──organiser cancels──▶ CANCELLED
+```
 
-### Bracket structure (knockout)
-Each match in `bracket` has:
-- `matchIndex` — sequential 0-based ID used in all match endpoints
-- `round` / `roundName` — e.g. `1` / `"Quarter-final"`
-- `home` / `away` — `{ teamId, name, logo }` (null until bracket is filled)
-- `homeScore` / `awayScore` — null until recorded
-- `winner` — populated after result is recorded
-- `scheduledTime` — set by organizer, null by default
-- `nextMatchIndex` / `nextMatchSlot` — where the winner goes next (null for the final)
+- A submit where every pitch is the organiser's own goes straight to `OPEN` (nothing to approve).
+- From submit until the tournament ends, its pitches are **held** for every tournament day: sessions can't be booked into those windows (`409`) and vice versa. A `DRAFT` or `CANCELLED` tournament holds nothing.
+- `AWAITING_DECISION`, `TEAMS_LOCKED`, `SCHEDULED`, `LIVE` and `COMPLETED` are reached in later releases.
+- Who can see it: a `DRAFT` only its organiser; `PENDING_PITCH_APPROVAL` the organiser and the owners asked; everything else everyone, guests included.
 
-### Fixtures & standings structure (league)
-Each fixture in `fixtures` has:
-- `matchIndex` — sequential 0-based ID used in all match endpoints
-- `round` — 1-based matchday number
-- `home` / `away` — `{ teamId, name, logo }`
-- `homeScore` / `awayScore` — null until recorded
-- `completed` — boolean
-- `scheduledTime` — set by organizer, null by default
+### Formats
 
-Each row in `standings` (one per registered team, kept sorted client-side by `points` → `goalDifference` → `goalsFor`):
-- `teamId`, `name`, `logo`
-- `played`, `wins`, `draws`, `losses`
-- `goalsFor`, `goalsAgainst`, `goalDifference`
-- `points`
+| `format` | Rules |
+|---|---|
+| `KNOCKOUT` | 2–32 teams. Draws go to penalties. Sizes that aren't a power of 2 give the top seeds a bye. Optional `thirdPlaceMatch`. |
+| `LEAGUE` | 3–32 teams, single round robin. Odd counts give one team a bye each round. |
+| `GROUPS_KNOCKOUT` | `groups: { count, advancePerGroup }`. Groups are as even as possible and must have 3–6 teams; `advancePerGroup` must be less than the smallest group. The groups' top teams play a knockout. |
 
-`totalFixtures` / `completedFixtures` track overall progress (used internally to detect when the league is complete).
+### Prize (display only)
 
----
+| `prize.type` | Needs |
+|---|---|
+| `WINNER_TAKES_ALL` | `places: [{ place: 1, amount }]` |
+| `TOP_THREE` | `places` for 1st, 2nd and 3rd, amounts not going up (e.g. ₦1,500,000 / ₦1,000,000 / ₦500,000) |
+| `OTHER` | `description` (e.g. "Trophy and jerseys"), no `places` |
 
-### POST /tournaments/create/:locationId
-Create a tournament at a location. Only authenticated users can create.
+### The tournament object (snapshot)
 
-**Auth required**: Yes (JWT cookie)
+`GET /tournaments`, `GET /tournaments/:id` (guests) and every stream event carry this. It contains no people.
 
-**Path Parameters**:
-- `locationId` — the location this tournament belongs to
-
-**Request Body** (knockout example):
 ```json
 {
-  "name": "Victoria Island Cup",
-  "description": "Annual VI knockout tournament",
-  "type": "knockout",
-  "prizeMoney": 50000000,
-  "registrationFee": 200000,
-  "minutesPerMatch": 10,
-  "playersPerTeam": 5,
-  "maxTeams": 8,
-  "pitches": ["Royal Turf, Ikate", "Top Boys Turf, Igando"],
-  "teamPrizes": ["500,000", "Team Bus"],
-  "playerPrizes": ["Award", "100,000"],
-  "rules": ["3 Points For Wins, 1 Point For Draws"],
-  "registrationDeadline": "2026-05-01T00:00:00.000Z",
-  "startDate": "2026-05-10T09:00:00.000Z",
-  "durationDays": 2
+  "_id": "665f…",
+  "name": "Lekki Super Cup",
+  "description": "",
+  "status": "OPEN",
+  "city": "Lagos",
+  "format": "KNOCKOUT",
+  "teamCount": 8,
+  "squadSize": 7,
+  "playersPerSide": 5,
+  "matchLengthMin": 30,
+  "changeoverMin": 10,
+  "groups": null,
+  "thirdPlaceMatch": false,
+  "days": [
+    { "date": "2026-11-21", "startTime": "14:00", "mustFinishBy": "17:00",
+      "startsAt": "2026-11-21T13:00:00.000Z", "endsAt": "2026-11-21T16:00:00.000Z" }
+  ],
+  "startsAt": "2026-11-21T13:00:00.000Z",
+  "endsAt": "2026-11-21T16:00:00.000Z",
+  "pitches": [
+    { "bookingId": "…", "locationId": "…", "name": "Lakowe Turf", "hirePerHour": 800000, "hireTotal": 2400000, "status": "APPROVED" },
+    { "bookingId": "…", "locationId": "…", "name": "Tiger Sports", "hirePerHour": 800000, "hireTotal": 2400000, "status": "APPROVED" }
+  ],
+  "pitchHireTotal": 4800000,
+  "pitchHireComplete": true,
+  "entry": { "mode": "PER_TEAM", "amount": 1400000, "closesAt": "2026-11-19T20:00:00.000Z" },
+  "prize": { "type": "TOP_THREE", "places": [{ "place": 1, "amount": 150000000 }, { "place": 2, "amount": 100000000 }, { "place": 3, "amount": 50000000 }], "description": null },
+  "teamsRegistered": 0,
+  "spotsLeft": 8,
+  "decisionDeadline": null,
+  "cancelledReason": null
 }
 ```
 
-**Request Body** (league example — only `type` and `maxTeams` differ in meaning):
+- `hireTotal` = Σ over days of (window hours × `hirePerHour`), fixed at submit; `null` when the owner has no price. `pitchHireTotal` adds up the known ones, leaving out declined pitches. `pitchHireComplete` is `false` when any pitch has no price, so T04 can say "plus pitches without a price". All display only; the app never charges them.
+- `pitches[].status`: `PENDING` (waiting for the owner), `APPROVED`, `DECLINED`.
+- Signed-in `GET /tournaments/:id` adds `organizer` (public fields, `null` if their account was deleted) and `isOrganiser`.
+
+---
+
+### POST /tournaments/estimate
+How many pitches the settings need to finish on time (T03). Stateless and cheap (≈0.1 ms even for 32 teams over 14 days). Call it as the form changes, **debounced** (~300 ms after the organiser stops typing) rather than on every keystroke.
+
 ```json
 {
-  "name": "Sangotedo League",
-  "type": "league",
-  "prizeMoney": 30000000,
-  "registrationFee": 100000,
-  "minutesPerMatch": 30,
-  "playersPerTeam": 6,
-  "maxTeams": 6,
-  "registrationDeadline": "2026-05-01T00:00:00.000Z",
-  "startDate": "2026-05-10T09:00:00.000Z",
-  "durationDays": 14
+  "format": "KNOCKOUT",
+  "teamCount": 8,
+  "matchLengthMin": 30,
+  "changeoverMin": 10,
+  "days": [{ "date": "2026-11-21", "startTime": "14:00", "mustFinishBy": "17:00" }],
+  "pitchCount": 2
 }
 ```
 
-**Field Notes**:
-- `type`: `"knockout"` | `"league"` — determines bracket-vs-table behavior on `/start`
-- `maxTeams`: **must be `8`, `16`, or `32`** for `knockout`; any value `>= 2` for `league`
-- `minutesPerMatch` / `playersPerTeam` — informational match-format settings shown in the tournament setup
-- `pitches`, `teamPrizes`, `playerPrizes`, `rules` — free-text arrays for venue names, prize line items, and tournament rules (all optional, default `[]`)
-- `endDate` is auto-computed (`startDate + durationDays`)
-- A unique 6-character `code` is auto-generated (uppercase alphanumeric)
+`groups` and `thirdPlaceMatch` as in create. `changeoverMin` defaults to 10. `pitchCount` (optional) is how many pitches are picked so far.
 
-**Success Response** `201 Created`: Full tournament document with `status: "registration"`.
+**Response `201`**
+```json
+{
+  "totalMatches": 7,
+  "slotMin": 40,
+  "rounds": [4, 2, 1],
+  "minPitches": 2,
+  "pickedFits": true,
+  "options": [
+    { "pitches": 1, "fits": false, "finishAt": "2026-11-21T17:40:00.000Z",
+      "days": [{ "date": "2026-11-21", "matches": 4, "finishAt": "2026-11-21T16:40:00.000Z" }] },
+    { "pitches": 2, "fits": true, "finishAt": "2026-11-21T15:40:00.000Z",
+      "days": [{ "date": "2026-11-21", "matches": 7, "finishAt": "2026-11-21T15:40:00.000Z" }] }
+  ]
+}
+```
+- A slot is the match plus changeover. Rounds fill the days in order, and a round can carry into the next day.
+- `options` lists 1 to max(8, `pitchCount`) pitches (at most 16). When an option doesn't fit, `finishAt` is when the last day would end if play ran over. T03's "With 1 pitch you'd finish at 6:40 PM" comes from this.
+- `minPitches` is `null` when nothing up to the cap fits.
+- Rest between a team's matches isn't counted, so show the result as "at least".
+- `400`: bad days (impossible date, the same date twice, overlapping days).
 
----
+### Picking pitches
+Pitches are picked exactly as for a session, from the normal pitch list (`GET /location/nearby`, `GET /location/search`, `GET /location/:locationId`). **Any listed pitch** can be picked; nothing extra is needed from the owner. On a pitch, `tournamentHirePerHour` (if the owner set one) is the price to show; `city` (if set) must match the tournament's city.
+
+### POST /tournaments
+Create a `DRAFT` (T02–T04). Nothing is held and no owner is asked yet.
+
+```json
+{
+  "name": "Lekki Super Cup",
+  "description": "optional",
+  "format": "KNOCKOUT",
+  "teamCount": 8,
+  "squadSize": 7,
+  "playersPerSide": 5,
+  "matchLengthMin": 30,
+  "changeoverMin": 10,
+  "thirdPlaceMatch": false,
+  "days": [{ "date": "2026-11-21", "startTime": "14:00", "mustFinishBy": "17:00" }],
+  "city": "Lagos",
+  "pitchIds": ["<locationId>", "<locationId>"],
+  "entry": { "mode": "PER_TEAM", "amount": 1400000, "closesAt": "2026-11-19T20:00:00.000Z" },
+  "prize": { "type": "WINNER_TAKES_ALL", "places": [{ "place": 1, "amount": 150000000 }] }
+}
+```
+- **Days:** 1–14, in any order (they are sorted). A `mustFinishBy` at or before `startTime` runs past midnight. Each day must fit at least one slot and must sit inside every chosen pitch's opening hours.
+- **Entry:** `mode` is `FREE` (amount `0`) or `PER_TEAM`, where `amount` is per team and at least ₦100. When entries open, i-One's commission and the processing fee are added on top of each contribution, as for sessions. `closesAt` must be at least **2 hours** before the first day starts.
+- **Squad:** `squadSize` ≥ `playersPerSide`.
+- **City:** one of the list below. It's where the tournament is listed (T01's chip). A picked pitch that has a city must be in this one (`400` "Wuse Arena is in Abuja, not Lagos"); pitches without a city are fine. The city can't change after submit.
+- **Pitches:** 1–16 listed pitches, no repeats, picked like a session's. Pitches with no owner, and the organiser's own, are approved straight away (there's nobody else to ask). If the owner hasn't set a tournament price, that pitch's `hirePerHour`/`hireTotal` are `null`. Show "Price not set — agree it with the owner".
+
+**Response `201`**: the snapshot plus `organizer` and `isOrganiser`.
+**Errors:** `400` with the first problem as `message` (e.g. "Entries must close at least 2 hours before the first day starts", "Lakowe Turf isn't open 22:00–02:00 (hours 06:00–23:00)", "Some of these pitches are not listed on i-One", "Wuse Arena is in Abuja, not Lagos").
+
+### PATCH /tournaments/:id
+Organiser only. Any field from create.
+- In `DRAFT` everything can change. Approvals already given are kept only if the days stay the same. A pitch declined for the same days stays `DECLINED`, so remove it or swap it.
+- After submit, until play starts, **only `name`, `description` and `prize` can change**; anything else gives `400`. Subscribers get `details.updated`.
+- `403` not the organiser; `409` the tournament changed meanwhile (e.g. it was just submitted). Refresh and retry.
+
+### POST /tournaments/:id/submit
+T04 "Send for approval". Organiser only, `DRAFT` only. This step:
+1. Re-checks everything against now: the deadline and the first day are still ahead, and the pitches are still bookable at their current price (prices are fixed from here).
+2. Requires the chosen pitches to fit the schedule (as in the estimate). Prices are re-read from the pitches here and then fixed.
+3. Holds every pitch for every day in one transaction, the same way session booking works, so two bookings of the same pitch at the same moment can't both win.
+4. Moves to `PENDING_PITCH_APPROVAL` (or straight to `OPEN`) and sends each owner a `TOURNAMENT_BOOKING_REQUEST` (in-app, push and email).
+
+**Errors:**
+- `400`: deadline passed / first day started / "This needs at least 2 pitches to finish on time …" / declined pitches still listed.
+- `409`: "Tiger Sports already has a session booked on 2026-11-21 between 14:00 and 17:00", or the pitch is held for another tournament.
+
+### POST /tournaments/:id/cancel
+```json
+{ "reason": "optional" }
+```
+Organiser only, any state before `LIVE`. Releases every hold and tells the owners (`TOURNAMENT_CANCELLED`). While no team has registered (this release) nothing needs refunding. `400` if already cancelled or completed.
 
 ### GET /tournaments
-Tournament discovery across all pitches, soonest start first.
+Guest-readable. Tournaments that are `OPEN` or later, soonest first.
 
-**Auth required**: Optional — signed out gets guest tournament views (see [Guest access](#guest-access-signed-out)).
+| Query | |
+|---|---|
+| `format` | `KNOCKOUT` / `LEAGUE` / `GROUPS_KNOCKOUT` |
+| `date` | `YYYY-MM-DD`: plays that day |
+| `q` | tournament or pitch name |
+| `city` | the tournament's city, one of `Lagos`, `Abuja`, `Port Harcourt`, `Ibadan`, `Benin City`, `Kano` (T01's chip); `400` for anything else |
+| `page`, `limit` | default 1 / 20, `limit` ≤ 50 |
 
-**Query Parameters**:
-- `status` (optional) — `registration`, `started` or `completed`. Default: `registration` and `started` together.
-- `page` (optional, default `1`), `limit` (optional, default `20`, max `50`)
+**Response `200`:** `{ "tournaments": [snapshot], "pagination": { "page", "limit", "total" } }`
 
-**Success Response** `200 OK`:
-```json
-{
-  "tournaments": [
-    {
-      "_id": "...", "name": "Lagos Cup", "status": "registration", "type": "knockout",
-      "maxTeams": 8, "registeredTeams": ["..."], "startDate": "2026-12-05T09:00:00.000Z",
-      "registrationFee": 500000, "prizeMoney": 10000000,
-      "location": { "_id": "...", "name": "Ikoyi Turf", "address": "5 Pitch Rd" }
-    }
-  ],
-  "pagination": { "page": 1, "limit": 20, "total": 1, "totalPages": 1 }
-}
-```
-
----
-
-### GET /tournaments/location/:locationId
-Get all tournaments for a location. Lightweight — no team population.
-
-**Auth required**: Optional — signed out gets the guest view (see [Guest access](#guest-access-signed-out)); signed in gets the full response below.
-
-**Success Response** `200 OK`:
-```json
-[
-  {
-    "_id": "507f...",
-    "name": "Victoria Island Cup",
-    "status": "registration",
-    "type": "knockout",
-    "maxTeams": 8,
-    "registeredTeams": ["507f...", "507f..."],
-    "startDate": "2026-05-10T09:00:00.000Z",
-    "endDate": "2026-05-12T09:00:00.000Z",
-    "registrationDeadline": "2026-05-01T00:00:00.000Z",
-    "prizeMoney": 50000000,
-    "registrationFee": 200000,
-    "code": "AB1C2D",
-    "winner": null
-  }
-]
-```
-
----
+### GET /tournaments/mine
+The organiser's own tournaments, drafts included, newest first: `[snapshot]`.
 
 ### GET /tournaments/:id
-Get full tournament details — bracket or fixtures/standings (depending on `type`), registered teams (name + logo), and organizer info. Single query, no N+1.
+Guest-readable. Guests get the snapshot; signed-in users also get `organizer` and `isOrganiser`. `404` for a draft (unless you're its organiser), or for a tournament waiting for approval (unless you're its organiser or one of the owners asked).
 
-**Auth required**: Optional — signed out gets the guest view (see [Guest access](#guest-access-signed-out)); signed in gets the full response below.
+### GET /tournaments/:id/stream (SSE)
+Guest-readable; same visibility as `GET /tournaments/:id`. It sends `{"type":"connected","tournamentId","timestamp"}`, then on every change:
 
-**Note**: `registeredTeams` never includes each team's join `code` — see `GET /tournaments/code/:code` for why.
-
-**Success Response** `200 OK` (knockout):
 ```json
-{
-  "_id": "507f...",
-  "name": "Victoria Island Cup",
-  "status": "started",
-  "type": "knockout",
-  "maxTeams": 8,
-  "bracket": [
-    {
-      "matchIndex": 0,
-      "round": 1,
-      "roundName": "Quarter-final",
-      "home": { "teamId": "507f...", "name": "Team Alpha", "logo": "" },
-      "away": { "teamId": "507f...", "name": "Team Beta", "logo": "" },
-      "homeScore": null,
-      "awayScore": null,
-      "winner": null,
-      "completed": false,
-      "scheduledTime": null,
-      "nextMatchIndex": 4,
-      "nextMatchSlot": "home"
-    }
-  ],
-  "registeredTeams": [
-    { "_id": "507f...", "name": "Team Alpha", "logo": "", "captain": "507f..." }
-  ],
-  "organizer": { "_id": "507f...", "firstName": "Kiara", "lastName": "Schulist" },
-  "winner": null
-}
+{ "tournamentId": "…", "event": "status.changed", "status": "OPEN", "snapshot": { …the snapshot… }, "at": "2026-11-12T09:30:00.000Z" }
 ```
+| `event` | When |
+|---|---|
+| `status.changed` | every status move (submitted, opened, back to draft, cancelled …) |
+| `pitch.updated` | an owner approved while others are still pending |
+| `details.updated` | name / description / prize edited after submit |
+| `registration.updated`, `pool.updated`, `team.confirmed`, `fixtures.published`, `match.updated`, `standings.updated`, `bracket.updated`, `schedule.shifted`, `awards.updated` | later releases |
 
-**Success Response** `200 OK` (league):
-```json
-{
-  "_id": "507f...",
-  "name": "Sangotedo League",
-  "status": "started",
-  "type": "league",
-  "maxTeams": 6,
-  "fixtures": [
-    {
-      "matchIndex": 0,
-      "round": 1,
-      "home": { "teamId": "507f...", "name": "Team Alpha", "logo": "" },
-      "away": { "teamId": "507f...", "name": "Team Beta", "logo": "" },
-      "homeScore": null,
-      "awayScore": null,
-      "completed": false,
-      "scheduledTime": null
-    }
-  ],
-  "standings": [
-    {
-      "teamId": "507f...",
-      "name": "Team Alpha",
-      "logo": "",
-      "played": 0,
-      "wins": 0,
-      "draws": 0,
-      "losses": 0,
-      "goalsFor": 0,
-      "goalsAgainst": 0,
-      "goalDifference": 0,
-      "points": 0
-    }
-  ],
-  "registeredTeams": [
-    { "_id": "507f...", "name": "Team Alpha", "logo": "", "captain": "507f..." }
-  ],
-  "organizer": { "_id": "507f...", "firstName": "Kiara", "lastName": "Schulist" },
-  "winner": null
-}
-```
+- Every event carries the **whole** snapshot. Replace what's on screen; never merge.
+- If you can't watch it (not found or not visible to you) or the stream is full, the response is still `200 text/event-stream`, with a single `event: error` (e.g. `Tournament not found`) and then the stream closes.
+- Guests share a cap of 1,000 connections across tournaments; each tournament allows 500.
 
 ---
 
-### GET /tournaments/code/:code
-Look up a tournament by its player-facing discovery code (`Tournament.code`, generated at creation). Same response shape as `GET /tournaments/:id`. Case-insensitive — the code is normalized to uppercase before lookup.
+### Pitch owners: tournament bookings (T05)
 
-**Auth required**: Yes (JWT cookie)
+Each booking is one pitch for every day of the tournament. The price shown is the owner's own tournament price, and the organiser pays it to them directly.
 
-**Note**: `registeredTeams` in the response never includes each team's join `code` — that would let any authenticated user join any team. A team's `code` is only ever returned once, in the `POST /tournaments/:id/team` response to its captain.
+#### Cities
+Tournaments are listed by city (the organiser picks it); a pitch can say which city it's in, from the same fixed list: `Lagos`, `Abuja`, `Port Harcourt`, `Ibadan`, `Benin City`, `Kano`. Show it as a picker, and send the value exactly as listed.
 
-**Error Responses**:
-- `404` — no tournament matches that code
-
----
-
-### POST /tournaments/:id/team
-Create a team and register it to the tournament in one step. Only valid during `registration` status. **Captains register their own team** — `captainId` must match the authenticated user.
-
-The team is created with **only the captain as a member** — there is no roster input here. The response includes a generated join `code`; the captain shares it privately with intended teammates, who each self-add via `POST /tournaments/team/join`.
-
-**Auth required**: Yes (JWT cookie, captain only — `captainId` must equal the calling user's ID)
-
-**Request Body**:
+#### PATCH /location/:locationId/city
+Owner of that pitch only.
 ```json
-{
-  "teamName": "Team Alpha",
-  "logo": "https://...",
-  "captainId": "507f..."
-}
+{ "city": "Lagos" }
+```
+**Response `200`:** `{ "message": "City updated", "city": "Lagos" }`. `400` for a city not on the list; `403` if the pitch isn't yours. `POST /location/register` also takes an optional `city`. A pitch without one can still be picked for any tournament; with one, only for tournaments in that city. Existing pitches were filled from their address where it named exactly one city.
+
+#### PATCH /location/:locationId/tournament-pricing
+Owner of that pitch only. The price organisers see for hiring this pitch for a tournament (kobo per hour), separate from the session price. It's optional, because the pitch can be picked either way, and display only, because the organiser pays the owner directly.
+```json
+{ "tournamentHirePerHour": 800000 }
+```
+Send `null` to clear it. The value must be ≥ 100. Bookings already sent keep the price they were made at. `403` if the pitch isn't yours or has no owner.
+
+**Response `200`:** `{ "message": "Tournament price updated", "tournamentHirePerHour": 800000 }`
+
+#### GET /pitch-owner/tournament-bookings?status=PENDING|APPROVED|DECLINED
+Owner only. Requests that were actually sent (a draft never sent doesn't show). `status=PENDING` shows only requests you can still act on.
+```json
+[{
+  "bookingId": "…", "status": "PENDING",
+  "pitch": { "locationId": "…", "name": "Lakowe Turf" },
+  "hirePerHour": 800000, "hireTotal": 2400000, "decidedAt": null,
+  "tournament": { "_id": "…", "name": "Lekki Super Cup", "status": "PENDING_PITCH_APPROVAL", "organizer": "<userId>", "days": [ … ] }
+}]
 ```
 
-**Field Notes**:
-- `logo` is optional
-- No `playerIds` field — teammates join individually via `POST /tournaments/team/join`, not upfront at creation
+#### POST /pitch-owner/tournament-bookings/:bookingId/approve
+**Response `201`:** `{ "bookingId", "status": "APPROVED", "tournamentStatus": "OPEN" | "PENDING_PITCH_APPROVAL" }`. The last approval opens entries. Owners approving at the same moment are safe: the tournament opens exactly once. The organiser gets `TOURNAMENT_BOOKING_DECIDED`, and `TOURNAMENT_OPEN` when it opens.
 
-**Success Response** `201 Created`:
+#### POST /pitch-owner/tournament-bookings/:bookingId/decline
 ```json
-{
-  "_id": "507f...",
-  "name": "Team Alpha",
-  "logo": "",
-  "captain": "507f...",
-  "players": ["507f..."],
-  "code": "K7X9QZ",
-  "tournamentId": "507f..."
-}
+{ "reason": "optional" }
 ```
+**Response `201`:** `{ "bookingId", "status": "DECLINED", "tournamentStatus": "DRAFT" }`. The tournament goes back to `DRAFT`, which releases all its holds. The organiser swaps the pitch and submits again.
 
-**Error Responses**:
-- `403` — `captainId` does not match the authenticated user
-- `400` — tournament full or not in registration phase, or the captain is already registered to another team in this tournament
-- `404` — tournament or captain not found
-
----
-
-### POST /tournaments/team/join
-Join an existing team using the `code` its captain shared. Self-service — replaces needing every teammate's ID upfront at team creation. Not nested under a tournament ID; the code alone resolves both the team and its tournament.
-
-**Auth required**: Yes (JWT cookie)
-
-**Request Body**:
-```json
-{ "code": "K7X9QZ" }
-```
-
-**Error Responses**:
-- `404` — code doesn't match any team, or the team is no longer registered to a tournament (e.g. its captain unregistered it after the code was shared)
-- `400` — tournament is not in `registration` phase, caller is already on this team, the team is full (`playersPerTeam` reached), or caller is already registered to a different team in this tournament
-
----
-
-### POST /tournaments/:id/team/:teamId/pay
-Initialize a Paystack checkout for the team's registration fee. Only needed when `registrationFee > 0`. Returns a URL the captain should be redirected to.
-
-**Auth required**: Yes (JWT cookie)
-
-**Path Parameters**:
-- `id` — tournament ID
-- `teamId` — team ID
-
-**Success Response** `201 Created`:
-```json
-{
-  "authorizationUrl": "https://checkout.paystack.com/...",
-  "reference": "TOURNEY_REG_<tournamentId>_<teamId>_<uuid>",
-  "amount": 200000
-}
-```
-
-**Notes**:
-- Redirect the captain to `authorizationUrl` to complete payment (supports bank transfer, card, etc.)
-- After payment, Paystack fires `POST /webhooks/paystack` and the server credits the location owner's wallet automatically
-
-**Error Responses**:
-- `404` — no pending registration payment found for this team (either already paid or `registrationFee` is 0)
-
----
-
-### GET /tournaments/:id/team/:teamId/payment-status
-Get the registration fee payment status for a team.
-
-**Auth required**: Yes (JWT cookie)
-
-**Path Parameters**:
-- `id` — tournament ID
-- `teamId` — team ID
-
-**Success Response** `200 OK`:
-```json
-{
-  "status": "PENDING",
-  "amount": 200000,
-  "reference": "TOURNEY_REG_...",
-  "paidAt": null
-}
-```
-
-Returns `null` if the tournament has no registration fee.
-
----
-
-### DELETE /tournaments/:id/team/:teamId
-Remove a team from the tournament. Only valid during `registration` status. Callable by the **team's captain** or the **tournament organizer**.
-
-**Auth required**: Yes (JWT cookie, team captain or tournament organizer)
-
-**Error Responses**:
-- `403` — caller is neither the team's captain nor the tournament organizer
-- `400` — tournament has already started
-- `404` — tournament or team not found
-
----
-
-### DELETE /tournaments/team/leave
-Leave your current team. Self-service, for non-captain members only — captains must use `DELETE /tournaments/:id/team/:teamId` to unregister the whole team instead. Only valid during `registration` status.
-
-**Auth required**: Yes (JWT cookie)
-
-**Success Response** `200 OK`:
-```json
-{ "message": "You have left the team" }
-```
-
-**Error Responses**:
-- `400` — caller is the team's captain, or the tournament has already started
-- `404` — caller is not on any team
-
----
-
-### POST /tournaments/:id/start
-Generate the competition structure from registered teams (random draw). Only the organizer can call this. Requires at least 2 registered teams.
-- **knockout** — generates the bracket. Teams fewer than `maxTeams` receive byes (auto-advance in round 1).
-- **league** — generates a single round-robin fixture list (every team plays every other team once; an odd number of teams gets a bye each matchday) and a zero-initialized standings table.
-
-**Auth required**: Yes (JWT cookie)
-
-**Success Response** `200 OK` (knockout):
-```json
-{ "message": "Tournament started", "bracket": [ ...all matches... ] }
-```
-
-**Success Response** `200 OK` (league):
-```json
-{ "message": "Tournament started", "fixtures": [ ...all matchdays... ], "standings": [ ...zeroed table... ] }
-```
-
-**Error Responses**:
-- `400` — fewer than 2 teams, or tournament already started
-- `403` — not the organizer
-
----
-
-### PATCH /tournaments/:id/match/:matchIndex/result
-Record a match score.
-- **knockout** — the winner is automatically determined and placed into the next match slot. If it's the final, the tournament is marked `completed` and `winner` is set. Draws are **rejected** — use `/advance` to manually pick the winner.
-- **league** — draws are **allowed**. The fixture and both teams' standings rows (`played`, `wins`/`draws`/`losses`, goals, `points`) update atomically in a single `$inc` — the table is never recomputed from scratch. Once the last fixture is recorded, the tournament is marked `completed` and `winner` is set to the table-topper (ranked by points → goal difference → goals scored).
-
-**Auth required**: Yes (JWT cookie, organizer only)
-
-**Request Body**:
-```json
-{ "homeScore": 3, "awayScore": 1 }
-```
-
-**Field Notes**:
-- Single atomic DB update — no extra queries (league completion adds one follow-up read+write, only on the final fixture)
-
-**Success Response** `200 OK` (knockout):
-```json
-{ "message": "Result recorded", "winner": { "teamId": "507f...", "name": "Team Alpha", "logo": "" }, "isFinal": false }
-```
-
-**Success Response** `200 OK` (league):
-```json
-{ "message": "Result recorded", "isFinal": false }
-```
-
-**Error Responses**:
-- `400` — draw in a knockout match, match/fixture already completed, or not ready (waiting for both teams)
-- `403` — not the organizer
-
----
-
-### PATCH /tournaments/:id/match/:matchIndex/advance
-**Knockout only.** Manually pick the winner of a match (for draws, penalties, or organizer override). Winner advances to the next round automatically. Returns `400` if called on a league tournament — leagues accept draws as valid results and have no bracket progression.
-
-**Auth required**: Yes (JWT cookie, organizer only)
-
-**Request Body**:
-```json
-{ "winner": "home" }
-```
-
-- `winner`: `"home"` | `"away"`
-
-**Success Response** `200 OK`:
-```json
-{ "message": "Team advanced", "winner": { "teamId": "507f...", "name": "Team Alpha", "logo": "" }, "isFinal": false }
-```
-
----
-
-### PATCH /tournaments/:id/match/:matchIndex/schedule
-Set the scheduled time for a bracket match (knockout) or fixture (league). Organizer only.
-
-**Auth required**: Yes (JWT cookie, organizer only)
-
-**Request Body**:
-```json
-{ "scheduledTime": "2026-05-10T14:00:00.000Z" }
-```
-
-**Success Response** `200 OK`: `{ "message": "Match scheduled" }`
-
----
-
-### GET /tournaments/stream/:id (SSE)
-Real-time tournament updates — bracket progress (knockout) or fixtures/standings progress (league) — pushed live as the organizer records results, advances teams, schedules matches, or the tournament starts/completes. Same Redis pub/sub → SSE pipeline as `/matches/stream/session/:sessionId`, on its own channel, so clients don't have to poll `GET /tournaments/:id`.
-
-**Auth required**: Yes (JWT cookie)
-
-**Headers**: `Accept: text/event-stream`, `Cache-Control: no-cache`
-
-**Connected handshake** (sent immediately on connect):
-```json
-{
-  "type": "connected",
-  "message": "Tournament stream connected",
-  "tournamentId": "<id>",
-  "userId": "<id>",
-  "timestamp": 1716470400000
-}
-```
-
-**Update event shape**:
-```json
-{
-  "tournamentId": "<id>",
-  "locationId": "<id>",
-  "status": "registration | started | completed",
-  "event": "started | result | advance | scheduled | completed",
-  "matchIndex": 3,
-  "homeScore": 2,
-  "awayScore": 1,
-  "winner": { "teamId": "<id>", "name": "Team A", "logo": "<url>" },
-  "isFinal": false,
-  "scheduledTime": "2026-05-10T14:00:00.000Z"
-}
-```
-Fields are populated according to the `event` type — e.g. `result` carries `matchIndex`/`homeScore`/`awayScore`/`isFinal` (plus `winner` for knockout), `scheduled` carries `matchIndex`/`scheduledTime`, `completed` carries the final `winner`. A heartbeat (`{ "type": "heartbeat", ... }`) is sent every 30 seconds to keep the connection alive.
-
----
+Errors for both: `403` not your pitch; `404` unknown booking; `409` already decided, or the tournament is no longer waiting for approval.
 
 ## Stats
 
@@ -2847,7 +2610,7 @@ Any user's stats — public profile lookup, not scoped to the caller.
 - `season` — `null` for all-time totals.
 - A penalty-shootout win counts in `wins`; shootout goals never count in `goals`.
 - `playerOfSessionAwards` — Player of the Session wins (see **Voting**). A shared award counts for each winner. With `season`, counts awards from votes that opened in that year.
-- `cleanSheets` — **defenders only**: counted matches where the player's team conceded nothing while the player's profile position was Defender (`DF`). The position is saved with each match when it's counted, so changing position later never changes past clean sheets. Matches counted before positions were saved have no clean sheets.
+- `cleanSheets` — **goalkeepers and defenders only**: counted matches where the player's team conceded nothing while the player's profile position was Goalkeeper (`GK`) or Defender (`DF`). The position is saved with each match when it's counted, so changing position later never changes past clean sheets. Matches counted before positions were saved have no clean sheets.
 
 **Error Responses**:
 - `400` — invalid user id, or `season` isn't a year
@@ -2887,7 +2650,7 @@ The profile rating (out of 10) and how it's made. Public like stats.
 
 | Part | Max | Calculation |
 |---|---|---|
-| `contribution` | 3.5 | (goals + assists + clean sheets) per session ÷ 3, capped. Clean sheets only exist for defenders, so for everyone else this is goals + assists. |
+| `contribution` | 3.5 | (goals + assists + clean sheets) per session ÷ 3, capped. Clean sheets only exist for goalkeepers and defenders, so for everyone else this is goals + assists. |
 | `setWin` | 2 | games won ÷ games played. A penalty-shootout win is a win. |
 | `sessionWin` | 1.5 | sessions where the player's team won **more games than every other team** ÷ sessions. A tie for most wins counts for nobody. |
 | `votes` | 2 | average share of Player of the Session votes ÷ 30%, capped. Every closed vote counts whatever the turnout; sessions with no vote, or nobody voting, are left out. |
@@ -3088,7 +2851,7 @@ Get the captain for a team or set.
 
 ## Wallet & Payments
 
-**Currency units**: every amount in this API — request bodies, response bodies, and every money field on `Location`, `Session`, `SessionPayment`, `Tournament`, `TournamentPayment`, `Wallet`, `Transaction`, `LedgerEntry`, and `PlatformCommission` — is in **kobo** (naira × 100), matching Paystack's native unit exactly. The backend never converts to/from naira; it passes amounts straight through to Paystack unchanged. **The frontend is responsible for all naira↔kobo conversion** — divide by 100 to display, multiply by 100 before sending a naira value the user typed.
+**Currency units**: every amount in this API — request bodies, response bodies, and every money field on `Location`, `Session`, `SessionPayment`, `Tournament`, `Wallet`, `Transaction`, `LedgerEntry`, and `PlatformCommission` — is in **kobo** (naira × 100), matching Paystack's native unit exactly. The backend never converts to/from naira; it passes amounts straight through to Paystack unchanged. **The frontend is responsible for all naira↔kobo conversion** — divide by 100 to display, multiply by 100 before sending a naira value the user typed.
 
 **Amounts sent to the API must be whole numbers of kobo** (e.g. `200000` for ₦2,000). Decimals (`2000.5`), strings (`"200000"`), zero and negatives are rejected with `400`. That applies to:
 - wallet top-up (`POST /wallet/fund`), withdrawals, and admin wallet funding;
@@ -4352,7 +4115,7 @@ Receive and process events from Paystack. **This endpoint is called by Paystack,
 | Event | Action |
 |---|---|
 | `charge.success` (session) | metadata has `sessionId`+`userId` → confirms session payment, credits owner wallet with `baseAmount`, records commission (if any). POOL contributions are matched by `reference`; a contribution that would overfund the pot (or arrives for a cancelled session / a player who left) is confirmed then refunded in full |
-| `charge.success` (tournament) | metadata has `type: "TOURNAMENT_REGISTRATION"` → credits the location owner's wallet and marks the team's registration as PAID |
+| `charge.success` (legacy v1 tournament) | metadata `type: "TOURNAMENT_REGISTRATION"` → not processed; logged as CRITICAL for a manual refund (v1 was removed). Tournament entry payments arrive with the next release |
 | `charge.success` (cancelled bill) | a per-player bill that was cancelled (`EXPIRED`, e.g. by the monthly pass migration) gets paid on a page the player still had open → refunded in full, credited to nobody (`metadata.neverCredited`); its `refund.processed` doesn't debit the owner |
 | `charge.success` (monthly pass) | metadata has `type: "MONTHLY_PASS"` + `passId` → activates the pass (30 days, queued after the player's current pass), credits the owner `baseAmount` (`MONTHLY_PASS`) and posts commission/fees to the platform wallet. A payment that can't become a pass (second charge, lapsed checkout, pitch no longer monthly) is refunded in full and credited to nobody. Refund events for those are matched by reference |
 | `charge.success` (wallet funding) | metadata has `type: "WALLET_FUNDING"` + `walletId` → credits the owner's wallet and marks the pending transaction as SUCCESS |
@@ -4487,7 +4250,7 @@ interface User {
   password: string;         // never returned in responses
   address: string;
   phoneNumber: string;
-  position: 'DF' | 'MF' | 'ST';
+  position: 'GK' | 'DF' | 'MF' | 'FW' | 'ST';
   isOwner: boolean;
   role: 'USER' | 'SUPER_ADMIN';
   emailVerified: boolean;
@@ -4556,7 +4319,8 @@ interface Location {
   location: { type: 'Point'; coordinates: [number, number] };
   friendly: boolean;
   tournament: boolean;
-  tournamentFee?: number;
+  tournamentHirePerHour?: number; // kobo per hour, display only
+  city?: 'Lagos' | 'Abuja' | 'Port Harcourt' | 'Ibadan' | 'Benin City' | 'Kano';
   owner?: string;                   // User ID
   tier: 'free' | 'paid';
   pricingOption?: 'hourly' | 'monthly';

@@ -34,55 +34,17 @@ import { NOTIFICATION_CHANNEL, NOTIFICATION_TYPE } from 'src/notifications/notif
 import { CacheService } from 'src/cache/cache.service';
 import { SetsService } from 'src/sets/sets.service';
 import { SessionEmailInput, sessionEmailDetails, sessionWhen } from './session-email-details';
+import { OpeningHours, withinOpeningHours } from 'src/locations/opening-hours';
+import { TournamentRepository } from 'src/tournaments/tournaments.repository';
 
 @Injectable()
 export class SessionsService implements OnModuleInit {
   private readonly logger = new Logger(SessionsService.name);
 
-  private parseHourToMinutes(time?: string): number | null {
-    if (!time) return null;
-
-    const match = /^(\d{2}):(\d{2})$/.exec(time);
-    if (!match) return null;
-
-    const hours = Number(match[1]);
-    const minutes = Number(match[2]);
-    if (hours < 0 || hours > 23 || minutes < 0 || minutes > 59) return null;
-
-    return hours * 60 + minutes;
-  }
-
-  // Opening hours are Lagos wall-clock times (never the server's timezone —
-  // UTC in production). A pitch's daily window opens at openingHour and runs
-  // to closingHour, rolling into the next day when closing is earlier than
-  // opening (23:00–05:00 is open overnight). Same opening and closing time
-  // means open 24 hours. A session must fit inside one window: the one that
-  // opened on its start day, or the one that opened the day before (a 02:00
-  // game is part of the previous night's 23:00–05:00 window).
-  private validateSessionWithinOperatingHours(location: any, startTime: Date, stopTime: Date) {
-    const openingMinutes = this.parseHourToMinutes(location?.openingHour);
-    const closingMinutes = this.parseHourToMinutes(location?.closingHour);
-
-    if (openingMinutes === null || closingMinutes === null) {
+  // See withinOpeningHours (shared with tournament pitch bookings).
+  private validateSessionWithinOperatingHours(location: OpeningHours | null, startTime: Date, stopTime: Date) {
+    if (withinOpeningHours(location, startTime, stopTime)) {
       return;
-    }
-
-    if (openingMinutes === closingMinutes) {
-      return; // open 24 hours
-    }
-
-    const windowMinutes =
-      closingMinutes > openingMinutes
-        ? closingMinutes - openingMinutes
-        : closingMinutes + 24 * 60 - openingMinutes;
-
-    const { year, month, day } = lagosParts(startTime);
-    for (const dayOffset of [0, -1]) {
-      const windowOpen = lagosMidnight(year, month, day + dayOffset).getTime() + openingMinutes * 60000;
-      const windowClose = windowOpen + windowMinutes * 60000;
-      if (startTime.getTime() >= windowOpen && stopTime.getTime() <= windowClose) {
-        return;
-      }
     }
 
     throw new CustomHttpException(
@@ -133,36 +95,33 @@ export class SessionsService implements OnModuleInit {
     }
   }
 
-  // A pitch can only host one session at a time. Scoped to this pitch, and
-  // ignores the session being (re)configured itself and sessions that were
-  // cancelled/refunded — those no longer hold the slot. An exact time match
-  // is just an overlap, so one query covers both. Runs inside bookSlot's
+  // A pitch can only host one booking at a time: another session, or a
+  // tournament holding the pitch on that day (requested or approved). Ignores
+  // the session being (re)configured itself. Runs inside bookSlot's
   // transaction.
   private async assertSlotAvailable(
-    locationId: any,
-    sessionId: any,
+    locationId: Types.ObjectId | string,
+    sessionId: Types.ObjectId | string,
     startTime: Date,
     stopTime: Date,
     tx: ClientSession,
   ) {
-    const clash = await this.sessionRepository
-      .findRaw()
-      .findOne(
-        {
-          _id: { $ne: new Types.ObjectId(sessionId.toString()) },
-          location: new Types.ObjectId(locationId.toString()),
-          status: { $nin: [SESSION_STATUS.CANCELLED, SESSION_STATUS.REFUNDED] },
-          startTime: { $lt: stopTime },
-          stopTime: { $gt: startTime },
-        },
-        { _id: 1 },
-        { session: tx },
-      )
-      .lean();
+    const location = new Types.ObjectId(locationId.toString());
+    const session = await this.sessionRepository.findSlotClash(
+      location,
+      startTime,
+      stopTime,
+      tx,
+      new Types.ObjectId(sessionId.toString()),
+    );
+    if (session) {
+      throw new CustomHttpException('This time overlaps with another session at this pitch', HttpStatus.CONFLICT);
+    }
 
-    if (clash) {
+    const tournament = await this.tournamentRepository.findSlotClash(location, startTime, stopTime, tx);
+    if (tournament) {
       throw new CustomHttpException(
-        'This time overlaps with another session at this pitch',
+        `This pitch is booked for a tournament (${tournament.name}) at that time`,
         HttpStatus.CONFLICT,
       );
     }
@@ -250,6 +209,7 @@ export class SessionsService implements OnModuleInit {
     @InjectConnection() private readonly connection: Connection,
     private readonly setsService: SetsService,
     private readonly monthlyPassService: MonthlyPassService,
+    private readonly tournamentRepository: TournamentRepository,
   ) {}
 
   onModuleInit() {

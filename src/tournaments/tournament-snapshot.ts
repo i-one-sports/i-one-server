@@ -1,0 +1,100 @@
+import {
+  PITCH_CITY,
+  Tournament,
+  TournamentFeeMode,
+  TournamentFormat,
+  TournamentPitchStatus,
+  TournamentPrizeType,
+  TournamentStatus,
+} from '@app/common';
+
+// The public view of a tournament: what the list, the detail page, guests
+// and every SSE event get. No people (organiser, owners) and nothing about
+// payments beyond the fee — safe for signed-out viewers.
+export interface TournamentSnapshot {
+  _id: string;
+  name: string;
+  description: string;
+  status: TournamentStatus;
+  city: PITCH_CITY;
+  format: TournamentFormat;
+  teamCount: number;
+  squadSize: number;
+  playersPerSide: number;
+  matchLengthMin: number;
+  changeoverMin: number;
+  groups: { count: number; advancePerGroup: number } | null;
+  thirdPlaceMatch: boolean;
+  days: Array<{ date: string; startTime: string; mustFinishBy: string; startsAt: string; endsAt: string }>;
+  startsAt: string;
+  endsAt: string;
+  pitches: Array<{
+    bookingId: string;
+    locationId: string;
+    name: string;
+    hirePerHour: number | null; // kobo, display only; null = owner hasn't set a price
+    hireTotal: number | null; // kobo, display only
+    status: TournamentPitchStatus;
+  }>;
+  pitchHireTotal: number; // kobo, display only — the organiser pays owners directly
+  // false when a pitch has no price yet: show "agree the price with the owner"
+  pitchHireComplete: boolean;
+  entry: { mode: TournamentFeeMode; amount: number; closesAt: string };
+  prize: { type: TournamentPrizeType; places: Array<{ place: number; amount: number }>; description: string | null };
+  teamsRegistered: number;
+  spotsLeft: number;
+  decisionDeadline: string | null;
+  cancelledReason: string | null;
+}
+
+const iso = (d: Date | string) => new Date(d).toISOString();
+
+export function toTournamentSnapshot(t: Tournament): TournamentSnapshot {
+  const pitches = (t.pitches ?? []).map((p) => ({
+    bookingId: p._id.toString(),
+    locationId: p.location.toString(),
+    name: p.name,
+    hirePerHour: p.hirePerHour ?? null,
+    hireTotal: p.hireTotal ?? null,
+    status: p.status,
+  }));
+  const active = pitches.filter((p) => p.status !== TournamentPitchStatus.DECLINED);
+  const teamsRegistered = t.registeredTeams?.length ?? 0;
+  return {
+    _id: t._id.toString(),
+    name: t.name,
+    description: t.description ?? '',
+    status: t.status,
+    city: t.city,
+    format: t.format,
+    teamCount: t.teamCount,
+    squadSize: t.squadSize,
+    playersPerSide: t.playersPerSide,
+    matchLengthMin: t.matchLengthMin,
+    changeoverMin: t.changeoverMin,
+    groups: t.groups ? { count: t.groups.count, advancePerGroup: t.groups.advancePerGroup } : null,
+    thirdPlaceMatch: t.thirdPlaceMatch === true,
+    days: (t.days ?? []).map((d) => ({
+      date: d.date,
+      startTime: d.startTime,
+      mustFinishBy: d.mustFinishBy,
+      startsAt: iso(d.startsAt),
+      endsAt: iso(d.endsAt),
+    })),
+    startsAt: iso(t.startsAt),
+    endsAt: iso(t.endsAt),
+    pitches,
+    pitchHireTotal: active.reduce((sum, p) => sum + (p.hireTotal ?? 0), 0),
+    pitchHireComplete: active.every((p) => p.hireTotal !== null),
+    entry: { mode: t.entry.mode, amount: t.entry.amount, closesAt: iso(t.entry.closesAt) },
+    prize: {
+      type: t.prize.type,
+      places: (t.prize.places ?? []).map((p) => ({ place: p.place, amount: p.amount })),
+      description: t.prize.description ?? null,
+    },
+    teamsRegistered,
+    spotsLeft: Math.max(0, t.teamCount - teamsRegistered),
+    decisionDeadline: t.decisionDeadline ? iso(t.decisionDeadline) : null,
+    cancelledReason: t.cancelledReason ?? null,
+  };
+}

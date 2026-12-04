@@ -1,7 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { AbstractRepository, SESSION_CANCEL_REASON, SESSION_PAYMENT_MODE, SESSION_STATUS, Session } from '@app/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { Model, Types } from 'mongoose';
+import { ClientSession, Model, Types } from 'mongoose';
 
 // "Is there still a spot for `userId`?" — members plus other players'
 // unexpired pass holds (buy-to-join) must stay below maxNumber. Used inside
@@ -217,6 +217,55 @@ export class SessionRepository extends AbstractRepository<Session> {
 
   // A session at one of these pitches that is booked and not over yet
   // (upcoming or being played).
+  // A session holding this pitch at any moment in [start, stop). Cancelled and
+  // refunded sessions no longer hold their slot; an exact time match is just
+  // an overlap. Runs inside the booking transaction of whoever is booking
+  // (a session or a tournament).
+  async findSlotClash(
+    locationId: Types.ObjectId,
+    start: Date,
+    stop: Date,
+    tx: ClientSession,
+    excludeSessionId?: Types.ObjectId,
+  ): Promise<{ _id: Types.ObjectId } | null> {
+    return this.model
+      .findOne(
+        {
+          ...(excludeSessionId && { _id: { $ne: excludeSessionId } }),
+          location: locationId,
+          status: { $nin: [SESSION_STATUS.CANCELLED, SESSION_STATUS.REFUNDED] },
+          startTime: { $lt: stop },
+          stopTime: { $gt: start },
+        },
+        { _id: 1 },
+        { session: tx },
+      )
+      .lean<{ _id: Types.ObjectId }>()
+      .exec();
+  }
+
+  // findSlotClash for many pitches and many time windows in one query (a
+  // tournament books every pitch for every day). Returns one clash, if any.
+  async findAnyClash(
+    locationIds: Types.ObjectId[],
+    windows: Array<{ start: Date; stop: Date }>,
+    tx: ClientSession,
+  ): Promise<{ location: Types.ObjectId; startTime: Date; stopTime: Date } | null> {
+    if (!locationIds.length || !windows.length) return null;
+    return this.model
+      .findOne(
+        {
+          location: { $in: locationIds },
+          status: { $nin: [SESSION_STATUS.CANCELLED, SESSION_STATUS.REFUNDED] },
+          $or: windows.map((w) => ({ startTime: { $lt: w.stop }, stopTime: { $gt: w.start } })),
+        },
+        { location: 1, startTime: 1, stopTime: 1 },
+        { session: tx },
+      )
+      .lean<{ location: Types.ObjectId; startTime: Date; stopTime: Date }>()
+      .exec();
+  }
+
   async findActiveAtLocations(locationIds: Types.ObjectId[], now: Date): Promise<{ location: Types.ObjectId } | null> {
     if (!locationIds.length) return null;
     return this.model

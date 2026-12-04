@@ -26,6 +26,7 @@ export const mockMailerService = {
   sendMail: jest.fn().mockResolvedValue(undefined),
   sendEmailVerificationOtp: jest.fn().mockResolvedValue(undefined),
   sendTemplateMail: jest.fn().mockResolvedValue(undefined),
+  sendTemplateBatch: jest.fn().mockResolvedValue({ sent: 0, failed: 0 }),
 };
 
 export const mockAwsService = {

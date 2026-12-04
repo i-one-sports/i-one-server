@@ -1,15 +1,30 @@
 services:
+  # Single-node replica set: MongoDB only allows transactions on a replica
+  # set, and session/tournament booking uses them. Tests connect with
+  # directConnection=true (see test/setup-env.ts), so the member's internal
+  # host name never matters.
   mongo-test:
     image: mongo:7
+    command: ['--replSet', 'rs0', '--bind_ip_all']
     ports:
       - '27018:27017'
     environment:
       MONGO_INITDB_DATABASE: i-one-test
     healthcheck:
-      test: ['CMD', 'mongosh', '--eval', 'db.adminCommand("ping")']
+      # Initiates the replica set on first run, and only reports healthy once
+      # this node is the writable primary (so `up --wait` returns when
+      # transactions work).
+      test:
+        [
+          'CMD',
+          'mongosh',
+          '--quiet',
+          '--eval',
+          "try { rs.status() } catch (e) { rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: 'localhost:27017' }] }) } if (!db.hello().isWritablePrimary) quit(1)",
+        ]
       interval: 5s
       timeout: 5s
-      retries: 12
+      retries: 24
 
   redis-test:
     image: redis:7-alpine

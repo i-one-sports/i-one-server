@@ -6,6 +6,8 @@ import {
   MatchSchema,
   Session,
   SessionSchema,
+  Tournament,
+  TournamentSchema,
   User,
   UserSchema,
 } from '@app/common';
@@ -19,6 +21,7 @@ import { UserRepository } from 'src/users/users.repository';
 import { LocationRepository } from 'src/locations/locations.repository';
 import { MatchRepository } from 'src/matches/matches.repository';
 import { SessionRepository } from './sessions.repository';
+import { TournamentRepository } from 'src/tournaments/tournaments.repository';
 import { CaptainsModule } from 'src/captains/captains.module';
 import { BillingModule } from 'src/billing/billing.module';
 import { NotificationsModule } from 'src/notifications/notifications.module';
@@ -30,6 +33,7 @@ import { NotificationsModule } from 'src/notifications/notifications.module';
       { name: User.name, schema: UserSchema },
       { name: Location.name, schema: LocationSchema },
       { name: Match.name, schema: MatchSchema },
+      { name: Tournament.name, schema: TournamentSchema },
     ]),
     CaptainsModule,
     BillingModule,
@@ -45,6 +49,7 @@ import { NotificationsModule } from 'src/notifications/notifications.module';
     UserRepository,
     LocationRepository,
     MatchRepository,
+    TournamentRepository,
   ],
   exports: [SessionsService],
 })

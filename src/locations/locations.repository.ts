@@ -20,6 +20,15 @@ export class LocationRepository extends AbstractRepository<Location> {
     await this.model.updateMany({ owner: ownerId }, { $set: { status: LOCATION_STATUS.INACTIVE } }, { session });
   }
 
+  // Listed pitches among `ids` — the same pitches sessions can be booked at
+  // (pitch discovery treats a missing status as listed).
+  findListed(ids: Types.ObjectId[]): Promise<Location[]> {
+    return this.model
+      .find({ _id: { $in: ids }, $or: [{ status: LOCATION_STATUS.ACTIVE }, { status: { $exists: false } }] })
+      .lean<Location[]>()
+      .exec();
+  }
+
   // Anchored (`^`) regex against the indexed, pre-lowercased `nameLower`
   // field so Mongo can use the index directly instead of a full collection
   // scan — a case-insensitive regex on the raw `name` field couldn't do that.

@@ -78,9 +78,25 @@ export enum STATS {
   ASSISTS = 'assists',
 }
 
+// Cities i-One lists pitches (and so tournaments) in. Tournament discovery
+// filters by these. The value is also the display name. Adding a city is a
+// code change: append it here (and its aliases in src/locations/pitch-city.ts).
+export enum PITCH_CITY {
+  LAGOS = 'Lagos',
+  ABUJA = 'Abuja',
+  PORT_HARCOURT = 'Port Harcourt',
+  IBADAN = 'Ibadan',
+  BENIN_CITY = 'Benin City',
+  KANO = 'Kano',
+}
+
+// One position per player. GK and FW were added for tournaments, where sides
+// run from 5- to 11-a-side and forwards/wingers differ from the striker.
 export enum PLAYER_POSITION {
+  GOALKEEPER = 'GK',
   DEFENDER = 'DF',
   MIDFIELDER = 'MF',
+  FORWARD = 'FW',
   STRIKER = 'ST',
 }
 
