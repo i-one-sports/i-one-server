@@ -34,6 +34,11 @@ export class Settings extends AbstractDocument {
   @Prop({ type: Number, default: 50000, min: 0 })
   minContributionAmount: number;
 
+  // Kobo. Smallest withdrawal for anyone who isn't a pitch owner (tournament
+  // organisers withdrawing released entry fees). Default ₦1,000.
+  @Prop({ type: Number, default: 100000, min: 0 })
+  organiserMinWithdrawal: number;
+
   // Processing fee charged to players on top of price + commission, so the
   // card processor's fee never comes out of i-One's commission. Same shape
   // as Paystack's pricing (percent + flat fee, flat waived below a

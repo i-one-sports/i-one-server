@@ -1,12 +1,36 @@
 import {
   PITCH_CITY,
+  Team,
   Tournament,
   TournamentFeeMode,
   TournamentFormat,
   TournamentPitchStatus,
   TournamentPrizeType,
   TournamentStatus,
+  TournamentTeamStatus,
 } from '@app/common';
+
+// A registered team as anyone may see it: no people, just the name, how
+// many players it has and how much of its entry fee is paid (kobo).
+export interface TeamSummary {
+  _id: string;
+  name: string;
+  status: TournamentTeamStatus;
+  players: number;
+  minPlayers: number;
+  maxPlayers: number;
+  pool: { target: number; paid: number };
+}
+
+export const toTeamSummary = (team: Team): TeamSummary => ({
+  _id: team._id.toString(),
+  name: team.name,
+  status: team.status,
+  players: team.players?.length ?? 0,
+  minPlayers: team.minPlayers,
+  maxPlayers: team.maxPlayers,
+  pool: { target: team.pool.target, paid: team.pool.paid },
+});
 
 // The public view of a tournament: what the list, the detail page, guests
 // and every SSE event get. No people (organiser, owners) and nothing about
@@ -45,11 +69,16 @@ export interface TournamentSnapshot {
   spotsLeft: number;
   decisionDeadline: string | null;
   cancelledReason: string | null;
+  // true once the organiser confirmed teams and the entry money was released to them.
+  fundsReleased: boolean;
+  // Teams still in the tournament, in registration order. Present on the
+  // detail page and every live event; left out of lists.
+  teams?: TeamSummary[];
 }
 
 const iso = (d: Date | string) => new Date(d).toISOString();
 
-export function toTournamentSnapshot(t: Tournament): TournamentSnapshot {
+export function toTournamentSnapshot(t: Tournament, teams?: Team[]): TournamentSnapshot {
   const pitches = (t.pitches ?? []).map((p) => ({
     bookingId: p._id.toString(),
     locationId: p.location.toString(),
@@ -96,5 +125,7 @@ export function toTournamentSnapshot(t: Tournament): TournamentSnapshot {
     spotsLeft: Math.max(0, t.teamCount - teamsRegistered),
     decisionDeadline: t.decisionDeadline ? iso(t.decisionDeadline) : null,
     cancelledReason: t.cancelledReason ?? null,
+    fundsReleased: !!t.fundsReleasedAt,
+    ...(teams && { teams: teams.map(toTeamSummary) }),
   };
 }

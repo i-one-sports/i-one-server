@@ -28,12 +28,14 @@ describe('ProviderPaymentStrategy (a BillPaymentStrategy)', () => {
   const wallets = { findOne: jest.fn() };
   const walletService = { creditWallet: jest.fn() };
   const platformPosting = { postPlatformEntries: jest.fn() };
+  const posting = { post: jest.fn() };
   const strategy = new ProviderPaymentStrategy(
     providers as never,
     transactions as never,
     wallets as never,
     walletService as never,
     platformPosting as never,
+    posting as never,
   );
   const txId = new Types.ObjectId();
 
@@ -80,7 +82,7 @@ describe('ProviderPaymentStrategy (a BillPaymentStrategy)', () => {
 
   it('confirm: completes the payment record in place and writes the ledger (payee, commission, fees)', async () => {
     const creditId = new Types.ObjectId();
-    walletService.creditWallet.mockResolvedValue({ _id: creditId });
+    posting.post.mockResolvedValue([{ _id: creditId }]);
     const payment = {
       _id: txId,
       walletId,
@@ -93,7 +95,17 @@ describe('ProviderPaymentStrategy (a BillPaymentStrategy)', () => {
     } as unknown as Transaction;
 
     await expect(strategy.confirm(payment, { fees: 25_443 })).resolves.toEqual([creditId]);
-    expect(walletService.creditWallet).toHaveBeenCalledWith(walletId, 1_000_000, TransactionSource.WALLET_FUNDING, 'R', payment.metadata, undefined, userId);
+    expect(posting.post).toHaveBeenCalledWith([
+      expect.objectContaining({
+        walletId,
+        type: TransactionType.CREDIT,
+        amount: 1_000_000,
+        reference: 'R',
+        bucket: 'BALANCE',
+        completes: txId,
+        payment: { paymentType: PaymentType.WALLET_TOPUP, method: PaymentMethod.PROVIDER, provider: undefined },
+      }),
+    ]);
     expect(platformPosting.postPlatformEntries).toHaveBeenCalledWith({
       reference: 'R',
       commissionAmount: 0,

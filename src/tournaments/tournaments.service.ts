@@ -15,10 +15,10 @@ import { lagosTimeLabel } from '@app/common/utils/lagos-time';
 import { LocationRepository } from 'src/locations/locations.repository';
 import { withinOpeningHours } from 'src/locations/opening-hours';
 import { SessionRepository } from 'src/sessions/sessions.repository';
-import { NotificationOutboxService } from 'src/notifications/notification-outbox.service';
-import { EmailBatchParams, NOTIFICATION_TYPE } from 'src/notifications/notification.types';
-import { NotificationService } from 'src/notifications/notification.service';
-import { UserRepository } from 'src/users/users.repository';
+import { NOTIFICATION_TYPE } from 'src/notifications/notification.types';
+import { TournamentAnnouncer, whenLabel } from './tournament-announcer';
+import { TournamentEntriesService } from './tournament-entries.service';
+import { TeamRepository } from './teams.repository';
 import { DayInput, DayWindow } from './schedule/days';
 import { estimate } from './schedule/estimate';
 import {
@@ -53,31 +53,6 @@ const toPrize = (prize: TournamentPrizeDto): TournamentPrize => ({
   description: prize.description?.trim() || undefined,
 });
 
-interface Announcement {
-  to: Types.ObjectId;
-  type: NOTIFICATION_TYPE;
-  title: string; // push / in-app
-  body: string;
-  key: string; // dedupe: the same key is never sent twice
-  pitch?: TournamentPitch; // fills the email's pitch and hire rows
-  payload?: Record<string, string>;
-  email?: Partial<Record<'decision' | 'reasonLine' | 'nextLine', string>>; // per-person email wording
-}
-
-const dayLabel = new Intl.DateTimeFormat('en-GB', { timeZone: 'Africa/Lagos', weekday: 'short', day: 'numeric', month: 'short' });
-const formatNaira = (kobo: number) => `₦${(kobo / 100).toLocaleString('en-NG', { maximumFractionDigits: 2 })}`;
-
-// "Sat 21 Nov, 2:00 PM – 5:00 PM (+1 more day)" in Lagos time.
-function whenLabel(t: Pick<Tournament, 'days'>): string {
-  const first = t.days[0];
-  if (!first) return '';
-  const more = t.days.length > 1 ? ` (+${t.days.length - 1} more day${t.days.length > 2 ? 's' : ''})` : '';
-  return `${dayLabel.format(new Date(first.startsAt))}, ${lagosTimeLabel(new Date(first.startsAt))} – ${lagosTimeLabel(new Date(first.endsAt))}${more}`;
-}
-
-const hireLabel = (pitch: TournamentPitch) =>
-  pitch.hireTotal === null || pitch.hireTotal === undefined ? 'Not set — agree it with the owner' : `${formatNaira(pitch.hireTotal)} (paid directly to the owner)`;
-
 export interface TournamentDetail extends TournamentSnapshot {
   organizer: unknown;
   isOrganiser: boolean;
@@ -92,9 +67,9 @@ export class TournamentsService {
     private readonly locations: LocationRepository,
     private readonly sessions: SessionRepository,
     private readonly state: TournamentStateService,
-    private readonly outbox: NotificationOutboxService,
-    private readonly notifications: NotificationService,
-    private readonly users: UserRepository,
+    private readonly announcer: TournamentAnnouncer,
+    private readonly entries: TournamentEntriesService,
+    private readonly teams: TeamRepository,
     @InjectConnection() private readonly connection: Connection,
   ) {}
 
@@ -299,7 +274,7 @@ export class TournamentsService {
         })
         .catch(async () => (await this.tournaments.findRaw().findById(updated._id).lean<Tournament>()) ?? updated);
       if (latest.status === S.OPEN) {
-        await this.announce(latest, [{
+        await this.announcer.announce(latest, [{
           to: latest.organizer, type: NOTIFICATION_TYPE.TOURNAMENT_OPEN,
           title: `${latest.name} is open for entries`, body: 'Every pitch owner approved. Teams can now register.',
           key: `tournament-open:${latest._id}:${latest.submittedAt?.getTime()}`,
@@ -308,7 +283,7 @@ export class TournamentsService {
     }
     if (latest.status !== S.OPEN) await this.state.publish(latest, 'pitch.updated');
 
-    await this.announce(updated, [{
+    await this.announcer.announce(updated, [{
       to: updated.organizer, type: NOTIFICATION_TYPE.TOURNAMENT_BOOKING_DECIDED,
       title: `${pitch.name} approved`, body: `The owner approved your booking for ${updated.name}.`,
       key: `tournament-booking-decided:${pitch._id}:${now.getTime()}`, pitch,
@@ -337,7 +312,7 @@ export class TournamentsService {
         throw this.bookingNoLongerPending();
       });
 
-    await this.announce(updated, [{
+    await this.announcer.announce(updated, [{
       to: updated.organizer, type: NOTIFICATION_TYPE.TOURNAMENT_BOOKING_DECIDED,
       title: `${pitch.name} declined`,
       body: `The owner declined your booking for ${updated.name}${reason?.trim() ? `: ${reason.trim()}` : ''}. Pick another pitch and send it again.`,
@@ -352,23 +327,18 @@ export class TournamentsService {
   }
 
   // ─── Cancel ──────────────────────────────────────────────────────────────
-  // Before any team can have paid (entries open in PR 2, which adds refunds
-  // here). Releases every pitch hold.
+  // Any time before the first match. Every team still in gets its entry and
+  // i-One's commission back (TournamentEntriesService.cancel — after teams
+  // were confirmed the organiser may first need to top up). Releases every
+  // pitch hold.
   async cancel(id: string, userId: string, reason?: string): Promise<TournamentDetail> {
     const current = await this.getOwnedByOrganiser(id, userId);
     if (!CANCELLABLE.includes(current.status)) throw bad(`A ${current.status} tournament can't be cancelled`);
-    if (current.registeredTeams.length) {
-      throw bad('Teams have registered — cancelling with refunds is not available yet');
-    }
-
-    const cancelled = await this.state.transition(current._id, current.status, S.CANCELLED, {
-      where: { registeredTeams: { $size: 0 } },
-      set: { cancelledReason: reason?.trim() || 'Cancelled by the organiser' },
-    });
+    const { cancelled } = await this.entries.cancel(current, reason?.trim() || 'Cancelled by the organiser');
 
     // Owners who were holding a slot for it hear that it's free again.
     if (HOLDING_STATUSES.includes(current.status)) {
-      await this.announce(
+      await this.announcer.announce(
         cancelled,
         cancelled.pitches
           .filter((p) => p.status !== TournamentPitchStatus.DECLINED && p.owner && !p.owner.equals(cancelled.organizer))
@@ -394,11 +364,11 @@ export class TournamentsService {
       page,
       limit,
     });
-    return { tournaments: tournaments.map(toTournamentSnapshot), pagination: { page, limit, total } };
+    return { tournaments: tournaments.map((t) => toTournamentSnapshot(t)), pagination: { page, limit, total } };
   }
 
   async mine(userId: string) {
-    return (await this.tournaments.findOrganisedBy(oid(userId))).map(toTournamentSnapshot);
+    return (await this.tournaments.findOrganisedBy(oid(userId))).map((t) => toTournamentSnapshot(t));
   }
 
   // Drafts are only visible to their organiser; a tournament waiting for
@@ -416,7 +386,7 @@ export class TournamentsService {
       throw new CustomHttpException('Tournament not found', HttpStatus.NOT_FOUND);
     }
     return {
-      ...toTournamentSnapshot({ ...tournament, organizer: tournament.organizer?._id } as Tournament),
+      ...toTournamentSnapshot({ ...tournament, organizer: tournament.organizer?._id } as Tournament, await this.teams.findActive(tournament._id)),
       organizer: tournament.organizer,
       isOrganiser: !!viewerId && organiserId === viewerId,
     };
@@ -426,7 +396,7 @@ export class TournamentsService {
   async publicSnapshot(id: string): Promise<TournamentSnapshot> {
     const tournament = await this.tournaments.findRaw().findById(oid(id)).lean<Tournament>().exec();
     if (!tournament || !this.canSee(tournament)) throw new CustomHttpException('Tournament not found', HttpStatus.NOT_FOUND);
-    return toTournamentSnapshot(tournament);
+    return toTournamentSnapshot(tournament, await this.teams.findActive(tournament._id));
   }
 
   // Who may open the live stream: anyone who may see the tournament.
@@ -589,7 +559,7 @@ export class TournamentsService {
   }
 
   private async notifyOwnersOfRequest(t: Tournament) {
-    await this.announce(
+    await this.announcer.announce(
       t,
       t.pitches
         .filter((p) => p.status === TournamentPitchStatus.PENDING && p.owner)
@@ -601,56 +571,5 @@ export class TournamentsService {
           payload: { bookingId: pitch._id.toString() },
         })),
     );
-  }
-
-  // Every tournament notification goes out three ways, like session ones:
-  // in-app (the user's notifications stream) and push via the outbox, and an
-  // email. Emails go only for notifications newly queued (the dedupe key), so
-  // a retried request never emails twice. Never throws: the change that
-  // caused it has already happened.
-  private async announce(t: Tournament, items: Announcement[]): Promise<void> {
-    if (!items.length) return;
-    try {
-      const queued = await this.outbox.enqueueManyReturningKeys(
-        items.map((item) => ({
-          params: {
-            type: item.type,
-            targetUserId: item.to.toString(),
-            title: item.title,
-            body: item.body,
-            payload: { tournamentId: t._id.toString(), ...item.payload },
-          },
-          options: { dedupeKey: item.key },
-        })),
-      );
-
-      const contacts = await this.users.contactsOf(items.map((item) => item.to));
-      const byType = new Map<NOTIFICATION_TYPE, EmailBatchParams['recipients']>();
-      for (const item of items.filter((i) => queued.has(i.key))) {
-        const contact = contacts.get(item.to.toString());
-        if (!contact?.email) continue;
-        const recipients = byType.get(item.type) ?? [];
-        recipients.push({
-          to: contact.email,
-          // Every recipient gets every field (TOURNAMENT_EMAIL_FIELDS): batch
-          // providers take the field names from the first recipient.
-          variables: {
-            firstName: contact.firstName || 'there',
-            tournamentName: t.name,
-            when: whenLabel(t),
-            pitchName: item.pitch?.name ?? '',
-            hire: item.pitch ? hireLabel(item.pitch) : '',
-            decision: '',
-            reasonLine: '',
-            nextLine: '',
-            ...item.email,
-          },
-        });
-        byType.set(item.type, recipients);
-      }
-      for (const [type, recipients] of byType) await this.notifications.sendEmailBatch({ type, recipients });
-    } catch (error) {
-      this.logger.error(`Failed to send tournament notifications for ${t._id}: ${(error as Error).message}`);
-    }
   }
 }

@@ -2,7 +2,7 @@ import { Types } from 'mongoose';
 import { Tournament, TournamentPitch, TournamentPitchStatus } from '@app/common';
 import { TOURNAMENT_EMAIL_FIELDS } from '@app/common/utils/mail/templates';
 import { NOTIFICATION_TYPE } from 'src/notifications/notification.types';
-import { TournamentsService } from './tournaments.service';
+import { TournamentAnnouncer } from './tournament-announcer';
 
 // Every tournament notification goes out as in-app + push (outbox) and as an
 // email, once.
@@ -42,11 +42,8 @@ describe('tournament notifications', () => {
         ]),
       ),
     };
-    const service = new TournamentsService(
-      {} as never, {} as never, {} as never, {} as never,
-      outbox as never, notifications as never, users as never, {} as never,
-    );
-    announce = (service as unknown as { announce: Announce }).announce.bind(service);
+    const announcer = new TournamentAnnouncer(outbox as never, notifications as never, users as never);
+    announce = announcer.announce.bind(announcer) as unknown as Announce;
   });
 
   const requests = () =>

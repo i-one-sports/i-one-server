@@ -61,12 +61,13 @@ const charge = (over: Partial<ProviderEvent> = {}): ProviderEvent => ({
 
 describe('PaymentOrchestrator', () => {
   let handler: { [K in keyof BillHandler]: K extends 'type' | 'allowedMethods' ? BillHandler[K] : jest.Mock };
-  let strategy: { method: PaymentMethod; pay: jest.Mock; confirm: jest.Mock; refund: jest.Mock };
+  let strategy: { method: PaymentMethod; pay: jest.Mock; confirm: jest.Mock; refund: jest.Mock; reverseLedger: jest.Mock; sendBack: jest.Mock };
   let transactions: Record<string, jest.Mock>;
   let idempotencyKeys: Record<string, jest.Mock>;
   let walletRepository: { findOne: jest.Mock };
   let wallets: { debitWallet: jest.Mock; creditWallet: jest.Mock };
   let platformPosting: { postPaystackFee: jest.Mock };
+  let providers: { find: jest.Mock };
   let orchestrator: PaymentOrchestrator;
 
   const build = (handlers: BillHandler[] = [handler as unknown as BillHandler], strategies: BillPaymentStrategy[] = [strategy as unknown as BillPaymentStrategy]) =>
@@ -78,6 +79,7 @@ describe('PaymentOrchestrator', () => {
       walletRepository as never,
       wallets as never,
       platformPosting as never,
+      providers as never,
     );
 
   beforeEach(() => {
@@ -101,6 +103,8 @@ describe('PaymentOrchestrator', () => {
         quote: { amount: 1_000_000, commission: 0, processingFee: 29_562, total: 1_029_562 },
       })),
       refund: jest.fn().mockResolvedValue(undefined),
+      reverseLedger: jest.fn().mockResolvedValue(undefined),
+      sendBack: jest.fn().mockResolvedValue(undefined),
     };
     transactions = {
       findPayment: jest.fn().mockResolvedValue(null),
@@ -108,6 +112,10 @@ describe('PaymentOrchestrator', () => {
       claimRefund: jest.fn().mockResolvedValue(true),
       recordApiCall: jest.fn().mockResolvedValue(undefined),
       findRefundableTopUps: jest.fn().mockResolvedValue([]),
+      claimPaymentRefund: jest.fn().mockResolvedValue(true),
+      setRefundState: jest.fn().mockResolvedValue(true),
+      recordRefundFailure: jest.fn().mockResolvedValue(undefined),
+      findUnfinishedRefunds: jest.fn().mockResolvedValue([]),
     };
     idempotencyKeys = {
       findOpen: jest.fn().mockResolvedValue(null),
@@ -119,12 +127,17 @@ describe('PaymentOrchestrator', () => {
     walletRepository = { findOne: jest.fn() };
     wallets = { debitWallet: jest.fn().mockResolvedValue({}), creditWallet: jest.fn().mockResolvedValue({}) };
     platformPosting = { postPaystackFee: jest.fn().mockResolvedValue(undefined) };
+    providers = { find: jest.fn() };
     orchestrator = build();
   });
 
   describe('startup', () => {
     it('refuses to start when a PaymentType has no handler', () => {
-      expect(() => build([])).toThrow(/No payment handler for: WALLET_TOPUP/);
+      // Checked once every module has registered its handlers.
+      expect(() => build([]).onApplicationBootstrap()).toThrow(/No payment handler for: WALLET_TOPUP, TOURNAMENT_ENTRY/);
+      const late = build();
+      late.registerHandler({ ...handler, type: PaymentType.TOURNAMENT_ENTRY } as unknown as BillHandler);
+      expect(() => late.onApplicationBootstrap()).not.toThrow();
     });
 
     it('refuses two handlers or strategies with the same key', () => {
@@ -210,10 +223,11 @@ describe('PaymentOrchestrator', () => {
       expect(idempotencyKeys.closeByReference).toHaveBeenCalledWith('WALLET_TOPUP_1', IDEMPOTENCY_STATUS.PAID);
     });
 
-    it('already confirmed → nothing credited again', async () => {
+    it('already confirmed → nothing credited again; the feature work is re-run (safe twice) to finish a stopped delivery', async () => {
       transactions.findPayment.mockResolvedValue(pendingTx({ status: TransactionStatus.SUCCESS }));
       await expect(orchestrator.confirm(charge())).resolves.toMatchObject({ outcome: WebhookOutcome.IGNORED, detail: 'already confirmed' });
-      expect(handler.onPaid).not.toHaveBeenCalled();
+      expect(strategy.confirm).not.toHaveBeenCalled();
+      expect(handler.onPaid).toHaveBeenCalledTimes(1);
     });
 
     it('wrong amount → never credited, refunded once, with the reason recorded', async () => {
@@ -302,6 +316,97 @@ describe('PaymentOrchestrator', () => {
     it('a balance that did not come from top-ups can not be sent back automatically', async () => {
       walletRepository.findOne.mockResolvedValue({ _id: walletId, balance: 100_000, kind: WALLET_KIND.PLAYER });
       await expect(orchestrator.refundPlayerBalance(userId, 'Account deleted')).rejects.toThrow(/contact support/);
+    });
+  });
+
+  describe('pay: a bill set aside but never paid is given back', () => {
+    it('strategy refuses (e.g. wallet short) → handler.releaseBill, key closed, error passed on', async () => {
+      handler.releaseBill = jest.fn().mockResolvedValue(undefined);
+      orchestrator = build();
+      strategy.pay.mockRejectedValueOnce(new Error('Not enough in the wallet'));
+      await expect(orchestrator.pay(intent)).rejects.toThrow('Not enough in the wallet');
+      expect(handler.releaseBill).toHaveBeenCalledWith(bill);
+      expect(idempotencyKeys.close).toHaveBeenCalledWith(expect.anything(), IDEMPOTENCY_STATUS.FAILED);
+    });
+
+    it('wallet payment → PAID at once and the feature work runs straight away', async () => {
+      strategy.pay.mockImplementationOnce(async (_b: Bill, _p: unknown, reference: string) => ({ status: 'PAID', reference, quote: {} }));
+      const paid = pendingTx({ status: TransactionStatus.SUCCESS });
+      transactions.findPayment.mockResolvedValue(paid);
+      await expect(orchestrator.pay(intent)).resolves.toMatchObject({ status: 'PAID' });
+      expect(handler.onPaid).toHaveBeenCalledWith(paid);
+    });
+  });
+
+  describe('refundPayment (a confirmed payment, step by step)', () => {
+    const paid = (over: Partial<Transaction> = {}) =>
+      pendingTx({ status: TransactionStatus.SUCCESS, amount: 200_000, metadata: { commission: 30_000 }, ...over });
+
+    it('claims once, takes it back in the ledger, then sends it to the payer — in that order', async () => {
+      const tx = paid();
+      transactions.findPayment.mockResolvedValueOnce(tx).mockResolvedValueOnce({ ...tx, refund: { state: 'CLAIMED', entry: 200_000, commission: 30_000, total: 230_000, reason: 'Tournament cancelled' } });
+      await expect(orchestrator.refundPayment(tx.reference, { entry: 200_000, commission: 30_000 }, 'Tournament cancelled')).resolves.toBe(true);
+      expect(transactions.claimPaymentRefund).toHaveBeenCalledWith(tx._id, expect.objectContaining({ state: 'CLAIMED', total: 230_000 }));
+      expect(strategy.reverseLedger).toHaveBeenCalledWith(expect.objectContaining({ reference: tx.reference }), { entry: 200_000, commission: 30_000 });
+      expect(strategy.sendBack).toHaveBeenCalledWith(expect.anything(), 230_000, 'Tournament cancelled');
+      expect(strategy.reverseLedger.mock.invocationCallOrder[0]).toBeLessThan(strategy.sendBack.mock.invocationCallOrder[0]);
+      expect(transactions.setRefundState).toHaveBeenLastCalledWith(tx._id, 'REVERSED', 'SENT', expect.any(Object));
+    });
+
+    it('already claimed by someone else → nothing moves', async () => {
+      transactions.findPayment.mockResolvedValue(paid());
+      transactions.claimPaymentRefund.mockResolvedValue(false);
+      await expect(orchestrator.refundPayment('WALLET_TOPUP_1', { entry: 200_000, commission: 0 }, 'x')).resolves.toBe(false);
+      expect(strategy.reverseLedger).not.toHaveBeenCalled();
+    });
+
+    it('never more than was paid', async () => {
+      transactions.findPayment.mockResolvedValue(paid());
+      await expect(orchestrator.refundPayment('WALLET_TOPUP_1', { entry: 200_001, commission: 0 }, 'x')).rejects.toThrow(/more than was paid/);
+      await expect(orchestrator.refundPayment('WALLET_TOPUP_1', { entry: 0, commission: 30_001 }, 'x')).rejects.toThrow(/more than was paid/);
+    });
+
+    it('provider down after the ledger step → stays REVERSED with the error; the retry job only sends it', async () => {
+      const tx = paid({ refund: { state: 'REVERSED', entry: 200_000, commission: 30_000, total: 230_000, reason: 'r' } as never });
+      strategy.sendBack.mockRejectedValueOnce(new Error('provider down'));
+      transactions.findUnfinishedRefunds.mockResolvedValue([tx]);
+      await expect(orchestrator.continueRefunds()).resolves.toBe(0);
+      expect(strategy.reverseLedger).not.toHaveBeenCalled();
+      expect(transactions.recordRefundFailure).toHaveBeenCalledWith(tx._id, 'provider down');
+      await expect(orchestrator.continueRefunds()).resolves.toBe(1);
+      expect(transactions.setRefundState).toHaveBeenCalledWith(tx._id, 'REVERSED', 'SENT', expect.any(Object));
+    });
+  });
+
+  describe('expire (a card checkout past its time)', () => {
+    const verify = jest.fn();
+    beforeEach(() => {
+      providers.find.mockReturnValue({ name: 'paystack', verify });
+      handler.releaseBill = jest.fn().mockResolvedValue(undefined);
+      orchestrator = build();
+    });
+
+    it('asks the provider first: unpaid → FAILED and the bill released', async () => {
+      transactions.findPayment.mockResolvedValue(pendingTx());
+      verify.mockResolvedValue({ data: { status: 'abandoned', amount: 0 }, call: { action: 'verify', at: new Date(), durationMs: 1 } });
+      await expect(orchestrator.expire('WALLET_TOPUP_1')).resolves.toBe('EXPIRED');
+      expect(transactions.failPending).toHaveBeenCalled();
+      expect(handler.releaseBill).toHaveBeenCalledWith({ base: 1_000_000, metadata: expect.any(Object) });
+    });
+
+    it('paid after all → confirmed as normal, nothing released', async () => {
+      transactions.findPayment.mockResolvedValue(pendingTx());
+      verify.mockResolvedValue({ data: { status: 'success', amount: 1_029_562, fees: 100 }, call: { action: 'verify', at: new Date(), durationMs: 1 } });
+      await expect(orchestrator.expire('WALLET_TOPUP_1')).resolves.toBe('CONFIRMED');
+      expect(strategy.confirm).toHaveBeenCalled();
+      expect(handler.releaseBill).not.toHaveBeenCalled();
+    });
+
+    it("can't reach the provider → left for the next run", async () => {
+      transactions.findPayment.mockResolvedValue(pendingTx());
+      verify.mockRejectedValue(new Error('timeout'));
+      await expect(orchestrator.expire('WALLET_TOPUP_1')).resolves.toBe('SKIPPED');
+      expect(transactions.failPending).not.toHaveBeenCalled();
     });
   });
 });

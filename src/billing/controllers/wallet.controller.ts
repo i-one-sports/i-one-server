@@ -44,7 +44,13 @@ export class WalletController {
   @Get('balance')
   async getBalance(@CurrentUser() user: User) {
     const wallet = await this.walletService.getOrCreateWallet(user._id);
-    return { balance: wallet.balance, currency: wallet.currency, kind: wallet.kind };
+    return {
+      balance: wallet.balance, // spendable
+      heldBalance: wallet.heldBalance ?? 0, // tournament entry fees not released yet
+      withdrawable: this.withdrawalService.withdrawable(wallet, user.isOwner === true),
+      currency: wallet.currency,
+      kind: wallet.kind,
+    };
   }
 
   @Get('transactions')
@@ -164,12 +170,14 @@ export class WalletController {
     );
   }
 
+  // Bank accounts and withdrawals: pitch owners, and tournament organisers
+  // with entry fees (they withdraw released earnings only).
   @Post('bank-accounts')
-  @UseGuards(IsOwnerGuard)
   async addBankAccount(
     @CurrentUser() user: User,
     @Body() dto: AddBankAccountDto,
   ) {
+    await this.withdrawalService.assertCanWithdraw(user);
     return await this.withdrawalService.addBankAccount(
       user._id.toString(),
       dto.accountNumber,
@@ -179,17 +187,17 @@ export class WalletController {
   }
 
   @Get('bank-accounts')
-  @UseGuards(IsOwnerGuard)
   async getBankAccounts(@CurrentUser() user: User) {
+    await this.withdrawalService.assertCanWithdraw(user);
     return await this.withdrawalService.getBankAccounts(user._id.toString());
   }
 
   @Patch('bank-accounts/:bankAccountId/default')
-  @UseGuards(IsOwnerGuard)
   async setDefaultBankAccount(
     @CurrentUser() user: User,
     @Param('bankAccountId') bankAccountId: string,
   ) {
+    await this.withdrawalService.assertCanWithdraw(user);
     return await this.withdrawalService.setDefaultBankAccount(
       user._id.toString(),
       bankAccountId,
@@ -197,11 +205,11 @@ export class WalletController {
   }
 
   @Delete('bank-accounts/:bankAccountId')
-  @UseGuards(IsOwnerGuard)
   async deleteBankAccount(
     @CurrentUser() user: User,
     @Param('bankAccountId') bankAccountId: string,
   ) {
+    await this.withdrawalService.assertCanWithdraw(user);
     return await this.withdrawalService.deleteBankAccount(
       user._id.toString(),
       bankAccountId,
@@ -209,16 +217,17 @@ export class WalletController {
   }
 
   @Post('withdraw')
-  @UseGuards(IsOwnerGuard)
   async withdrawFunds(
     @CurrentUser() user: User,
     @Body() dto: WithdrawFundsDto,
   ) {
+    await this.withdrawalService.assertCanWithdraw(user);
     return await this.withdrawalService.withdrawFunds(
       user._id.toString(),
       dto.amount,
       dto.bankAccountId,
       dto.reason,
+      user.isOwner === true,
     );
   }
 }

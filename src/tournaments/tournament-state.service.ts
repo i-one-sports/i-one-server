@@ -3,6 +3,7 @@ import { CustomHttpException, Tournament, TournamentEventType, TournamentStatus 
 import { ClientSession, FilterQuery, Types, UpdateQuery } from 'mongoose';
 import { TournamentRepository } from './tournaments.repository';
 import { TournamentEventService } from './tournament-event.service';
+import { TeamRepository } from './teams.repository';
 import { toTournamentSnapshot } from './tournament-snapshot';
 
 const S = TournamentStatus;
@@ -43,6 +44,7 @@ export class TournamentStateService {
   constructor(
     private readonly tournaments: TournamentRepository,
     private readonly events: TournamentEventService,
+    private readonly teams: TeamRepository,
   ) {}
 
   // Moves the tournament from one of `from` to `to` in one atomic update:
@@ -101,7 +103,7 @@ export class TournamentStateService {
         tournamentId: doc._id.toString(),
         event,
         status: doc.status,
-        snapshot: toTournamentSnapshot(doc),
+        snapshot: toTournamentSnapshot(doc, await this.teams.findActive(doc._id)),
         at: new Date().toISOString(),
       });
     } catch (error) {

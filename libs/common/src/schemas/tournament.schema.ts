@@ -219,3 +219,6 @@ TournamentSchema.index({ 'pitches.location': 1, status: 1 });
 TournamentSchema.index({ 'pitches.owner': 1, 'pitches.status': 1 });
 // Owner approve/decline find the tournament by booking id.
 TournamentSchema.index({ 'pitches._id': 1 });
+// Jobs: entries closing, organiser decision overdue.
+TournamentSchema.index({ status: 1, 'entry.closesAt': 1 });
+TournamentSchema.index({ status: 1, decisionDeadline: 1 }, { partialFilterExpression: { decisionDeadline: { $exists: true } } });

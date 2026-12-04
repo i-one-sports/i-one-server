@@ -61,8 +61,9 @@ export const mockPaystackService = {
     .fn()
     .mockImplementation(async (reference: string, amount?: number) => ({ id: 1, status: 'pending', amount, transaction: { reference } })),
   fetchAllBanks: jest.fn().mockResolvedValue([]),
-  resolveAccount: jest.fn(),
-  initiateTransfer: jest.fn(),
+  resolveAccount: jest.fn().mockResolvedValue({ data: { account_name: 'TEST ACCOUNT' } }),
+  createTransferRecipient: jest.fn().mockResolvedValue({ recipient_code: 'RCP_test' }),
+  initiateTransfer: jest.fn().mockResolvedValue({ status: 'pending' }),
 };
 
 export async function createE2eTestApp(): Promise<E2eTestApp> {

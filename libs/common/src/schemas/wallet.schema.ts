@@ -37,6 +37,18 @@ export class Wallet extends AbstractDocument {
   @Prop({ type: Number, default: 0 })
   balance: number;
 
+  // Kobo credited but not released yet (e.g. tournament entry fees until the
+  // organiser confirms teams). Not part of `balance`: can't be spent or
+  // withdrawn. Never below 0.
+  @Prop({ type: Number, default: 0, min: 0 })
+  heldBalance: number;
+
+  // Kobo of `balance` that came from released earnings and hasn't been
+  // withdrawn. A player-kind wallet can withdraw at most
+  // min(earningsAvailable, balance) — money they topped up stays spend-only.
+  @Prop({ type: Number, default: 0, min: 0 })
+  earningsAvailable: number;
+
   @Prop({ type: String, enum: ['ACTIVE', 'SUSPENDED', 'CLOSED'], default: 'ACTIVE' })
   status: string;
 
