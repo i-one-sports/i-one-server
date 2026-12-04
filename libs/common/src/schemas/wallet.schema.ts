@@ -9,6 +9,9 @@ import { AbstractDocument } from './abstract.schema';
 export enum WALLET_KIND {
   OWNER = 'OWNER',
   PLATFORM = 'PLATFORM',
+  // Any other user: created on first use, topped up and spent in-app; no
+  // withdrawals. Becomes OWNER if the user's owner KYC is approved.
+  PLAYER = 'PLAYER',
 }
 
 @Schema({ timestamps: true, versionKey: false })
@@ -16,12 +19,12 @@ export class Wallet extends AbstractDocument {
   @Prop({ type: String, enum: Object.values(WALLET_KIND), default: WALLET_KIND.OWNER })
   kind: WALLET_KIND;
 
-  // Required for OWNER wallets; the PLATFORM wallet belongs to no user.
+  // Required for OWNER and PLAYER wallets; the PLATFORM wallet belongs to no user.
   @Prop({
     type: SchemaTypes.ObjectId,
     ref: 'User',
     required: function (this: Wallet) {
-      return (this.kind ?? WALLET_KIND.OWNER) === WALLET_KIND.OWNER;
+      return (this.kind ?? WALLET_KIND.OWNER) !== WALLET_KIND.PLATFORM;
     },
   })
   userId: Types.ObjectId;

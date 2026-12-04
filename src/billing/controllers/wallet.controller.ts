@@ -13,10 +13,14 @@ import { SessionPaymentService } from '../services/session-payment.service';
 import { WithdrawalService } from '../services/withdrawal.service';
 import { AddBankAccountDto, WithdrawFundsDto } from '../dto/withdrawal.dto';
 import { SessionCheckoutDto } from '../dto/session-payment.dto';
-import { FundMyWalletDto } from '../dto/wallet.dto';
+import { FundMyWalletDto, TopUpQuoteQueryDto } from '../dto/wallet.dto';
 import { SessionPaymentEventService } from '../services/session-payment-event.service';
 import { CanViewPoolGuard } from '../guards/can-view-pool.guard';
 import { CanViewSessionPaymentsGuard } from '../guards/can-view-session-payments.guard';
+import { PaymentOrchestrator } from '../payments/payment.orchestrator';
+import { WalletTopUpHandler } from '../payments/handlers/wallet-topup.handler';
+import { PaymentMethod, PaymentType } from '@app/common';
+import { Types } from 'mongoose';
 
 @Controller('wallet')
 @UseGuards(JwtAuthGuard)
@@ -26,28 +30,30 @@ export class WalletController {
     private readonly sessionPaymentService: SessionPaymentService,
     private readonly withdrawalService: WithdrawalService,
     private readonly sessionPaymentEventService: SessionPaymentEventService,
+    private readonly orchestrator: PaymentOrchestrator,
+    private readonly topUps: WalletTopUpHandler,
   ) {}
 
+  // Every signed-in user has a wallet (players: top up and spend in the app;
+  // owners: also withdraw). Created on first use.
   @Get('me')
-  @UseGuards(IsOwnerGuard)
   async getMyWallet(@CurrentUser() user: User) {
-    return this.walletService.getWalletByUserId(user._id.toString());
+    return this.walletService.getOrCreateWallet(user._id);
   }
 
   @Get('balance')
-  @UseGuards(IsOwnerGuard)
   async getBalance(@CurrentUser() user: User) {
-    return await this.walletService.getBalance(user._id.toString());
+    const wallet = await this.walletService.getOrCreateWallet(user._id);
+    return { balance: wallet.balance, currency: wallet.currency, kind: wallet.kind };
   }
 
   @Get('transactions')
-  @UseGuards(IsOwnerGuard)
   async getTransactions(
     @CurrentUser() user: User,
     @Query('page') page: number = 1,
     @Query('limit') limit: number = 50,
   ) {
-    const wallet = await this.walletService.getWalletByUserId(user._id.toString());
+    const wallet = await this.walletService.getOrCreateWallet(user._id);
     return await this.walletService.getTransactionHistory(wallet._id.toString(), page, limit);
   }
 
@@ -58,13 +64,33 @@ export class WalletController {
     return this.walletService.getWalletByUserId(userId);
   }
 
+  // What a top-up costs before paying: the processing fee is on top, so the
+  // wallet gets exactly `amount`. e.g. amount 1000000 → total 1029562.
+  @Get('fund/quote')
+  async topUpQuote(@CurrentUser() user: User, @Query() dto: TopUpQuoteQueryDto) {
+    return this.topUps.quoteView(user._id, dto.amount);
+  }
+
+  // Top up by card (through the PaymentOrchestrator). Returns the checkout;
+  // the wallet is credited when the provider confirms the payment.
   @Post('fund')
-  @UseGuards(IsOwnerGuard)
   async fundWallet(
     @CurrentUser() user: User,
     @Body() dto: FundMyWalletDto,
   ) {
-    return this.walletService.initializeWalletFunding(user._id.toString(), dto.amount);
+    const outcome = await this.orchestrator.pay({
+      type: PaymentType.WALLET_TOPUP,
+      method: PaymentMethod.PROVIDER,
+      payer: { userId: user._id as Types.ObjectId, email: user.email },
+      amount: dto.amount,
+    });
+    // authorizationUrl + amount: the fields app builds before this release
+    // read (amount = what the wallet receives; quote.total = what's charged).
+    return {
+      ...outcome,
+      ...(outcome.status === 'PENDING' && { authorizationUrl: outcome.checkoutUrl }),
+      amount: outcome.quote.amount,
+    };
   }
 
   @Get('ledger')

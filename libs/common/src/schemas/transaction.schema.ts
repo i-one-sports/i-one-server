@@ -1,6 +1,7 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { SchemaTypes, Types } from 'mongoose';
 import { AbstractDocument } from './abstract.schema';
+import { ApiCall, PaymentMethod, PaymentType } from '../types/payments';
 
 export enum TransactionType {
   CREDIT = 'CREDIT',
@@ -28,6 +29,8 @@ export enum TransactionSource {
   COMMISSION_REVERSAL = 'COMMISSION_REVERSAL',
   PROCESSING_FEE_COLLECTED = 'PROCESSING_FEE_COLLECTED',
   PAYSTACK_FEE = 'PAYSTACK_FEE',
+  // A player's wallet balance sent back to their card (account deletion).
+  WALLET_REFUND = 'WALLET_REFUND',
 }
 
 @Schema({ timestamps: true, versionKey: false })
@@ -76,6 +79,33 @@ export class Transaction extends AbstractDocument {
   @Prop({ type: Object, required: false })
   metadata: Record<string, any>;
 
+  // ─── Payments made through the PaymentOrchestrator ──────────────────────
+  // The transaction IS the payment record: PENDING when the payment starts,
+  // completed in place when the provider confirms it. Older rows have none
+  // of these.
+  @Prop({ type: String, enum: Object.values(PaymentType), required: false })
+  paymentType?: PaymentType;
+
+  @Prop({ type: String, enum: Object.values(PaymentMethod), required: false })
+  method?: PaymentMethod;
+
+  // The provider that took the money (e.g. 'paystack'); its confirmation and
+  // refund always go back to this provider.
+  @Prop({ type: String, required: false })
+  provider?: string;
+
+  // Every call made to the provider for this payment, oldest first, capped at
+  // 20. Sanitised: no card tokens, signatures or contact details.
+  @Prop({ type: [Object], default: undefined })
+  apiCalls?: ApiCall[];
+
+  // The latest call's request and response, for a quick look.
+  @Prop({ type: Object, required: false })
+  apiRequest?: Record<string, unknown>;
+
+  @Prop({ type: Object, required: false })
+  apiResponse?: Record<string, unknown>;
+
   createdAt?: Date;
   updatedAt?: Date;
 }
@@ -90,3 +120,4 @@ TransactionSchema.index({ paystackReference: 1 }, { sparse: true });
 TransactionSchema.index({ sessionId: 1 });
 TransactionSchema.index({ status: 1, createdAt: -1 });
 TransactionSchema.index({ source: 1, createdAt: -1 });
+TransactionSchema.index({ walletId: 1, paymentType: 1, status: 1, createdAt: -1 }, { sparse: true });

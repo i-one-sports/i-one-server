@@ -1,5 +1,6 @@
 // export * from './common.service';
 export * from './types/common';
+export * from './types/payments';
 export * from './schemas/abstract.repository';
 export * from './filters/http-exception.filter';
 export * from './schemas/abstract.schema';
