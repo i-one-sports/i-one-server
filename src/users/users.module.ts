@@ -1,3 +1,4 @@
+import { BillingModule } from 'src/billing/billing.module';
 import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import { UsersController } from './users.controller';
@@ -55,6 +56,7 @@ import { WebhookEventRepository } from 'src/billing/repositories/webhook-event.r
       { name: WebhookEvent.name, schema: WebhookEventSchema },
     ]),
     StatsModule,
+    BillingModule,
     NotificationsModule,
   ],
   controllers: [UsersController],

@@ -1,3 +1,4 @@
+import { PaymentOrchestrator } from 'src/billing/payments/payment.orchestrator';
 import { HttpStatus, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Connection, Types } from 'mongoose';
@@ -40,6 +41,7 @@ describe('AccountDeletionService', () => {
   const bankAccounts = { deleteForUser: jest.fn() };
   const aws = { deleteByUrl: jest.fn() };
   const connection = { transaction: jest.fn((work: (session: typeof tx) => Promise<void>) => work(tx)) };
+  const payments = { refundPlayerBalance: jest.fn().mockResolvedValue({ refunded: 0 }) };
 
   const service = new AccountDeletionService(
     users as unknown as UserRepository,
@@ -53,6 +55,7 @@ describe('AccountDeletionService', () => {
     bankAccounts as unknown as BankAccountRepository,
     aws as unknown as AwsService,
     notifications as unknown as NotificationService,
+    payments as unknown as PaymentOrchestrator,
     connection as unknown as Connection,
   );
 

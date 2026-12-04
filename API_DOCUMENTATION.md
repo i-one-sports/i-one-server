@@ -584,7 +584,8 @@ Full URL: `DELETE {baseUrl}/user/account` (e.g. `https://…/i-one/user/account`
 **What happens**: the account is anonymised, not erased — payments, the ledger, matches and stats still point at it, shown as "Deleted player".
 - Wiped: name, nickname, email, phone, address, date of birth, avatar (the link and the image file in storage), height, position, push token, OTPs. The password is replaced, so nobody can sign in.
 - The email is freed: the same address can sign up again as a new account.
-- Saved bank accounts are deleted. The wallet (balance ₦0) is closed. An owner's pitches are unlisted (`status: "inactive"`).
+- **A player's wallet balance goes back to their card first**: the most recent top-ups are refunded through Paystack (newest first, up to what each put in; the processing fee isn't returned), the wallet is debited, then deletion continues. Paystack takes a few days to land the refund. If Paystack can't take the refund right now: `503` `WALLET_REFUND_FAILED` — nothing changed, try again later. A player balance that didn't come from card top-ups: `400` asking them to contact support.
+- Saved bank accounts are deleted. The wallet (balance ₦0) is closed. A top-up paid on an old checkout page after deletion is refunded automatically, never credited. An owner's pitches are unlisted (`status: "inactive"`).
 - Kept: wallet transactions, payments, match records and stats.
 - Any cookie issued before deletion stops working (`401`).
 - A confirmation email ("Your i-One account has been deleted") goes to the address the account had, saying what's kept. Deletion is immediate: Apple accepts that, and asks the app to tell people what's kept, so the confirm screen should say: "Your account and personal details will be deleted. Records of payments and games you played are kept without your name."
@@ -596,7 +597,7 @@ Full URL: `DELETE {baseUrl}/user/account` (e.g. `https://…/i-one/user/account`
 | `IN_SESSION` | In a session that's still open and hasn't ended (a game that's over no longer counts) | "You must leave your current session before deleting your account" |
 | `IN_TOURNAMENT` | On a team in a tournament from submit until it ends (`PENDING_PITCH_APPROVAL` … `LIVE`) | "You are part of an active tournament ({name}). Leave or finish it before deleting your account" |
 | `ORGANISING_TOURNAMENT` | Organiser of a tournament from submit until it ends (`PENDING_PITCH_APPROVAL` … `LIVE`) | "You're running {name}. Finish or cancel it before deleting your account." |
-| `WALLET_BALANCE` | Wallet balance above ₦0 | "You have ₦12,500 in your wallet. Withdraw it before deleting your account." |
+| `WALLET_BALANCE` | Owner: wallet balance above ₦0 (owners withdraw it; players' balances are refunded automatically, see above) | "You have ₦12,500 in your wallet. Withdraw it before deleting your account." |
 | `WITHDRAWAL_PENDING` | A withdrawal from the last 7 days that Paystack hasn't confirmed yet | "Your withdrawal of ₦5,000 is still being processed. Try again once it has arrived." |
 | `PITCH_HAS_BOOKINGS` | Owner: one of their pitches has an upcoming or ongoing session | "{pitch} has upcoming sessions. Cancel them before deleting your account." |
 | `PITCH_HAS_TOURNAMENT` | Owner: a tournament holds one of their pitches (requested or approved, from submit until it ends) | "{pitch} has a tournament in progress ({name}). Wait until it has finished before deleting your account." |
@@ -872,7 +873,7 @@ Get all verification documents. Paginated. **Admin use.**
 ---
 
 ### PATCH /verification/:id/approve
-Approve a verification submission. Creates a wallet for the user (no Paystack calls — owners fund their wallet separately via `POST /wallet/fund`).
+Approve a verification submission. Creates the user's owner wallet, or turns the player wallet they already have into their owner wallet, balance kept (no Paystack calls).
 
 **Auth required**: Yes (JWT cookie + `SUPER_ADMIN` role)
 
@@ -2913,49 +2914,68 @@ Refunds happen via `POST /sessions/cancel/:sessionId` (owner/captain cancels —
 
 ---
 
-### GET /wallet/me
-Get the authenticated owner's wallet.
+### Wallets for everyone
+Every signed-in user has a wallet, created the first time they open it:
+- **Players** top up by card and spend in the app (paying from the wallet comes with tournament entries). They **can't withdraw**. If a player deletes their account, their balance goes back to the cards it came from (see `DELETE /user/account`).
+- **Owners** get their wallet on KYC approval (a player wallet they already had becomes their owner wallet, balance kept) and can also withdraw.
 
-**Auth required**: Yes (JWT cookie + `IsOwnerGuard`)
+### GET /wallet/me
+The signed-in user's wallet (created on first call).
+
+**Auth required**: Yes (any signed-in user)
 
 **Success Response** `200 OK`:
 ```json
-{
-  "_id": "...",
-  "balance": 5000000,
-  "currency": "NGN",
-  "status": "ACTIVE"
-}
+{ "_id": "...", "kind": "PLAYER", "balance": 1000000, "currency": "NGN", "status": "ACTIVE" }
 ```
+`kind`: `PLAYER` (top up and spend) or `OWNER` (also withdraw).
+
+---
+
+### GET /wallet/fund/quote?amount=1000000
+What a top-up costs before paying. **The processing fee is added on top**, so the wallet gets exactly `amount`. The same rule applies to owners and players. Show it on the top-up screen.
+
+**Auth required**: Yes (any signed-in user)
+
+**Success Response** `200 OK`:
+```json
+{ "amount": 1000000, "processingFee": 29562, "total": 1029562 }
+```
+₦10,000 into the wallet costs ₦10,295.62. The fee is the same as on card payments: 1.9% + ₦100, ₦100 waived under ₦2,500, capped at ₦2,000. So ₦100 costs ₦101.94, and ₦200,000 costs ₦202,000.
+
+**Errors**: `400` `TOPUP_TOO_SMALL` under ₦100 (`10000`), `WALLET_INACTIVE` for a closed wallet.
 
 ---
 
 ### POST /wallet/fund
-Initialize a Paystack payment so the owner can top up their own wallet. Returns a checkout URL. When the transfer clears, the `charge.success` webhook fires and the wallet is credited automatically.
+Top up your wallet by card. Goes through the payment orchestrator: returns the checkout, and the wallet is credited when Paystack confirms the payment (webhook).
 
-**Auth required**: Yes (JWT cookie + `IsOwnerGuard`)
+**Auth required**: Yes (any signed-in user)
 
 **Request Body**:
 ```json
 { "amount": 1000000 }
 ```
-- `amount`: required, whole kobo, > 0 (₦10,000 above). Anything else returns `400`.
+- `amount`: what the wallet should receive, whole kobo, ≥ `10000` (₦100). A JSON number; strings are rejected.
 
-**Success Response** `200 OK`:
+**Success Response** `201 Created`:
 ```json
 {
+  "status": "PENDING",
+  "reference": "WALLET_TOPUP_<uuid>",
+  "checkoutUrl": "https://checkout.paystack.com/...",
+  "accessCode": "...",
+  "quote": { "amount": 1000000, "commission": 0, "processingFee": 29562, "total": 1029562 },
   "authorizationUrl": "https://checkout.paystack.com/...",
-  "reference": "FUND_<uuid>",
   "amount": 1000000
 }
 ```
+- Open `checkoutUrl` (or use `accessCode` with Paystack's popup). The card is charged `quote.total`.
+- `authorizationUrl` and `amount` are kept for app builds from before this release (same URL; `amount` = what the wallet receives).
+- **Double taps are safe:** the same user asking for the same amount within 30 minutes gets the **same checkout** back.
+- The balance updates when the webhook lands. Refresh `GET /wallet/balance` when the user returns from checkout.
 
-**Notes**:
-- Redirect the owner to `authorizationUrl` to complete the payment (supports bank transfer, card, etc.)
-- A `PENDING` transaction is created immediately; it becomes `SUCCESS` once the webhook confirms payment
-
-**Error Responses**:
-- `404` — wallet not found for this user
+**Errors**: `400` `TOPUP_TOO_SMALL` / `WALLET_INACTIVE`, or Paystack couldn't start the checkout; `409` `CHECKOUT_IN_PROGRESS` (a checkout for this amount is being opened right now — retry in a moment).
 
 ---
 
@@ -2990,36 +3010,32 @@ Get the paginated ledger entry history for the authenticated owner's wallet. Eac
 ---
 
 ### GET /wallet/balance
-Get the authenticated owner's current wallet balance.
-
-**Auth required**: Yes (JWT cookie + `IsOwnerGuard`)
+The signed-in user's balance (any signed-in user; wallet created on first call).
 
 **Success Response** `200 OK`:
 ```json
-{
-  "balance": 5000000,
-  "currency": "NGN"
-}
+{ "balance": 1000000, "currency": "NGN", "kind": "PLAYER" }
 ```
 
 ---
 
 ### GET /wallet/transactions
-Get paginated transaction history for the authenticated owner.
+The signed-in user's wallet history, newest first (any signed-in user).
 
-**Auth required**: Yes (JWT cookie + `IsOwnerGuard`)
-
-**Query Parameters**:
-- `page` (number, default: 1)
-- `limit` (number, default: 50)
+**Query Parameters**: `page` (default 1), `limit` (default 50).
 
 **Success Response** `200 OK`:
 ```json
 {
-  "transactions": [ ...transactionDocuments ],
-  "pagination": { "page": 1, "limit": 50, "total": 200, "totalPages": 4 }
+  "transactions": [
+    { "_id": "...", "type": "CREDIT", "amount": 1000000, "status": "SUCCESS", "source": "WALLET_FUNDING",
+      "reference": "WALLET_TOPUP_<uuid>", "paymentType": "WALLET_TOPUP", "method": "PROVIDER", "provider": "paystack",
+      "balanceBefore": 0, "balanceAfter": 1000000, "description": "Credit: WALLET_FUNDING", "createdAt": "..." }
+  ],
+  "pagination": { "page": 1, "limit": 50, "total": 1, "totalPages": 1 }
 }
 ```
+A top-up shows as `PENDING` from checkout until the webhook confirms it, then `SUCCESS`. A charge for the wrong amount, or one paid after the wallet was closed, shows as `FAILED` and is refunded. Provider call records are stored on the transaction for support (see *Debugging payments*) but are not returned here.
 
 ---
 
@@ -4103,8 +4119,10 @@ The platform wallet plus what's owed to pitch owners. Super admin only.
 
 ## Webhooks
 
-### POST /webhooks/paystack
-Receive and process events from Paystack. **This endpoint is called by Paystack, not by your frontend.**
+### POST /webhooks/:provider (Paystack: `POST /webhooks/paystack`, unchanged)
+Receive and process events from a payment provider. **Called by the provider, not by your frontend.** The provider named in the URL checks the signature and parses the event; unknown provider → `404`.
+
+**Payments made through the payment orchestrator** (wallet top-ups today; tournament entries, passes and sessions as they move over) are confirmed by matching the event's reference to **our own pending transaction**. Where the money goes is never decided by the webhook's metadata. The amount must equal what we charged, or the charge is refunded and never credited.
 
 **Auth required**: No (validated by `x-paystack-signature` header)
 
@@ -4115,6 +4133,8 @@ Receive and process events from Paystack. **This endpoint is called by Paystack,
 | Event | Action |
 |---|---|
 | `charge.success` (session) | metadata has `sessionId`+`userId` → confirms session payment, credits owner wallet with `baseAmount`, records commission (if any). POOL contributions are matched by `reference`; a contribution that would overfund the pot (or arrives for a cancelled session / a player who left) is confirmed then refunded in full |
+| `charge.success` (orchestrator payment) | reference matches a pending orchestrator transaction → amount checked → credited once (redeliveries change nothing). Wrong amount, or the payment can no longer be accepted (e.g. wallet closed) → refunded, transaction `FAILED` with the reason |
+| `refund.*` (orchestrator payment) | recorded on the payment's transaction (`apiCalls`); `refund.failed` / `needs-attention` marked `FAILED` on the webhook row for follow-up |
 | `charge.success` (legacy v1 tournament) | metadata `type: "TOURNAMENT_REGISTRATION"` → not processed; logged as CRITICAL for a manual refund (v1 was removed). Tournament entry payments arrive with the next release |
 | `charge.success` (cancelled bill) | a per-player bill that was cancelled (`EXPIRED`, e.g. by the monthly pass migration) gets paid on a page the player still had open → refunded in full, credited to nobody (`metadata.neverCredited`); its `refund.processed` doesn't debit the owner |
 | `charge.success` (monthly pass) | metadata has `type: "MONTHLY_PASS"` + `passId` → activates the pass (30 days, queued after the player's current pass), credits the owner `baseAmount` (`MONTHLY_PASS`) and posts commission/fees to the platform wallet. A payment that can't become a pass (second charge, lapsed checkout, pitch no longer monthly) is refunded in full and credited to nobody. Refund events for those are matched by reference |
@@ -4138,6 +4158,26 @@ Receive and process events from Paystack. **This endpoint is called by Paystack,
 ```
 
 ---
+
+
+### Debugging payments from the database
+Everything about a payment is stored, with secrets removed. Nothing here needs the logs.
+
+**On the transaction** (`transactions`, payments made through the orchestrator):
+- `paymentType`, `method` (`PROVIDER` / `WALLET`), `provider` (`paystack`): what it was for, how, and who took the money.
+- `apiCalls`: every call we made to the provider for this payment (`initialize`, `verify`, `refund`…), each with `request`, `response`, `error`, `httpStatus`, `at`, `durationMs`. The last 20 are kept. `apiRequest` / `apiResponse` show the latest call.
+- `metadata`: `chargedAmount`, `processingFee`, `commission`, `failureReason`, `refundedAmount`.
+
+**On the webhook** (`webhookevents`, every delivery):
+- `payload`: what the provider sent, with secrets removed.
+- `reference`, `paymentType`.
+- `outcome`: `CREDITED`, `REFUNDED`, `HANDLED` (a flow not yet on the orchestrator), `IGNORED`, `FAILED` or `REJECTED`, plus `outcomeDetail` (e.g. `amount mismatch: expected 1029562, got 1000000`).
+- `error`, `attempts`: why processing failed and how often it was retried.
+- `transactionIds`: the ledger rows it created.
+- `deliveries`, `lastDeliveredAt`: duplicates are counted.
+- `signatureValid: false`: a forged or mis-signed delivery. Kept for 30 days, then deleted automatically.
+
+**Removed before storing:** the reusable card token (`authorization_code`), signatures, card prefix (`bin`) and expiry, and the customer's email, phone, names and IP. Each is replaced by `"[removed]"`. Kept: references, amounts, fees, status, channel, bank, card brand and last 4. Data stored before this release is cleaned by `npm run sanitize:webhook-payloads`.
 
 ## Universal / App Links
 

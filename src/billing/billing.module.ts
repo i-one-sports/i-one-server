@@ -41,6 +41,12 @@ import { AdminBillingController } from './controllers/admin-billing.controller';
 import { LocationBillingController } from './controllers/location-billing.controller';
 
 import { PaystackService } from '@app/common/providers/paystack.service';
+import { PaystackProvider } from './payments/providers/paystack.provider';
+import { PaymentProviders } from './payments/providers/payment-providers';
+import { ProviderPaymentStrategy } from './payments/strategies/provider-payment.strategy';
+import { WalletTopUpHandler } from './payments/handlers/wallet-topup.handler';
+import { PaymentOrchestrator } from './payments/payment.orchestrator';
+import { BILL_HANDLERS, BILL_PAYMENT_STRATEGIES, BillHandler, BillPaymentStrategy } from './payments/payment.types';
 import { SettingsModule } from '../settings/settings.module';
 import { SetsModule } from '../sets/sets.module';
 
@@ -91,8 +97,26 @@ import { SetsModule } from '../sets/sets.module';
     LocationRepository,
     SessionRepository,
     PaystackService,
+    // ─── Payments: provider interface, strategies, handlers, orchestrator ───
+    PaystackProvider,
+    PaymentProviders,
+    ProviderPaymentStrategy,
+    WalletTopUpHandler,
+    // The orchestrator's two lookup tables: add a bill payment strategy / bill handler here.
+    {
+      provide: BILL_PAYMENT_STRATEGIES,
+      useFactory: (...strategies: BillPaymentStrategy[]) => strategies,
+      inject: [ProviderPaymentStrategy],
+    },
+    {
+      provide: BILL_HANDLERS,
+      useFactory: (...handlers: BillHandler[]) => handlers,
+      inject: [WalletTopUpHandler],
+    },
+    PaymentOrchestrator,
   ],
   exports: [
+    PaymentOrchestrator,
     WalletService,
     SessionPaymentService,
     SessionPaymentEventService,

@@ -1,3 +1,4 @@
+import { PaymentOrchestrator } from 'src/billing/payments/payment.orchestrator';
 import { HttpStatus, Injectable, Logger } from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
 import { Connection, Types } from 'mongoose';
@@ -61,6 +62,7 @@ export class AccountDeletionService {
     private readonly bankAccounts: BankAccountRepository,
     private readonly aws: AwsService,
     private readonly notifications: NotificationService,
+    private readonly payments: PaymentOrchestrator,
     @InjectConnection() private readonly connection: Connection,
   ) {}
 
@@ -70,6 +72,10 @@ export class AccountDeletionService {
     if (!user) throw new CustomHttpException('User not found', HttpStatus.NOT_FOUND);
 
     const ownedPitches = await this.locations.findOwnedBy(id);
+    // A player can't withdraw, so their wallet balance goes back to the cards
+    // it was topped up from first (stops here if that fails). Owners still
+    // withdraw theirs (assertCanDelete).
+    await this.payments.refundPlayerBalance(id, 'Account deleted');
     const wallet = await this.wallets.findOwnerWallet(id);
     // Real membership of an open, not-yet-over session — not user.currentSession,
     // which can point at a game that finished long ago.

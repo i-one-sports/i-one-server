@@ -31,11 +31,18 @@ export class WalletService {
     private readonly configService: ConfigService,
   ) {}
 
-  // Called when a location owner's verification is approved.
-  // Creates a wallet with zero balance — no Paystack calls needed.
+  // Called when a location owner's verification is approved. Creates an
+  // OWNER wallet with zero balance — or turns the user's existing PLAYER
+  // wallet (topped up before they became an owner) into their OWNER wallet,
+  // balance kept.
   async createWallet(userId: Types.ObjectId): Promise<Wallet> {
     const existing = await this.walletRepository.findOne({ userId });
     if (existing) {
+      if (existing.kind === WALLET_KIND.PLAYER) {
+        const upgraded = await this.walletRepository.findOneAndUpdate({ _id: existing._id }, { kind: WALLET_KIND.OWNER });
+        this.logger.log(`Wallet ${existing._id} upgraded from PLAYER to OWNER for user: ${userId}`);
+        return upgraded;
+      }
       this.logger.warn(`Wallet already exists for user: ${userId}`);
       return existing;
     }
@@ -49,6 +56,31 @@ export class WalletService {
 
     this.logger.log(`Created wallet: ${wallet._id} for user: ${userId}`);
     return wallet;
+  }
+
+  // The user's wallet, created on first use. Every user can have one: owners
+  // get theirs on KYC approval (createWallet); anyone else gets a PLAYER wallet
+  // here (top up and spend in the app, no withdrawals). Two requests racing
+  // to create it end up with the same wallet (unique userId index).
+  async getOrCreateWallet(userId: Types.ObjectId): Promise<Wallet> {
+    const existing = await this.walletRepository.findOne({ userId, kind: { $ne: WALLET_KIND.PLATFORM } });
+    if (existing) return existing;
+    try {
+      const created = await this.walletRepository.create({
+        kind: WALLET_KIND.PLAYER,
+        userId,
+        balance: 0,
+        status: 'ACTIVE',
+        currency: 'NGN',
+      });
+      this.logger.log(`Created player wallet: ${created._id} for user: ${userId}`);
+      return created;
+    } catch (error: unknown) {
+      if ((error as { code?: number }).code !== 11000) throw error;
+      const winner = await this.walletRepository.findOne({ userId, kind: { $ne: WALLET_KIND.PLATFORM } });
+      if (!winner) throw error;
+      return winner;
+    }
   }
 
   // i-One's own wallet (commission, processing-fee surplus, Paystack fees).
@@ -95,9 +127,19 @@ export class WalletService {
 
   // What i-One currently owes pitch owners: the sum of OWNER wallet balances
   // (wallets created before platform accounts have no `kind` — also owners).
+  // Player balances are separate (totalHeldForPlayers).
   async totalOwedToOwners(): Promise<{ total: number; wallets: number }> {
     const [row] = await this.walletRepository.findRaw().aggregate([
-      { $match: { kind: { $ne: WALLET_KIND.PLATFORM } } },
+      { $match: { $or: [{ kind: WALLET_KIND.OWNER }, { kind: { $exists: false } }] } },
+      { $group: { _id: null, total: { $sum: '$balance' }, wallets: { $sum: 1 } } },
+    ]);
+    return { total: row?.total ?? 0, wallets: row?.wallets ?? 0 };
+  }
+
+  // Money players have topped up and not spent yet (spend-only wallets).
+  async totalHeldForPlayers(): Promise<{ total: number; wallets: number }> {
+    const [row] = await this.walletRepository.findRaw().aggregate([
+      { $match: { kind: WALLET_KIND.PLAYER } },
       { $group: { _id: null, total: { $sum: '$balance' }, wallets: { $sum: 1 } } },
     ]);
     return { total: row?.total ?? 0, wallets: row?.wallets ?? 0 };
@@ -110,48 +152,6 @@ export class WalletService {
 
     if (!wallet) throw new NotFoundException('Wallet not found');
     return wallet;
-  }
-
-  // Initializes a Paystack payment so an owner can fund their own wallet.
-  // Returns a Paystack checkout URL. When the user pays, the charge.success
-  // webhook fires and creditWallet is called to complete the funding.
-  async initializeWalletFunding(userId: string, amount: number) {
-    const wallet = await this.getWalletByUserId(userId);
-    const user = await this.walletRepository
-      .findRaw()
-      .db.collection('users')
-      .findOne({ _id: wallet.userId });
-
-    if (!user) throw new NotFoundException('User not found');
-
-    const reference = `FUND_${randomUUID()}`;
-
-    // Create a PENDING transaction so we can track this funding attempt
-    await this.transactionRepository.create({
-      walletId: wallet._id,
-      userId: wallet.userId,
-      type: TransactionType.CREDIT,
-      amount,
-      balanceBefore: wallet.balance,
-      balanceAfter: wallet.balance, // updated to actual value on completion
-      status: TransactionStatus.PENDING,
-      source: TransactionSource.WALLET_FUNDING,
-      reference,
-      description: 'Wallet funding via Paystack',
-    });
-
-    const paymentData = await this.paystackService.initializeTransaction(
-      user.email,
-      amount,
-      reference,
-      { walletId: wallet._id.toString(), type: 'WALLET_FUNDING' },
-    );
-
-    return {
-      authorizationUrl: paymentData.authorization_url,
-      reference,
-      amount,
-    };
   }
 
   // Credits a wallet atomically: balance update + transaction record + ledger entry
@@ -356,6 +356,8 @@ export class WalletService {
       this.transactionRepository
         .findRaw()
         .find({ walletId: new Types.ObjectId(walletId) })
+        // Provider call records are for debugging in the database, not the app.
+        .select('-apiCalls -apiRequest -apiResponse')
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(limit)

@@ -1,0 +1,307 @@
+import { HttpStatus } from '@nestjs/common';
+import { Types } from 'mongoose';
+import {
+  IDEMPOTENCY_STATUS,
+  PaymentMethod,
+  PaymentType,
+  Transaction,
+  TransactionSource,
+  TransactionStatus,
+  WebhookOutcome,
+} from '@app/common';
+import { WALLET_KIND } from '@app/common/schemas/wallet.schema';
+import { PaymentOrchestrator } from './payment.orchestrator';
+import { Bill, BillHandler, BillPaymentStrategy, PaymentIntent } from './payment.types';
+import { ProviderEvent } from './providers/payment-provider.interface';
+
+const userId = new Types.ObjectId();
+const walletId = new Types.ObjectId();
+const intent: PaymentIntent = {
+  type: PaymentType.WALLET_TOPUP,
+  method: PaymentMethod.PROVIDER,
+  payer: { userId, email: 'ada@example.com' },
+  amount: 1_000_000,
+};
+const bill: Bill = {
+  type: PaymentType.WALLET_TOPUP,
+  payerId: userId,
+  base: 1_000_000,
+  commission: 0,
+  processingFee: 29_562,
+  total: 1_029_562,
+  payeeWalletId: walletId,
+  source: TransactionSource.WALLET_FUNDING,
+  description: 'Wallet top-up',
+};
+
+const pendingTx = (over: Partial<Transaction> = {}): Transaction =>
+  ({
+    _id: new Types.ObjectId(),
+    walletId,
+    amount: 1_000_000,
+    reference: 'WALLET_TOPUP_1',
+    status: TransactionStatus.PENDING,
+    paymentType: PaymentType.WALLET_TOPUP,
+    method: PaymentMethod.PROVIDER,
+    provider: 'paystack',
+    metadata: { chargedAmount: 1_029_562, processingFee: 29_562, commission: 0 },
+    ...over,
+  }) as unknown as Transaction;
+
+const charge = (over: Partial<ProviderEvent> = {}): ProviderEvent => ({
+  provider: 'paystack',
+  event: 'charge.success',
+  kind: 'charge.success',
+  reference: 'WALLET_TOPUP_1',
+  amount: 1_029_562,
+  fees: 25_443,
+  raw: {},
+  ...over,
+});
+
+describe('PaymentOrchestrator', () => {
+  let handler: { [K in keyof BillHandler]: K extends 'type' | 'allowedMethods' ? BillHandler[K] : jest.Mock };
+  let strategy: { method: PaymentMethod; pay: jest.Mock; confirm: jest.Mock; refund: jest.Mock };
+  let transactions: Record<string, jest.Mock>;
+  let idempotencyKeys: Record<string, jest.Mock>;
+  let walletRepository: { findOne: jest.Mock };
+  let wallets: { debitWallet: jest.Mock; creditWallet: jest.Mock };
+  let platformPosting: { postPaystackFee: jest.Mock };
+  let orchestrator: PaymentOrchestrator;
+
+  const build = (handlers: BillHandler[] = [handler as unknown as BillHandler], strategies: BillPaymentStrategy[] = [strategy as unknown as BillPaymentStrategy]) =>
+    new PaymentOrchestrator(
+      handlers,
+      strategies,
+      transactions as never,
+      idempotencyKeys as never,
+      walletRepository as never,
+      wallets as never,
+      platformPosting as never,
+    );
+
+  beforeEach(() => {
+    handler = {
+      type: PaymentType.WALLET_TOPUP,
+      allowedMethods: [PaymentMethod.PROVIDER],
+      idempotencyKey: jest.fn(() => `wallet-topup:${userId}:1000000`),
+      assertCanPay: jest.fn().mockResolvedValue(undefined),
+      bill: jest.fn().mockResolvedValue(bill),
+      refuseReason: jest.fn().mockResolvedValue(null),
+      onPaid: jest.fn().mockResolvedValue(undefined),
+    };
+    strategy = {
+      method: PaymentMethod.PROVIDER,
+      confirm: jest.fn(async (tx: Transaction) => [tx._id]),
+      pay: jest.fn(async (_b: Bill, _p: PaymentIntent['payer'], reference: string) => ({
+        status: 'PENDING',
+        reference,
+        checkoutUrl: 'https://checkout/x',
+        accessCode: 'AC',
+        quote: { amount: 1_000_000, commission: 0, processingFee: 29_562, total: 1_029_562 },
+      })),
+      refund: jest.fn().mockResolvedValue(undefined),
+    };
+    transactions = {
+      findPayment: jest.fn().mockResolvedValue(null),
+      failPending: jest.fn().mockResolvedValue(true),
+      claimRefund: jest.fn().mockResolvedValue(true),
+      recordApiCall: jest.fn().mockResolvedValue(undefined),
+      findRefundableTopUps: jest.fn().mockResolvedValue([]),
+    };
+    idempotencyKeys = {
+      findOpen: jest.fn().mockResolvedValue(null),
+      create: jest.fn().mockResolvedValue({ _id: new Types.ObjectId() }),
+      complete: jest.fn().mockResolvedValue(undefined),
+      close: jest.fn().mockResolvedValue(true),
+      closeByReference: jest.fn().mockResolvedValue(undefined),
+    };
+    walletRepository = { findOne: jest.fn() };
+    wallets = { debitWallet: jest.fn().mockResolvedValue({}), creditWallet: jest.fn().mockResolvedValue({}) };
+    platformPosting = { postPaystackFee: jest.fn().mockResolvedValue(undefined) };
+    orchestrator = build();
+  });
+
+  describe('startup', () => {
+    it('refuses to start when a PaymentType has no handler', () => {
+      expect(() => build([])).toThrow(/No payment handler for: WALLET_TOPUP/);
+    });
+
+    it('refuses two handlers or strategies with the same key', () => {
+      const h = handler as unknown as BillHandler;
+      const s = strategy as unknown as BillPaymentStrategy;
+      expect(() => build([h, h])).toThrow(/Two payment handlers/);
+      expect(() => build([h], [s, s])).toThrow(/Two payment strategies/);
+    });
+  });
+
+  describe('pay', () => {
+    it('the handler builds the bill, the strategy for the chosen method pays it, one checkout', async () => {
+      const outcome = await orchestrator.pay(intent);
+      expect(outcome).toMatchObject({ status: 'PENDING', checkoutUrl: 'https://checkout/x', quote: { total: 1_029_562 } });
+      expect(handler.assertCanPay).toHaveBeenCalledWith(intent);
+      const [passedBill, payer, reference] = strategy.pay.mock.calls[0];
+      expect(passedBill).toBe(bill);
+      expect(payer).toBe(intent.payer);
+      expect(reference).toMatch(/^WALLET_TOPUP_[0-9a-f-]{36}$/);
+      expect(idempotencyKeys.complete).toHaveBeenCalledWith(expect.any(Types.ObjectId), expect.objectContaining({ reference }));
+    });
+
+    it('a method the purpose does not allow is refused before anything is written', async () => {
+      await expect(orchestrator.pay({ ...intent, method: PaymentMethod.WALLET })).rejects.toMatchObject({ status: HttpStatus.BAD_REQUEST });
+      expect(idempotencyKeys.create).not.toHaveBeenCalled();
+      expect(strategy.pay).not.toHaveBeenCalled();
+    });
+
+    it('an allowed method with no strategy yet is refused', async () => {
+      handler.allowedMethods.push(PaymentMethod.WALLET);
+      await expect(orchestrator.pay({ ...intent, method: PaymentMethod.WALLET })).rejects.toMatchObject({
+        response: expect.objectContaining({ details: { code: 'METHOD_NOT_AVAILABLE' } }),
+      });
+    });
+
+    it('a double tap gets the same open checkout back, without a second checkout', async () => {
+      idempotencyKeys.findOpen.mockResolvedValue({
+        _id: new Types.ObjectId(),
+        updatedAt: new Date(),
+        response: { authorizationUrl: 'https://checkout/first', accessCode: 'AC1', reference: 'WALLET_TOPUP_1' },
+      });
+      transactions.findPayment.mockResolvedValue(pendingTx());
+
+      await expect(orchestrator.pay(intent)).resolves.toMatchObject({
+        status: 'PENDING',
+        reference: 'WALLET_TOPUP_1',
+        checkoutUrl: 'https://checkout/first',
+        quote: { amount: 1_000_000, processingFee: 29_562, total: 1_029_562 },
+      });
+      expect(strategy.pay).not.toHaveBeenCalled();
+    });
+
+    it('a checkout still being opened → 409; an abandoned one is closed and a new one opened', async () => {
+      idempotencyKeys.findOpen.mockResolvedValueOnce({ _id: new Types.ObjectId(), updatedAt: new Date() });
+      await expect(orchestrator.pay(intent)).rejects.toMatchObject({ status: HttpStatus.CONFLICT });
+
+      idempotencyKeys.findOpen.mockResolvedValueOnce({ _id: new Types.ObjectId(), updatedAt: new Date(Date.now() - 60 * 60 * 1000), response: { reference: 'OLD' } });
+      await orchestrator.pay(intent);
+      expect(idempotencyKeys.close).toHaveBeenCalledWith(expect.any(Types.ObjectId), IDEMPOTENCY_STATUS.EXPIRED);
+      expect(strategy.pay).toHaveBeenCalledTimes(1);
+    });
+
+    it('a failed start frees the key so they can try again', async () => {
+      strategy.pay.mockRejectedValue(new Error('provider down'));
+      await expect(orchestrator.pay(intent)).rejects.toThrow('provider down');
+      expect(idempotencyKeys.close).toHaveBeenCalledWith(expect.any(Types.ObjectId), IDEMPOTENCY_STATUS.FAILED);
+    });
+  });
+
+  describe('confirm', () => {
+    it('not one of ours → not handled (older flows take it)', async () => {
+      await expect(orchestrator.confirm(charge())).resolves.toEqual({ handled: false });
+    });
+
+    it('decided by OUR record: the strategy writes the transaction + ledger, then the handler does its work', async () => {
+      const tx = pendingTx();
+      transactions.findPayment.mockResolvedValue(tx);
+      const result = await orchestrator.confirm(charge());
+      expect(strategy.confirm).toHaveBeenCalledWith(tx, { fees: 25_443 });
+      expect(handler.onPaid).toHaveBeenCalledWith(tx);
+      expect(strategy.confirm.mock.invocationCallOrder[0]).toBeLessThan(handler.onPaid.mock.invocationCallOrder[0]);
+      expect(result).toMatchObject({ handled: true, outcome: WebhookOutcome.CREDITED, transactionIds: [tx._id] });
+      expect(idempotencyKeys.closeByReference).toHaveBeenCalledWith('WALLET_TOPUP_1', IDEMPOTENCY_STATUS.PAID);
+    });
+
+    it('already confirmed → nothing credited again', async () => {
+      transactions.findPayment.mockResolvedValue(pendingTx({ status: TransactionStatus.SUCCESS }));
+      await expect(orchestrator.confirm(charge())).resolves.toMatchObject({ outcome: WebhookOutcome.IGNORED, detail: 'already confirmed' });
+      expect(handler.onPaid).not.toHaveBeenCalled();
+    });
+
+    it('wrong amount → never credited, refunded once, with the reason recorded', async () => {
+      const tx = pendingTx();
+      transactions.findPayment.mockResolvedValue(tx);
+      const result = await orchestrator.confirm(charge({ amount: 1_000_000 }));
+      expect(handler.onPaid).not.toHaveBeenCalled();
+      expect(transactions.failPending).toHaveBeenCalledWith(tx._id, 'amount mismatch: expected 1029562, got 1000000');
+      expect(strategy.refund).toHaveBeenCalledWith(tx, 1_000_000, 'Refund: amount mismatch: expected 1029562, got 1000000');
+      expect(platformPosting.postPaystackFee).toHaveBeenCalledWith('WALLET_TOPUP_1', 25_443, expect.any(Object));
+      expect(result).toMatchObject({ outcome: WebhookOutcome.REFUNDED, detail: 'amount mismatch: expected 1029562, got 1000000' });
+    });
+
+    it('a redelivery after the refund went out does not refund again', async () => {
+      transactions.findPayment.mockResolvedValue(pendingTx({ status: TransactionStatus.FAILED }));
+      transactions.claimRefund.mockResolvedValue(false); // already claimed by the first attempt
+      await orchestrator.confirm(charge());
+      expect(strategy.refund).not.toHaveBeenCalled();
+    });
+
+    it('if the provider refuses the refund, the claim is released so the retry tries again', async () => {
+      const tx = pendingTx();
+      transactions.findPayment.mockResolvedValue(tx);
+      handler.refuseReason.mockResolvedValue('wallet is CLOSED');
+      strategy.refund.mockRejectedValue(new Error('provider down'));
+      await expect(orchestrator.confirm(charge())).rejects.toThrow('provider down');
+      expect(transactions.claimRefund).toHaveBeenLastCalledWith(tx._id, 1_029_562, -1_029_562);
+    });
+
+    it('a charge the handler refuses (closed wallet) is refunded', async () => {
+      transactions.findPayment.mockResolvedValue(pendingTx());
+      handler.refuseReason.mockResolvedValue('wallet is CLOSED');
+      await expect(orchestrator.confirm(charge())).resolves.toMatchObject({ outcome: WebhookOutcome.REFUNDED, detail: 'wallet is CLOSED' });
+      expect(handler.onPaid).not.toHaveBeenCalled();
+    });
+
+    it('an event from a different provider than the one that took the money is ignored', async () => {
+      transactions.findPayment.mockResolvedValue(pendingTx());
+      await expect(orchestrator.confirm(charge({ provider: 'other' }))).resolves.toMatchObject({ outcome: WebhookOutcome.IGNORED });
+      expect(handler.onPaid).not.toHaveBeenCalled();
+    });
+
+    it('refund webhooks are recorded on the payment', async () => {
+      const tx = pendingTx({ status: TransactionStatus.SUCCESS });
+      transactions.findPayment.mockResolvedValue(tx);
+      const result = await orchestrator.confirm(charge({ event: 'refund.failed', kind: 'refund', raw: { status: 'failed' } }));
+      expect(transactions.recordApiCall).toHaveBeenCalledWith(tx._id, expect.objectContaining({ action: 'webhook:refund.failed', response: { status: 'failed' } }));
+      expect(result).toMatchObject({ outcome: WebhookOutcome.FAILED });
+    });
+  });
+
+  describe('refundPlayerBalance (account deletion)', () => {
+    const topUp = (amount: number, refunded = 0) => pendingTx({ _id: new Types.ObjectId(), amount, status: TransactionStatus.SUCCESS, reference: `T_${amount}`, metadata: { refundedAmount: refunded } as Transaction['metadata'] });
+
+    it('no player wallet, or empty → nothing to do', async () => {
+      walletRepository.findOne.mockResolvedValue(null);
+      await expect(orchestrator.refundPlayerBalance(userId, 'Account deleted')).resolves.toEqual({ refunded: 0 });
+      walletRepository.findOne.mockResolvedValue({ _id: walletId, balance: 0, kind: WALLET_KIND.PLAYER });
+      await expect(orchestrator.refundPlayerBalance(userId, 'Account deleted')).resolves.toEqual({ refunded: 0 });
+    });
+
+    it('₦4,500 left from a ₦3,000 and a ₦2,000 top-up → ₦3,000 + ₦1,500 back to the cards, newest first, debited first', async () => {
+      walletRepository.findOne.mockResolvedValue({ _id: walletId, balance: 450_000, kind: WALLET_KIND.PLAYER });
+      const newest = topUp(300_000);
+      const older = topUp(200_000);
+      transactions.findRefundableTopUps.mockResolvedValue([newest, older]);
+
+      await expect(orchestrator.refundPlayerBalance(userId, 'Account deleted')).resolves.toEqual({ refunded: 450_000 });
+      expect(strategy.refund.mock.calls.map(([tx, amount]) => [tx.reference, amount])).toEqual([
+        ['T_300000', 300_000],
+        ['T_200000', 150_000],
+      ]);
+      expect(wallets.debitWallet).toHaveBeenCalledWith(walletId, 300_000, TransactionSource.WALLET_REFUND, 'WALLET_REFUND_T_300000_0', expect.any(Object));
+      expect(wallets.debitWallet.mock.invocationCallOrder[0]).toBeLessThan(strategy.refund.mock.invocationCallOrder[0]);
+    });
+
+    it('if the provider refuses, the money is put back and deletion stops (503)', async () => {
+      walletRepository.findOne.mockResolvedValue({ _id: walletId, balance: 100_000, kind: WALLET_KIND.PLAYER });
+      transactions.findRefundableTopUps.mockResolvedValue([topUp(300_000)]);
+      strategy.refund.mockRejectedValue(new Error('provider down'));
+
+      await expect(orchestrator.refundPlayerBalance(userId, 'Account deleted')).rejects.toMatchObject({ status: HttpStatus.SERVICE_UNAVAILABLE });
+      expect(wallets.creditWallet).toHaveBeenCalledWith(walletId, 100_000, TransactionSource.WALLET_REFUND, 'WALLET_REFUND_T_300000_0_REVERSED', expect.any(Object));
+    });
+
+    it('a balance that did not come from top-ups can not be sent back automatically', async () => {
+      walletRepository.findOne.mockResolvedValue({ _id: walletId, balance: 100_000, kind: WALLET_KIND.PLAYER });
+      await expect(orchestrator.refundPlayerBalance(userId, 'Account deleted')).rejects.toThrow(/contact support/);
+    });
+  });
+});

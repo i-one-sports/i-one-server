@@ -1,5 +1,9 @@
-import { Injectable, Logger, BadRequestException } from '@nestjs/common';
-import { PaystackService } from '@app/common/providers/paystack.service';
+import { Injectable, Logger, BadRequestException, NotFoundException } from '@nestjs/common';
+import { WebhookOutcome } from '@app/common';
+import { PaymentProviders } from '../payments/providers/payment-providers';
+import { PaymentOrchestrator } from '../payments/payment.orchestrator';
+import { ProviderEvent } from '../payments/providers/payment-provider.interface';
+import { sanitize } from '../payments/providers/sanitize';
 import { WalletService } from './wallet.service';
 import { SessionPaymentService } from './session-payment.service';
 import { MonthlyPassService } from './monthly-pass.service';
@@ -13,12 +17,32 @@ import { randomUUID } from 'crypto';
 // An unprocessed event is only reclaimed once its last attempt is this old.
 const WEBHOOK_REPROCESS_AFTER_MS = 2 * 60 * 1000;
 
+// The provider's `data` object as the not-yet-migrated handlers read it.
+interface ProviderData {
+  [key: string]: unknown;
+  reference?: string;
+  amount?: number;
+  fees?: number;
+  metadata?: Record<string, string>;
+  transaction_reference?: string;
+  transaction?: { reference?: string };
+}
+
+// What processing an event did, stored on its webhook row.
+interface Processed {
+  outcome: WebhookOutcome;
+  detail: string;
+  paymentType?: string;
+  transactionIds?: Types.ObjectId[];
+}
+
 @Injectable()
 export class WebhookService {
   private readonly logger = new Logger(WebhookService.name);
 
   constructor(
-    private readonly paystackService: PaystackService,
+    private readonly providers: PaymentProviders,
+    private readonly orchestrator: PaymentOrchestrator,
     private readonly walletService: WalletService,
     private readonly sessionPaymentService: SessionPaymentService,
     private readonly webhookEventRepository: WebhookEventRepository,
@@ -27,45 +51,72 @@ export class WebhookService {
     private readonly monthlyPassService: MonthlyPassService,
   ) {}
 
-  async handleWebhook(signature: string, body: any, rawBody: string) {
-    const isValid = this.paystackService.validateWebhookSignature(signature, rawBody);
-    if (!isValid) {
-      this.logger.error('Invalid webhook signature');
+  // Every delivery from a provider is stored (sanitised) BEFORE processing,
+  // and its row records what processing did — outcome, reason, error, the
+  // ledger rows it created, how many times it was delivered — so a payment can
+  // be debugged from the database alone. Deliveries with a bad signature are
+  // stored too (kept 30 days) and refused.
+  async handleWebhook(providerName: string, headers: Record<string, string | string[] | undefined>, body: unknown, rawBody: string) {
+    const provider = this.providers.find(providerName);
+    if (!provider) throw new NotFoundException(`Unknown payment provider "${providerName}"`);
+
+    if (!provider.verifyWebhook(headers, rawBody)) {
+      this.logger.error(`Invalid ${provider.name} webhook signature`);
+      await this.webhookEventRepository
+        .create({
+          provider: provider.name,
+          event: typeof (body as { event?: unknown })?.event === 'string' ? String((body as { event: string }).event) : 'unknown',
+          eventId: `rejected:${randomUUID()}`,
+          payload: sanitize(body),
+          processed: false,
+          signatureValid: false,
+          outcome: WebhookOutcome.REJECTED,
+          outcomeDetail: 'signature did not match',
+        })
+        .catch((err: Error) => this.logger.error(`Could not store rejected webhook: ${err.message}`));
       throw new BadRequestException('Invalid webhook signature');
     }
 
-    const { event, data } = this.paystackService.parseWebhookEvent(body);
-    this.logger.log(`Received webhook event: ${event} | ref: ${data?.reference}`);
+    const parsed = provider.parseEvent(body);
+    const { event } = parsed;
+    // Legacy handlers below still read the provider's raw shape in memory;
+    // only the stored copy is sanitised.
+    const data: ProviderData = ((body ?? {}) as { data?: ProviderData }).data ?? {};
+    this.logger.log(`Received webhook event: ${event} | ref: ${parsed.reference}`);
 
-    // charge.success / transfer.* events carry `data.reference` — refund.*
-    // events don't (they carry transaction_reference / refund_reference
-    // instead). Falling back to Date.now() for those would defeat dedupe
-    // entirely (every delivery gets a "unique" id), so fall back to a
-    // stable key derived from the event + transaction reference instead.
+    // One row per event. charge/transfer events are keyed by their reference;
+    // refund events by event + the refunded charge's reference.
     const eventId =
-      data?.reference ||
-      (data?.transaction_reference ? `${event}_${data.transaction_reference}` : `${event}_${Date.now()}`);
+      parsed.kind === 'refund'
+        ? `${event}_${parsed.reference ?? randomUUID()}`
+        : (parsed.reference ?? `${event}_${randomUUID()}`);
 
-    // Store the event BEFORE processing. The unique index on eventId means
-    // only one record ever exists per reference, even under concurrent
-    // deliveries. A repeat delivery returns the existing record's status —
-    // unless the earlier attempt failed part-way (processed: false), in
-    // which case it's reprocessed. That's safe because every step behind it
-    // is idempotent (atomic PENDING→PAID claim, creditWallet's reference
-    // check, PlatformCommission's unique index).
+    // Store BEFORE processing. The unique index on eventId means only one row
+    // ever exists per event, even under concurrent deliveries. A repeat
+    // delivery is counted and returns — unless the earlier attempt failed
+    // part-way (processed: false), in which case it's reprocessed. That's safe
+    // because every step behind it is idempotent.
+    const now = new Date();
     try {
       await this.webhookEventRepository.create({
-        provider: 'paystack',
+        provider: provider.name,
         event,
         eventId,
-        payload: body,
+        payload: parsed.raw,
+        reference: parsed.reference,
         processed: false,
-        processingStartedAt: new Date(),
+        processingStartedAt: now,
         attempts: 1,
+        deliveries: 1,
+        lastDeliveredAt: now,
+        signatureValid: true,
       });
     } catch (err: any) {
       if (err?.code !== 11000) throw err;
 
+      await this.webhookEventRepository
+        .findRaw()
+        .updateOne({ eventId }, { $inc: { deliveries: 1 }, $set: { lastDeliveredAt: now } });
       const reclaimed = await this.claimForReprocessing(eventId);
       if (!reclaimed) {
         this.logger.warn(`Duplicate webhook ignored: ${eventId}`);
@@ -75,47 +126,84 @@ export class WebhookService {
     }
 
     try {
-      switch (event) {
-        case 'charge.success':
-          await this.handleChargeSuccess(data);
-          break;
-        case 'transfer.success':
-          await this.handleTransferSuccess(data);
-          break;
-        case 'transfer.failed':
-          await this.handleTransferFailed(data);
-          break;
-        case 'transfer.reversed':
-          await this.handleTransferReversed(data);
-          break;
-        case 'refund.processed':
-        case 'refund.failed':
-        case 'refund.needs-attention':
-        case 'refund.pending':
-        case 'refund.processing':
-          await this.sessionPaymentService.handleRefundWebhookEvent(event, data);
-          // No-op unless the refund is for a monthly pass payment.
-          await this.monthlyPassService.handleRefundWebhookEvent(
-            event,
-            data?.transaction_reference || data?.transaction?.reference,
-          );
-          break;
-        default:
-          this.logger.log(`Unhandled webhook event: ${event}`);
-      }
-
-      await this.webhookEventRepository.findOneAndUpdate(
+      const result = await this.process(provider.name, parsed, data);
+      await this.webhookEventRepository.findRaw().updateOne(
         { eventId },
-        { processed: true, processedAt: new Date() },
+        {
+          $set: {
+            processed: true,
+            processedAt: new Date(),
+            outcome: result.outcome,
+            outcomeDetail: result.detail,
+            ...(result.paymentType && { paymentType: result.paymentType }),
+            ...(result.transactionIds?.length && { transactionIds: result.transactionIds }),
+          },
+          $unset: { error: '' },
+        },
       );
     } catch (err: any) {
-      // Left processed: false. Rethrowing returns a non-2xx so Paystack
+      // Left processed: false. Rethrowing returns a non-2xx so the provider
       // redelivers, and the redelivery reclaims it (claimForReprocessing).
       this.logger.error(`Webhook processing failed for event ${event} (${eventId}): ${err.message}`);
+      await this.webhookEventRepository
+        .findRaw()
+        .updateOne(
+          { eventId },
+          { $set: { outcome: WebhookOutcome.FAILED, outcomeDetail: 'processing threw — will retry', error: { message: String(err?.message ?? err), at: new Date() } } },
+        )
+        .catch(() => undefined);
       throw err;
     }
 
     return { status: 'success' };
+  }
+
+  // Payments made through the orchestrator are confirmed there (matched on
+  // our own record, never on the webhook's metadata). Everything else goes to
+  // the flows that haven't moved onto the orchestrator yet.
+  private async process(providerName: string, parsed: ProviderEvent, data: ProviderData): Promise<Processed> {
+    const confirmed = await this.orchestrator.confirm(parsed);
+    if (confirmed.handled) {
+      return {
+        outcome: confirmed.outcome ?? WebhookOutcome.HANDLED,
+        detail: confirmed.detail ?? '',
+        paymentType: confirmed.paymentType,
+        transactionIds: confirmed.transactionIds,
+      };
+    }
+    if (providerName !== 'paystack') {
+      return { outcome: WebhookOutcome.IGNORED, detail: `no payment with reference ${parsed.reference}` };
+    }
+
+    const event = parsed.event;
+    switch (event) {
+      case 'charge.success':
+        return this.handleChargeSuccess(data);
+      case 'transfer.success':
+        await this.handleTransferSuccess(data);
+        return { outcome: WebhookOutcome.HANDLED, detail: 'withdrawal transfer succeeded' };
+      case 'transfer.failed':
+        await this.handleTransferFailed(data);
+        return { outcome: WebhookOutcome.HANDLED, detail: 'withdrawal transfer failed → wallet refunded' };
+      case 'transfer.reversed':
+        await this.handleTransferReversed(data);
+        return { outcome: WebhookOutcome.HANDLED, detail: 'withdrawal transfer reversed → wallet refunded' };
+      case 'refund.processed':
+      case 'refund.failed':
+      case 'refund.needs-attention':
+      case 'refund.pending':
+      case 'refund.processing':
+        await this.sessionPaymentService.handleRefundWebhookEvent(event, data);
+        // No-op unless the refund is for a monthly pass payment.
+        await this.monthlyPassService.handleRefundWebhookEvent(
+          event,
+          data?.transaction_reference || data?.transaction?.reference,
+        );
+        return { outcome: WebhookOutcome.HANDLED, detail: `${event} (session / monthly pass refund)` };
+      default:
+        this.logger.log(`Unhandled webhook event: ${event}`);
+        return { outcome: WebhookOutcome.IGNORED, detail: `${event} is not handled` };
+    }
   }
 
   // Atomically claims an unprocessed event for another attempt. The stale
@@ -134,7 +222,7 @@ export class WebhookService {
     );
   }
 
-  private async handleChargeSuccess(data: any) {
+  private async handleChargeSuccess(data: ProviderData): Promise<Processed> {
     this.logger.log(`Processing charge.success: ${data.reference}`);
 
     const metadata = data.metadata || {};
@@ -152,7 +240,7 @@ export class WebhookService {
       if (confirmed) {
         this.logger.log(`Session payment confirmed: ${data.reference}`);
       }
-      return;
+      return { outcome: WebhookOutcome.HANDLED, detail: `session payment (session ${metadata.sessionId})` };
     }
 
     // Branch 2: legacy v1 tournament registration. v1 was removed unused; a
@@ -162,14 +250,14 @@ export class WebhookService {
         `CRITICAL: legacy v1 tournament registration charge ${data.reference} (${amount} kobo) — ` +
         'no longer handled; refund it manually',
       );
-      return;
+      return { outcome: WebhookOutcome.FAILED, detail: 'legacy v1 tournament registration — no longer handled; refund it manually' };
     }
 
     // Branch 2b: Monthly pass (30-day pass at a monthly pitch)
     if (metadata.type === 'MONTHLY_PASS') {
       await this.monthlyPassService.confirmPass(data.reference, amount, data.fees);
       this.logger.log(`Monthly pass payment processed: ref ${data.reference}`);
-      return;
+      return { outcome: WebhookOutcome.HANDLED, detail: 'monthly pass' };
     }
 
     // Branch 3: Wallet funding — owner topped up their wallet via Paystack
@@ -180,7 +268,7 @@ export class WebhookService {
 
       if (!wallet) {
         this.logger.error(`Wallet not found for funding: ${metadata.walletId}`);
-        return;
+        return { outcome: WebhookOutcome.FAILED, detail: `legacy top-up: wallet ${metadata.walletId} not found — refund manually` };
       }
 
       // creditWallet finds the PENDING transaction row created at checkout
@@ -191,7 +279,7 @@ export class WebhookService {
         amount,
         TransactionSource.WALLET_FUNDING,
         data.reference,
-        { paystackData: data },
+        { paystackData: sanitize(data) },
       );
 
       // The owner is credited the full amount; Paystack's fee on this charge
@@ -209,10 +297,11 @@ export class WebhookService {
       }
 
       this.logger.log(`Wallet funded: ${metadata.walletId}, amount: ${amount}`);
-      return;
+      return { outcome: WebhookOutcome.CREDITED, detail: `legacy top-up of wallet ${metadata.walletId}` };
     }
 
     this.logger.warn(`charge.success with unrecognized metadata — ref: ${data.reference}`);
+    return { outcome: WebhookOutcome.IGNORED, detail: 'charge with no matching payment and unrecognised metadata — check it' };
   }
 
   private async handleTransferSuccess(data: any) {

@@ -36,6 +36,7 @@ export const mockAwsService = {
       (_file: Express.Multer.File, type: UploadType, key?: string) =>
         Promise.resolve(`https://example.test/${type}/${key ?? 'file'}`),
     ),
+  deleteByUrl: jest.fn().mockResolvedValue(true),
 };
 
 export const mockPaystackService = {
@@ -55,6 +56,10 @@ export const mockPaystackService = {
       }),
     ),
   verifyTransaction: jest.fn(),
+  // Paystack accepts the refund; tests read the calls to see what was sent back.
+  refundTransaction: jest
+    .fn()
+    .mockImplementation(async (reference: string, amount?: number) => ({ id: 1, status: 'pending', amount, transaction: { reference } })),
   fetchAllBanks: jest.fn().mockResolvedValue([]),
   resolveAccount: jest.fn(),
   initiateTransfer: jest.fn(),
@@ -97,6 +102,10 @@ export async function createE2eTestApp(): Promise<E2eTestApp> {
 
   const connection = app.get<Connection>(getConnectionToken());
   await connection.dropDatabase();
+  // Dropping the database also drops the indexes the app created at start-up
+  // (unique references, webhook eventId…). Rebuild them so tests run against
+  // the same constraints as production.
+  await connection.syncIndexes();
   await connection
     .collection('locations')
     .createIndex({ 'location.coordinates': '2dsphere' });
