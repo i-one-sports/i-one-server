@@ -23,6 +23,9 @@ import { TournamentStateService } from './tournament-state.service';
 
 // Smallest part of a pool one payment can cover (₦100), unless less is left.
 export const MIN_CONTRIBUTION = 10_000;
+// An unpaid card checkout keeps its share for this long (then the payment
+// jobs expire it); closing waits for it.
+export const CHECKOUT_HOLD_MS = 15 * 60 * 1000;
 
 export const holdKeyFor = (tournamentId: Types.ObjectId | string) => `tournament:${tournamentId}`;
 
@@ -33,7 +36,7 @@ const naira = (kobo: number) => `₦${(kobo / 100).toLocaleString('en-NG', { max
 
 // The bill for a share of a team's entry fee (the team's pool). Example:
 // ₦14,000 per team, a player pays ₦2,000 of it:
-//   from the wallet ₦2,300 (₦2,000 + 15% commission), by card ₦2,344.55
+//   from the wallet ₦2,300 (₦2,000 + 15% commission), through Paystack ₦2,344.55
 //   (+ processing fee). The organiser gets ₦2,000 HELD until they confirm
 //   teams; i-One gets the commission.
 // The share is set aside in the pool (reserved) when the bill is made, so
@@ -43,6 +46,7 @@ export class TournamentEntryHandler implements BillHandler, OnModuleInit {
   private readonly logger = new Logger(TournamentEntryHandler.name);
   readonly type = PaymentType.TOURNAMENT_ENTRY;
   readonly allowedMethods = [PaymentMethod.WALLET, PaymentMethod.PROVIDER];
+  readonly checkoutTtlMs = CHECKOUT_HOLD_MS;
 
   constructor(
     private readonly orchestrator: PaymentOrchestrator,

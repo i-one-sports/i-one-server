@@ -3,7 +3,6 @@ import { InjectConnection } from '@nestjs/mongoose';
 import { Connection, Types } from 'mongoose';
 import {
   CustomHttpException,
-  PaymentType,
   Team,
   Tournament,
   TournamentStatus,
@@ -18,11 +17,9 @@ import { Announcement, TournamentAnnouncer, formatNaira } from './tournament-ann
 import { TournamentStateService } from './tournament-state.service';
 import { TeamRepository } from './teams.repository';
 import { TournamentRepository } from './tournaments.repository';
-import { holdKeyFor } from './tournament-entry.handler';
+import { CHECKOUT_HOLD_MS, holdKeyFor } from './tournament-entry.handler';
 
 const S = TournamentStatus;
-// An unpaid card checkout keeps its share for this long; closing waits for it.
-export const CHECKOUT_HOLD_MS = 15 * 60 * 1000;
 // The organiser's time to decide when entries close short.
 export const DECISION_WINDOW_MS = 24 * 60 * 60 * 1000;
 // A new closing time must leave this long before the first match.
@@ -139,8 +136,8 @@ export class TournamentEntriesService {
     await this.state.publish(result.cancelled, 'status.changed');
     await this.notifyTeamsLeft(result.cancelled, result.teams, {
       decision: 'Tournament cancelled',
-      reasonLine: `${result.cancelled.name} was cancelled (${reason}). Anything you paid is being refunded — entry and commission; card fees aren't refundable.`,
-      nextLine: 'Card refunds take 3–10 working days; wallet refunds are instant.',
+      reasonLine: `${result.cancelled.name} was cancelled (${reason}). Anything you paid is being refunded — entry and commission; Paystack processing fees aren't refundable.`,
+      nextLine: 'Refunds paid through Paystack take 3–10 working days; wallet refunds are instant.',
     });
     this.kickRefunds();
     return result;
@@ -186,8 +183,8 @@ export class TournamentEntriesService {
       await this.state.publish(t._id, 'registration.updated');
       await this.notifyTeamsLeft(fresh, dropped, {
         decision: 'Your team was removed',
-        reasonLine: `Entries for ${fresh.name} closed before your team was ready (fee paid and enough players). Anything you paid is being refunded — entry and commission; card fees aren't refundable.`,
-        nextLine: 'Card refunds take 3–10 working days; wallet refunds are instant.',
+        reasonLine: `Entries for ${fresh.name} closed before your team was ready (fee paid and enough players). Anything you paid is being refunded — entry and commission; Paystack processing fees aren't refundable.`,
+        nextLine: 'Refunds paid through Paystack take 3–10 working days; wallet refunds are instant.',
       });
       this.kickRefunds();
     }
@@ -219,20 +216,6 @@ export class TournamentEntriesService {
       }
     }
     return cancelled;
-  }
-
-  // Card checkouts never paid: given back to their pool (after asking the provider).
-  async expireCheckouts(now = new Date()): Promise<number> {
-    const stale = await this.transactions.findStalePending(PaymentType.TOURNAMENT_ENTRY, new Date(now.getTime() - CHECKOUT_HOLD_MS), 50);
-    let expired = 0;
-    for (const tx of stale) {
-      try {
-        if ((await this.orchestrator.expire(tx.reference)) !== 'SKIPPED') expired++;
-      } catch (error) {
-        this.logger.error(`Expiring checkout ${tx.reference} failed: ${(error as Error).message}`);
-      }
-    }
-    return expired;
   }
 
   // Refunds every payment of every team that left, then finishes any refund

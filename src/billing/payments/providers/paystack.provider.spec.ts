@@ -87,4 +87,10 @@ describe('PaystackProvider', () => {
       });
     });
   });
+
+  it('reads how the payer paid (channel) from the webhook and from verify', async () => {
+    expect(provider.parseEvent({ event: 'charge.success', data: { reference: 'R', amount: 100, channel: 'bank_transfer' } })).toMatchObject({ channel: 'bank_transfer' });
+    paystack.verifyTransaction.mockResolvedValueOnce({ reference: 'R', status: 'success', amount: 100, channel: 'card' });
+    await expect(provider.verify('R')).resolves.toMatchObject({ data: { channel: 'card' } });
+  });
 });

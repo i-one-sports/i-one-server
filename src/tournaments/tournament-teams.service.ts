@@ -152,7 +152,7 @@ export class TournamentTeamsService {
   }
 
   // The captain pulls the team out before entries close: its spot frees up
-  // and every payment gets the entry back (i-One's commission and card fees
+  // and every payment gets the entry back (i-One's commission and Paystack processing fees
   // are kept).
   async withdraw(tournamentId: string, teamId: string, userId: string): Promise<{ withdrawn: true }> {
     const t = await this.openTournament(tournamentId);
@@ -174,8 +174,8 @@ export class TournamentTeamsService {
     await this.state.publish(t._id, 'registration.updated');
     await this.entries.notifyTeamsLeft(t, left, {
       decision: 'Your team withdrew',
-      reasonLine: `${team.name} withdrew from ${t.name}. Your entry payment is being refunded (i-One's commission and card fees aren't refundable).`,
-      nextLine: 'Card refunds take 3–10 working days; wallet refunds are instant.',
+      reasonLine: `${team.name} withdrew from ${t.name}. Your entry payment is being refunded (i-One's commission and Paystack processing fees aren't refundable).`,
+      nextLine: 'Refunds paid through Paystack take 3–10 working days; wallet refunds are instant.',
     });
     this.entries.kickRefunds();
     return { withdrawn: true };
@@ -219,19 +219,20 @@ export class TournamentTeamsService {
   }
 
   // ─── Paying ──────────────────────────────────────────────────────────────
-  // What paying `amount` (default: what's left) costs from the wallet and by card.
+  // What paying `amount` (default: what's left) costs from the wallet and through Paystack.
   async quote(tournamentId: string, teamId: string, userId: string, amount?: number) {
     const t = await this.openTournament(tournamentId);
     const team = await this.activeTeam(t, teamId);
     if (!team.players.some((p) => p.equals(oid(userId)))) throw new CustomHttpException('Only players in this team can pay its entry fee', HttpStatus.FORBIDDEN);
     const left = Math.max(0, team.pool.target - team.pool.paid - team.pool.reserved);
     const share = Math.min(amount ?? left, left);
-    if (share <= 0) return { left, wallet: null, card: null };
+    const provider = this.orchestrator.providerName(); // `card` = paying through it (card, transfer…)
+    if (share <= 0) return { left, provider, wallet: null, card: null };
     const [wallet, card] = await Promise.all([
       this.entryHandler.quote(share, PaymentMethod.WALLET),
       this.entryHandler.quote(share, PaymentMethod.PROVIDER),
     ]);
-    return { left, wallet, card };
+    return { left, provider, wallet, card };
   }
 
   async pay(tournamentId: string, teamId: string, payer: { _id: Types.ObjectId; email: string }, method: PaymentMethod, amount?: number): Promise<PaymentOutcome> {

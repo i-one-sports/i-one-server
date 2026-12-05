@@ -35,6 +35,9 @@ export interface Bill {
   // (e.g. `tournament:<id>`: the organiser can't spend or withdraw it until
   // teams are confirmed).
   hold?: { key: string };
+  // The payment's reference, when the handler had to fix it first (e.g. the
+  // pass row it created carries it). Otherwise the orchestrator makes one.
+  reference?: string;
 }
 
 // How much of a confirmed payment goes back. `entry` comes out of the payee's
@@ -76,7 +79,7 @@ export interface BillPaymentStrategy {
   // transaction and writes the ledger entries. Safe to run twice
   // (redelivered webhooks): every entry's reference derives from the payment's.
   // Returns the ledger rows it created or completed.
-  confirm(payment: Transaction, received: { fees?: number }): Promise<Types.ObjectId[]>;
+  confirm(payment: Transaction, received: { fees?: number; channel?: string }): Promise<Types.ObjectId[]>;
   // Sends `amount` (omitted = all) of a payment back the way it came. Money
   // only — no ledger (for charges that were never credited, and top-ups).
   refund(payment: Transaction, amount: number | undefined, reason: string): Promise<void>;
@@ -107,6 +110,15 @@ export interface BillHandler {
   // bill will never be paid: paying it failed to start, or the checkout
   // expired unpaid. Gets the bill's base and metadata (also on the payment).
   releaseBill?(bill: { base: number; metadata?: Record<string, unknown> }): Promise<void>;
+  // How long an unpaid provider checkout stays open before the payment jobs
+  // expire it (asking the provider first) and call releaseBill. Absent = never
+  // expired (a late payment is still accepted, e.g. a top-up).
+  readonly checkoutTtlMs?: number;
+  // A charge was refused (refuseReason, amount mismatch, no longer pending)
+  // and is being sent back in full: record it on the feature's own row.
+  onRefused?(payment: Transaction, reason: string): Promise<void>;
+  // The provider moved a refund on (refund.processed / failed / needs-attention).
+  onRefundEvent?(payment: Transaction, event: string): Promise<void>;
 }
 
 // Injection tokens: each handler/strategy registers itself under its key.
