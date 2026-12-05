@@ -1,7 +1,7 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { SchemaTypes, Types } from 'mongoose';
 import { AbstractDocument } from './abstract.schema';
-import { MATCH_DECIDED_BY, MATCH_RESULT_STATUS, MATCH_STATUS } from '../types/common';
+import { MATCH_DECIDED_BY, MATCH_EVENT_TYPE, MATCH_RESULT_STATUS, MATCH_STATUS } from '../types/common';
 
 // Which part of the tournament a match belongs to.
 export enum TOURNAMENT_STAGE {
@@ -51,6 +51,63 @@ export class TournamentRefereeChange {
   by: Types.ObjectId;
 }
 export const TournamentRefereeChangeSchema = SchemaFactory.createForClass(TournamentRefereeChange);
+
+// One score change, as the session Match's MatchEvent (same fields): `eventId`
+// comes from the phone, once per tap, reused on retries.
+@Schema({ _id: false })
+export class TournamentMatchEvent {
+  @Prop({ type: String, required: true })
+  eventId: string;
+
+  @Prop({ type: String, enum: Object.values(MATCH_EVENT_TYPE), required: true })
+  type: MATCH_EVENT_TYPE;
+
+  @Prop({ type: String, enum: ['teamOne', 'teamTwo'], required: true })
+  team: 'teamOne' | 'teamTwo';
+
+  @Prop({ type: SchemaTypes.ObjectId, ref: 'User' })
+  scorer?: Types.ObjectId;
+
+  @Prop({ type: SchemaTypes.ObjectId, ref: 'User' })
+  assistedBy?: Types.ObjectId;
+
+  // UNDO only: the eventId of the goal it cancelled.
+  @Prop({ type: String, default: undefined })
+  undoes?: string | null;
+
+  @Prop({ type: SchemaTypes.ObjectId, ref: 'User', required: true })
+  recordedByUser: Types.ObjectId;
+
+  @Prop({ type: SchemaTypes.ObjectId, ref: 'TournamentReferee', default: null })
+  referee: Types.ObjectId | null;
+
+  @Prop({ type: Date, required: true })
+  at: Date;
+}
+export const TournamentMatchEventSchema = SchemaFactory.createForClass(TournamentMatchEvent);
+
+// Who scored, as the session Match's GoalScorer.
+@Schema({ _id: false })
+export class TournamentGoalScorer {
+  @Prop({ type: SchemaTypes.ObjectId, ref: 'User', required: true })
+  player: Types.ObjectId;
+
+  @Prop({ type: String, enum: ['teamOne', 'teamTwo'], required: true })
+  team: 'teamOne' | 'teamTwo';
+
+  @Prop({ type: SchemaTypes.ObjectId, ref: 'User' })
+  assistedBy?: Types.ObjectId;
+
+  @Prop({ type: String })
+  eventId?: string;
+
+  @Prop({ type: SchemaTypes.ObjectId, ref: 'TournamentReferee' })
+  recordedBy?: Types.ObjectId;
+
+  @Prop({ type: Date })
+  recordedAt?: Date;
+}
+export const TournamentGoalScorerSchema = SchemaFactory.createForClass(TournamentGoalScorer);
 
 // One match of a tournament. Its own collection (session matches stay in
 // `matches`), but field names follow the session Match so the referee
@@ -145,6 +202,26 @@ export class TournamentMatch extends AbstractDocument {
   @Prop({ type: Date })
   endedAt?: Date;
 
+  @Prop({ type: [TournamentMatchEventSchema], default: [] })
+  events: TournamentMatchEvent[];
+
+  @Prop({ type: [TournamentGoalScorerSchema], default: [] })
+  goalScorers: TournamentGoalScorer[];
+
+  // Until when the result can be confirmed or disputed (endedAt + 10 min).
+  @Prop({ type: Date })
+  reviewUntil?: Date;
+
+  @Prop({ type: SchemaTypes.ObjectId, ref: 'User' })
+  confirmedBy?: Types.ObjectId;
+
+  @Prop({ type: Date })
+  confirmedAt?: Date;
+
+  // Decided by the organiser because a team didn't turn up (3–0).
+  @Prop({ type: Boolean })
+  walkover?: boolean;
+
   createdAt?: Date;
   updatedAt?: Date;
 }
@@ -154,3 +231,5 @@ TournamentMatchSchema.index({ tournament: 1, slotStart: 1 });
 TournamentMatchSchema.index({ tournament: 1, stage: 1, round: 1, order: 1 });
 TournamentMatchSchema.index({ bookingId: 1, slotStart: 1 });
 TournamentMatchSchema.index({ referee: 1, status: 1 });
+// Results still open for review (auto-confirm job).
+TournamentMatchSchema.index({ resultStatus: 1, reviewUntil: 1 }, { partialFilterExpression: { reviewUntil: { $exists: true } } });

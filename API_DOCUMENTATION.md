@@ -2329,7 +2329,7 @@ any state before LIVE ──organiser cancels──▶ CANCELLED
 - A submit where every pitch is the organiser's own goes straight to `OPEN` (nothing to approve).
 - From submit until the tournament ends, its pitches are **held** for every tournament day: sessions can't be booked into those windows (`409`) and vice versa. A `DRAFT` or `CANCELLED` tournament holds nothing.
 - Entries close at `entry.closesAt` (or earlier with `POST /tournaments/:id/close-entries` once every spot has a ready team). Teams that aren't ready are dropped and refunded. Every spot ready → `TEAMS_LOCKED`; fewer → `AWAITING_DECISION`: the organiser has 24 h to extend (`POST /tournaments/:id/extend`, back to `OPEN`) or cancel; no answer → cancelled and refunded automatically.
-- `TEAMS_LOCKED` → `SCHEDULED`: the organiser generates the fixtures and publishes the schedule once every pitch has a referee (see [Fixtures and referees](#fixtures-and-referees)). `LIVE` and `COMPLETED` are reached in the next release (live results).
+- `TEAMS_LOCKED` → `SCHEDULED`: the organiser generates the fixtures and publishes the schedule once every pitch has a referee (see [Fixtures and referees](#fixtures-and-referees)). The first match started → `LIVE`; every match finished and none disputed → `COMPLETED` (see [Live results](#live-results)).
 - Who can see it: a `DRAFT` only its organiser; `PENDING_PITCH_APPROVAL` the organiser and the owners asked; everything else everyone, guests included.
 
 ### Formats
@@ -2397,7 +2397,7 @@ any state before LIVE ──organiser cancels──▶ CANCELLED
 - Signed-in `GET /tournaments/:id` adds `organizer` (public fields, `null` if their account was deleted) and `isOrganiser`.
 - `teams`: the teams still in, in registration order — names, player counts and how much of the fee is paid, no people. On `GET /tournaments/:id` and every stream event; **not** on lists (`GET /tournaments`, `/mine`).
 - `fundsReleased`: the organiser confirmed teams and the entry money was released to them.
-- `fixturesPublished`: the schedule is out (`SCHEDULED` or later). Then `fixtures` (on the detail page and every stream event) lists every match in play order, in the fixture shape below — no people.
+- `fixturesPublished`: the schedule is out (`SCHEDULED` or later). Then `fixtures` (on the detail page and every stream event) lists every match in play order, in the fixture shape below — no people — and `standings` the league table or group tables (see `GET /tournaments/:id/standings`; empty for a straight knockout).
 
 ---
 
@@ -2536,7 +2536,12 @@ Guest-readable; same visibility as `GET /tournaments/:id`. It sends `{"type":"co
 | `team.confirmed` | a team became ready (fee paid, enough players) |
 | `details.updated` | also: the organiser confirmed teams (`fundsReleased` flips) |
 | `fixtures.published` | the schedule was published (status `SCHEDULED`, `fixtures` filled in) |
-| `fixtures.published`, `match.updated`, `standings.updated`, `bracket.updated`, `schedule.shifted`, `awards.updated` | later releases |
+| `match.updated` | a match started, a score changed, full time, a result confirmed / disputed / settled |
+| `bracket.updated` | a team moved on in the knockout |
+| `standings.updated` | a group or league result counted (or was disputed) |
+| `schedule.shifted` | the organiser pushed a pitch's matches back |
+| `status.changed` | also: `LIVE` (first match started), `COMPLETED` |
+| `awards.updated` | later release |
 
 - Every event carries the **whole** snapshot. Replace what's on screen; never merge.
 - If you can't watch it (not found or not visible to you) or the stream is full, the response is still `200 text/event-stream`, with a single `event: error` (e.g. `Tournament not found`) and then the stream closes.
@@ -2695,6 +2700,46 @@ Organiser, until the schedule is published (afterwards swap the match's referee)
 
 #### GET /tournament-referees/mine
 Everything you referee (own phone, or guests on your phone), with the tournament's name and status.
+
+---
+
+### Live results
+
+Matches are recorded **exactly like session matches**: the same paths after `/tournament-matches`, the same request bodies and the same answers as `/matches/...`, so the session referee screen works for both. Who may record: the match's referee (on their own login, or the phone owner's login for a guest on someone's phone) — or the organiser taking over, if they aren't playing.
+
+| Session | Tournament |
+|---|---|
+| `POST /matches/start/:matchId` | `POST /tournament-matches/start/:matchId` |
+| `POST /matches/goal-scorer/:matchId` | `POST /tournament-matches/goal-scorer/:matchId` |
+| `PUT /matches/increment-score/:matchId?team=` | `PUT /tournament-matches/increment-score/:matchId?team=` |
+| `PUT /matches/decrement-score/:matchId?team=` (undo) | `PUT /tournament-matches/decrement-score/:matchId?team=` |
+| `POST /matches/end/:matchId` | `POST /tournament-matches/end/:matchId` |
+| `POST /matches/:matchId/confirm` · `/dispute` | `POST /tournament-matches/:matchId/confirm` · `/dispute` |
+| `GET /matches/stream/:matchId` (SSE) | `GET /tournament-matches/stream/:matchId` (SSE, guest OK) |
+
+- Every score change sends `eventId` (one per tap, reused on retries) and `expectedScoreVersion`; a retry returns the current match, a phone that missed a change gets **`409`** with `{ scoreVersion, teamOneScore, teamTwoScore }` — see "Recording safely on a bad network". Undo takes back the latest goal and its scorer.
+- Answers are the match with `teamOne` / `teamTwo` (name, captain, players' public fields), `goalScorers` (named), scores, `scoreVersion`, `status`, `resultStatus`.
+- **Start:** both teams known (`400 TEAMS_NOT_DECIDED`), and no result feeding it disputed (`409 FEEDER_DISPUTED`). The first match started makes the tournament `LIVE`.
+- **Full time:** a **knockout** draw needs `penaltyWinner` (`400 PENALTY_WINNER_REQUIRED`; penalty goals never touch the score); a group or league draw stands; `penaltyWinner` on a non-draw → `400 PENALTIES_NOT_NEEDED`.
+- Match stream events (same shapes as sessions, with `tournamentId`): `score`, `match_started`, `match_finished`, `referee_changed`.
+
+**Moving on.** A knockout winner (the loser, for third place) is written into the next match as soon as the result is in. A group's places fill the knockout once every match of the group is finished and none is disputed. Every match finished and none disputed → `COMPLETED`.
+
+**Review — 10 minutes after full time.**
+- A referee on their own phone (or the organiser) → `resultStatus: "CONFIRMED"`. A guest on a **captain's** phone → `"PENDING_CONFIRMATION"`: the **other** team's captain confirms (`POST …/confirm`); with no answer it's confirmed after 10 minutes.
+- Either captain can **dispute** within the 10 minutes (`POST …/dispute`) → `"DISPUTED"`, the organiser is notified. A disputed knockout result holds back the match it feeds; disputed group/league results don't count in the table until settled.
+
+#### POST /tournaments/:id/matches/:matchId/resolve
+Organiser. `{ "confirm": true }` or a correction `{ "teamOneScore": 2, "teamTwoScore": 1, "penaltyWinner"?: "teamOne" }` → `CONFIRMED`. A correction that changes who goes through moves the right team into the next match — `409 NEXT_MATCH_STARTED` if that match has already kicked off.
+
+#### POST /tournaments/:id/matches/:matchId/walkover
+Organiser, 10 minutes after kick-off time, match not started: `{ "winner": "teamOne" }` → finished 3–0 (`walkover: true`, confirmed, not disputable). `400 TOO_EARLY`.
+
+#### POST /tournaments/:id/reschedule-from/:matchId
+Organiser, when a match overruns: `{ "delayMin": 15 }` (1–240) pushes that match (if not started) and every later match on that pitch that day back. → `{ "moved": [{ "matchId", "label", "slotStart", "slotEnd" }] }`; their teams get a push. `409 RESCHEDULE_TOO_LATE` (would end more than an hour after the day's finish) · `409 RESCHEDULE_CLASH` (a match would start before one feeding it ends — move that pitch too).
+
+#### GET /tournaments/:id/standings
+Guest-readable once published. `{ "tables": [{ "groupKey": "A" | null, "rows": [{ "teamId", "name", "position", "played", "won", "drawn", "lost", "goalsFor", "goalsAgainst", "goalDifference", "points", "seed" }] }] }` — the league table (`groupKey: null`) or one per group; empty for a straight knockout. Win 3, draw 1; order: points → goal difference → goals scored → head-to-head among the teams still level → seed. Disputed results wait until settled.
 
 ---
 

@@ -11,6 +11,7 @@ import {
   TournamentTeamStatus,
 } from '@app/common';
 import { FixtureView, toFixtureView } from './fixtures/fixture-view';
+import { StandingTable, tablesFor } from './matches/standings';
 
 // A registered team as anyone may see it: no people, just the name, how
 // many players it has and how much of its entry fee is paid (kobo).
@@ -80,6 +81,9 @@ export interface TournamentSnapshot {
   fixturesPublished: boolean;
   // The published fixtures in play order (detail + live events only).
   fixtures?: FixtureView[];
+  // League table or group tables, from finished and undisputed results
+  // (detail + live events; empty for a straight knockout).
+  standings?: StandingTable[];
 }
 
 const iso = (d: Date | string) => new Date(d).toISOString();
@@ -140,6 +144,7 @@ export function toTournamentSnapshot(t: Tournament, teams?: Team[], matches?: To
     fixturesPublished: published,
     ...(published && matches && teams && {
       fixtures: matches.map((m) => toFixtureView(m, new Map(teams.map((team) => [team._id.toString(), team])), t)),
+      standings: tablesFor(matches, teams),
     }),
   };
 }

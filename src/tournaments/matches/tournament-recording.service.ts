@@ -1,0 +1,332 @@
+import { HttpStatus, Injectable, Logger } from '@nestjs/common';
+import { Types } from 'mongoose';
+import {
+  CustomHttpException,
+  MATCH_EVENT_TYPE,
+  MATCH_RESULT_STATUS,
+  MATCH_STATUS,
+  REFEREE_MODE,
+  REFEREE_STATUS,
+  Team,
+  Tournament,
+  TournamentMatch,
+  TournamentReferee,
+  TournamentStatus,
+} from '@app/common';
+import { TeamRepository } from '../teams.repository';
+import { TournamentRepository } from '../tournaments.repository';
+import { TournamentStateService } from '../tournament-state.service';
+import { TournamentMatchRepository } from '../fixtures/tournament-match.repository';
+import { TournamentRefereeRepository } from '../referees/tournament-referee.repository';
+import { actsAs } from '../referees/tournament-referees.service';
+import { TournamentMatchEventService } from './tournament-match-event.service';
+import { outcome, REVIEW_WINDOW_MS, TournamentResultsService } from './tournament-results.service';
+
+const S = TournamentStatus;
+type TeamSide = 'teamOne' | 'teamTwo';
+
+const bad = (message: string, code?: string) => new CustomHttpException(message, HttpStatus.BAD_REQUEST, code ? { code } : undefined);
+const oid = (id: string | Types.ObjectId) => {
+  if (!Types.ObjectId.isValid(id)) throw bad('Invalid id');
+  return new Types.ObjectId(id.toString());
+};
+
+interface Officiating {
+  match: TournamentMatch;
+  t: Tournament;
+  referee: TournamentReferee | null;
+  // false when the organiser is recording in the referee's place.
+  asReferee: boolean;
+}
+
+// Recording a tournament match — the session recording rules
+// (src/matches/matches.service.ts), on tournament matches:
+//   - one `eventId` per tap: a retry returns the current match, never applied twice;
+//   - `expectedScoreVersion`: a phone that missed a change gets 409 with the
+//     current score instead of overwriting it;
+//   - every change is one conditional update (live, version, event not seen)
+//     with the score and the event log together; undo takes back the latest
+//     goal and its scorer.
+// Who records: the match's referee (own login, or the phone owner's for a
+// guest on someone's phone), or the organiser taking over if not playing.
+@Injectable()
+export class TournamentRecordingService {
+  private readonly logger = new Logger(TournamentRecordingService.name);
+
+  constructor(
+    private readonly matches: TournamentMatchRepository,
+    private readonly referees: TournamentRefereeRepository,
+    private readonly teams: TeamRepository,
+    private readonly tournaments: TournamentRepository,
+    private readonly state: TournamentStateService,
+    private readonly events: TournamentMatchEventService,
+    private readonly results: TournamentResultsService,
+  ) {}
+
+  // Safe to repeat: a match already live is returned as it is.
+  async start(matchId: string, userId: string) {
+    const { match, t, referee, asReferee } = await this.officiate(matchId, userId);
+    if (match.status === MATCH_STATUS.FINISHED) throw bad('Match has already finished');
+    if (match.status === MATCH_STATUS.SCHEDULED) {
+      if (![S.SCHEDULED, S.LIVE].includes(t.status)) throw bad(`Matches can't start while the tournament is ${t.status}`);
+      if (!match.teamOne || !match.teamTwo) throw bad("Both teams aren't known yet", 'TEAMS_NOT_DECIDED');
+      await this.assertFeedersSettled(match);
+      if (referee && asReferee) await this.assertEligible(referee, match);
+
+      const started = await this.matches.findOneAndUpdate(
+        { _id: match._id, status: MATCH_STATUS.SCHEDULED },
+        { status: MATCH_STATUS.LIVE, startedAt: new Date() },
+      );
+      if (started) {
+        // The first match of the tournament makes it LIVE (one caller wins).
+        await this.state.transition(t._id, S.SCHEDULED, S.LIVE).catch(() => null);
+        const teams = await this.teamNames(started);
+        await this.events.emit({
+          type: 'match_started',
+          matchId: started._id.toString(),
+          tournamentId: t._id.toString(),
+          label: started.label,
+          teamOne: teams.one,
+          teamTwo: teams.two,
+          referee: started.referee ? started.referee.toString() : null,
+          startedAt: started.startedAt,
+        });
+        await this.state.publish(t._id, 'match.updated');
+      }
+    }
+    return this.detail(match._id as Types.ObjectId);
+  }
+
+  async goal(matchId: string, userId: string, data: { team: TeamSide; playerId?: string; assistedBy?: string; eventId: string; expectedScoreVersion: number }) {
+    const { match, referee } = await this.officiate(matchId, userId);
+    // A retry of a goal that already landed is fine even after full time.
+    if (this.hasEvent(match, data.eventId)) return this.detail(match._id as Types.ObjectId);
+    this.assertLive(match);
+    if (data.playerId) {
+      const players = await this.playersOf(match);
+      if (!players[data.team].has(data.playerId)) throw bad(`That player isn't on ${data.team}`);
+      if (data.assistedBy && (data.assistedBy === data.playerId || !players[data.team].has(data.assistedBy))) {
+        throw bad('The assist must come from a teammate of the scorer');
+      }
+    } else if (data.assistedBy) {
+      throw bad('An assist needs a scorer');
+    }
+    this.assertScoreVersion(match, data.expectedScoreVersion);
+
+    const field = data.team === 'teamOne' ? 'teamOneScore' : 'teamTwoScore';
+    const scorer = data.playerId ? oid(data.playerId) : undefined;
+    const assistedBy = data.assistedBy ? oid(data.assistedBy) : undefined;
+    const updated = await this.matches.findOneAndUpdate(
+      { _id: match._id, status: MATCH_STATUS.LIVE, scoreVersion: match.scoreVersion ?? 0, 'events.eventId': { $ne: data.eventId } },
+      {
+        $inc: { [field]: 1, scoreVersion: 1 },
+        $push: {
+          events: this.event(data.eventId, MATCH_EVENT_TYPE.GOAL, data.team, userId, referee, { scorer, assistedBy }),
+          ...(scorer && {
+            goalScorers: {
+              player: scorer,
+              team: data.team,
+              ...(assistedBy && { assistedBy }),
+              eventId: data.eventId,
+              ...(referee && { recordedBy: referee._id }),
+              recordedAt: new Date(),
+            },
+          }),
+        },
+      },
+    );
+    return this.afterScoreChange(match, data.eventId, updated, scorer ? { player: data.playerId!, team: data.team } : undefined);
+  }
+
+  // Undo the latest goal for `team`, and its scorer.
+  async undo(matchId: string, userId: string, team: TeamSide, change: { eventId: string; expectedScoreVersion: number }) {
+    const { match, referee } = await this.officiate(matchId, userId);
+    if (this.hasEvent(match, change.eventId)) return this.detail(match._id as Types.ObjectId);
+    this.assertLive(match);
+    this.assertScoreVersion(match, change.expectedScoreVersion);
+    const field = team === 'teamOne' ? 'teamOneScore' : 'teamTwoScore';
+    if (!match[field]) throw bad('There is no goal to undo for that team');
+
+    const events = match.events ?? [];
+    const undone = new Set(events.filter((e) => e.type === MATCH_EVENT_TYPE.UNDO).map((e) => e.undoes));
+    const target = [...events].reverse().find((e) => e.type === MATCH_EVENT_TYPE.GOAL && e.team === team && !undone.has(e.eventId));
+    const updated = await this.matches.findOneAndUpdate(
+      { _id: match._id, status: MATCH_STATUS.LIVE, scoreVersion: match.scoreVersion ?? 0, 'events.eventId': { $ne: change.eventId }, [field]: { $gt: 0 } },
+      {
+        $inc: { [field]: -1, scoreVersion: 1 },
+        $push: { events: this.event(change.eventId, MATCH_EVENT_TYPE.UNDO, team, userId, referee, { undoes: target?.eventId ?? null }) },
+        ...(target && { $pull: { goalScorers: { eventId: target.eventId } } }),
+      },
+    );
+    return this.afterScoreChange(match, change.eventId, updated);
+  }
+
+  // Full time. Knockout draw → penaltyWinner; group/league draw stands.
+  async end(matchId: string, userId: string, expectedScoreVersion: number, penaltyWinner?: TeamSide) {
+    const { match, t, referee, asReferee } = await this.officiate(matchId, userId);
+    if (match.status === MATCH_STATUS.FINISHED) return this.alreadyEnded(match, expectedScoreVersion);
+    this.assertLive(match);
+    this.assertScoreVersion(match, expectedScoreVersion);
+
+    const result = outcome(match.stage, match.teamOneScore, match.teamTwoScore, penaltyWinner);
+    const endedAt = new Date();
+    // As sessions: a referee on their own phone (or the organiser) is final;
+    // a guest on a captain's phone needs the other side to confirm.
+    const resultStatus = asReferee && referee?.mode === REFEREE_MODE.CAPTAIN_DEVICE && !referee.deviceOwner?.equals(t.organizer)
+      ? MATCH_RESULT_STATUS.PENDING_CONFIRMATION
+      : MATCH_RESULT_STATUS.CONFIRMED;
+    const finished = await this.matches.findOneAndUpdate(
+      { _id: match._id, status: MATCH_STATUS.LIVE, scoreVersion: match.scoreVersion ?? 0, referee: match.referee ?? null },
+      {
+        status: MATCH_STATUS.FINISHED,
+        endedAt,
+        winner: result.winnerSide ? match[result.winnerSide] : null,
+        decidedBy: result.decidedBy,
+        ...(result.penaltyWinner && { penaltyWinner: result.penaltyWinner }),
+        resultStatus,
+        reviewUntil: new Date(endedAt.getTime() + REVIEW_WINDOW_MS),
+      },
+    );
+    if (!finished) {
+      const now = await this.matches.findOne({ _id: match._id });
+      if (now?.status === MATCH_STATUS.FINISHED) return this.alreadyEnded(now, expectedScoreVersion);
+      throw new CustomHttpException('The score or referee changed while ending — refresh and try again', HttpStatus.CONFLICT);
+    }
+
+    const teams = await this.teamNames(finished);
+    await this.events.emit({
+      type: 'match_finished',
+      matchId: finished._id.toString(),
+      tournamentId: t._id.toString(),
+      label: finished.label,
+      teamOne: teams.one,
+      teamTwo: teams.two,
+      teamOneScore: finished.teamOneScore,
+      teamTwoScore: finished.teamTwoScore,
+      scoreVersion: finished.scoreVersion ?? 0,
+      winner: finished.winner ? finished.winner.toString() : null,
+      decidedBy: finished.decidedBy!,
+      ...(finished.penaltyWinner && { penaltyWinner: finished.penaltyWinner }),
+      resultStatus: finished.resultStatus!,
+    });
+    await this.results.afterResult(finished).catch((error: Error) => this.logger.error(`After full time of ${finished._id} failed: ${error.message}`));
+    return this.detail(finished._id as Types.ObjectId);
+  }
+
+  // ─── Rules ───────────────────────────────────────────────────────────────
+  private async officiate(matchId: string, userId: string): Promise<Officiating> {
+    const match = await this.matches.findOne({ _id: oid(matchId) });
+    if (!match) throw new CustomHttpException('Match not found', HttpStatus.NOT_FOUND);
+    const t = await this.tournaments.findRaw().findById(match.tournament).lean<Tournament>().exec();
+    if (!t) throw new CustomHttpException('Tournament not found', HttpStatus.NOT_FOUND);
+    const user = oid(userId);
+    const referee = match.referee ? ((await this.referees.findOne({ _id: match.referee })) as TournamentReferee | null) : null;
+    if (referee && referee.status === REFEREE_STATUS.ACCEPTED && actsAs(referee).equals(user)) return { match, t, referee, asReferee: true };
+    // The organiser can take over (no-show referee), unless they're playing.
+    if (t.organizer.equals(user)) {
+      if (await this.teams.findActiveForPlayer(t._id, user)) throw bad("You're playing in this tournament, so you can't record its matches");
+      return { match, t, referee, asReferee: false };
+    }
+    throw new CustomHttpException("Only this match's referee (or the organiser) can record it", HttpStatus.FORBIDDEN);
+  }
+
+  // At kick-off (as the session assertEligible): the referee isn't playing in
+  // this match and isn't on another live match.
+  private async assertEligible(referee: TournamentReferee, match: TournamentMatch) {
+    if (referee.user) {
+      const players = await this.playersOf(match);
+      const id = referee.user.toString();
+      if (players.teamOne.has(id) || players.teamTwo.has(id)) throw bad("A player in this match can't referee it");
+    }
+    if (await this.matches.refereeIsLiveElsewhere(referee._id as Types.ObjectId, match._id as Types.ObjectId)) {
+      throw new CustomHttpException('This referee is on another match that is still live', HttpStatus.CONFLICT);
+    }
+  }
+
+  // A knockout match waits while a result feeding it is disputed.
+  private async assertFeedersSettled(match: TournamentMatch) {
+    const feederIds = [match.teamOneFrom?.match, match.teamTwoFrom?.match].filter((x): x is Types.ObjectId => !!x);
+    if (!feederIds.length) return;
+    const disputed = (await this.matches.findByIds(feederIds)).find((f) => f.resultStatus === MATCH_RESULT_STATUS.DISPUTED);
+    if (disputed) throw new CustomHttpException(`${disputed.label} is disputed — this match waits until the organiser settles it`, HttpStatus.CONFLICT, { code: 'FEEDER_DISPUTED' });
+  }
+
+  private assertLive(match: TournamentMatch) {
+    if (match.status === MATCH_STATUS.SCHEDULED) throw bad("This match hasn't started");
+    if (match.status === MATCH_STATUS.FINISHED) throw bad('Match has already finished');
+  }
+
+  private assertScoreVersion(match: TournamentMatch, expected: number) {
+    if ((match.scoreVersion ?? 0) !== expected) throw this.staleScore(match);
+  }
+
+  private staleScore(match: TournamentMatch) {
+    return new CustomHttpException('The score changed since your screen loaded — showing the latest score', HttpStatus.CONFLICT, {
+      scoreVersion: match.scoreVersion ?? 0,
+      teamOneScore: match.teamOneScore,
+      teamTwoScore: match.teamTwoScore,
+    });
+  }
+
+  private async alreadyEnded(match: TournamentMatch, expectedScoreVersion: number) {
+    if ((match.scoreVersion ?? 0) !== expectedScoreVersion) throw this.staleScore(match);
+    return this.detail(match._id as Types.ObjectId);
+  }
+
+  private hasEvent(match: TournamentMatch | null, eventId: string): boolean {
+    return (match?.events ?? []).some((e) => e.eventId === eventId);
+  }
+
+  // The conditional update matched nothing: work out why, from fresh state.
+  private async afterScoreChange(match: TournamentMatch, eventId: string, updated: TournamentMatch | null, latestScorer?: { player: string; team: TeamSide }) {
+    if (!updated) {
+      const now = await this.matches.findOne({ _id: match._id });
+      if (this.hasEvent(now, eventId)) return this.detail(match._id as Types.ObjectId); // a racing retry landed first
+      this.assertLive(now);
+      throw this.staleScore(now);
+    }
+    const teams = await this.teamNames(updated);
+    await this.events.emit({
+      type: 'score',
+      matchId: updated._id.toString(),
+      tournamentId: updated.tournament.toString(),
+      teamOne: teams.one,
+      teamTwo: teams.two,
+      teamOneScore: updated.teamOneScore,
+      teamTwoScore: updated.teamTwoScore,
+      scoreVersion: updated.scoreVersion ?? 0,
+      ...(latestScorer && { latestScorer }),
+    });
+    await this.state.publish(updated.tournament, 'match.updated');
+    return this.detail(updated._id as Types.ObjectId);
+  }
+
+  private event(eventId: string, type: MATCH_EVENT_TYPE, team: TeamSide, userId: string, referee: TournamentReferee | null, extra: Record<string, unknown> = {}) {
+    const clean = Object.fromEntries(Object.entries(extra).filter(([, v]) => v !== undefined));
+    return { eventId, type, team, ...clean, recordedByUser: oid(userId), referee: referee?._id ?? null, at: new Date() };
+  }
+
+  private async playersOf(match: TournamentMatch): Promise<Record<TeamSide, Set<string>>> {
+    const [one, two] = await Promise.all([
+      match.teamOne ? this.teams.findById(match.teamOne) : null,
+      match.teamTwo ? this.teams.findById(match.teamTwo) : null,
+    ]);
+    const ids = (team: Team | null) => new Set((team?.players ?? []).map(String));
+    return { teamOne: ids(one), teamTwo: ids(two) };
+  }
+
+  private async teamNames(match: TournamentMatch) {
+    const [one, two] = await Promise.all([
+      match.teamOne ? this.teams.findById(match.teamOne) : null,
+      match.teamTwo ? this.teams.findById(match.teamTwo) : null,
+    ]);
+    return {
+      one: { id: String(match.teamOne ?? ''), name: one?.name ?? '' },
+      two: { id: String(match.teamTwo ?? ''), name: two?.name ?? '' },
+    };
+  }
+
+  detail(matchId: Types.ObjectId) {
+    return this.matches.detail(matchId);
+  }
+}
