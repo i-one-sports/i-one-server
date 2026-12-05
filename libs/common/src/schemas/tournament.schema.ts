@@ -201,6 +201,11 @@ export class Tournament extends AbstractDocument {
   @Prop({ type: Date })
   fundsReleasedAt?: Date;
 
+  // When fixtures were last generated (regenerated freely until the schedule
+  // is published, i.e. the tournament moves to SCHEDULED).
+  @Prop({ type: Date })
+  fixturesGeneratedAt?: Date;
+
   @Prop({ type: String, trim: true })
   cancelledReason?: string;
 

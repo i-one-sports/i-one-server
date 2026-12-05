@@ -19,6 +19,7 @@ import { NOTIFICATION_TYPE } from 'src/notifications/notification.types';
 import { TournamentAnnouncer, whenLabel } from './tournament-announcer';
 import { TournamentEntriesService } from './tournament-entries.service';
 import { TeamRepository } from './teams.repository';
+import { TournamentMatchRepository } from './fixtures/tournament-match.repository';
 import { DayInput, DayWindow } from './schedule/days';
 import { estimate } from './schedule/estimate';
 import {
@@ -29,7 +30,7 @@ import {
   UpdateTournamentDto,
 } from './dto/tournament.dto';
 import { SetupInput, setupProblem, timingProblem, windowsOrProblem } from './tournament-setup';
-import { TournamentSnapshot, toTournamentSnapshot } from './tournament-snapshot';
+import { fixturesPublished, TournamentSnapshot, toTournamentSnapshot } from './tournament-snapshot';
 import { TournamentStateService } from './tournament-state.service';
 import { HOLDING_STATUSES, TournamentRepository } from './tournaments.repository';
 
@@ -70,6 +71,7 @@ export class TournamentsService {
     private readonly announcer: TournamentAnnouncer,
     private readonly entries: TournamentEntriesService,
     private readonly teams: TeamRepository,
+    private readonly matches: TournamentMatchRepository,
     @InjectConnection() private readonly connection: Connection,
   ) {}
 
@@ -386,7 +388,11 @@ export class TournamentsService {
       throw new CustomHttpException('Tournament not found', HttpStatus.NOT_FOUND);
     }
     return {
-      ...toTournamentSnapshot({ ...tournament, organizer: tournament.organizer?._id } as Tournament, await this.teams.findActive(tournament._id)),
+      ...toTournamentSnapshot(
+        { ...tournament, organizer: tournament.organizer?._id } as Tournament,
+        await this.teams.findActive(tournament._id),
+        await this.publishedMatches(tournament._id, tournament.status),
+      ),
       organizer: tournament.organizer,
       isOrganiser: !!viewerId && organiserId === viewerId,
     };
@@ -396,7 +402,7 @@ export class TournamentsService {
   async publicSnapshot(id: string): Promise<TournamentSnapshot> {
     const tournament = await this.tournaments.findRaw().findById(oid(id)).lean<Tournament>().exec();
     if (!tournament || !this.canSee(tournament)) throw new CustomHttpException('Tournament not found', HttpStatus.NOT_FOUND);
-    return toTournamentSnapshot(tournament, await this.teams.findActive(tournament._id));
+    return toTournamentSnapshot(tournament, await this.teams.findActive(tournament._id), await this.publishedMatches(tournament._id, tournament.status));
   }
 
   // Who may open the live stream: anyone who may see the tournament.
@@ -408,6 +414,11 @@ export class TournamentsService {
   }
 
   // ─── Helpers ─────────────────────────────────────────────────────────────
+  // Fixtures are part of the snapshot once published.
+  private async publishedMatches(id: Types.ObjectId, status: TournamentStatus) {
+    return fixturesPublished(status) ? this.matches.forTournament(id) : undefined;
+  }
+
   private canSee(t: Pick<Tournament, 'status' | 'pitches'>, viewerId?: string, organiserId?: string): boolean {
     if (viewerId && organiserId === viewerId) return true;
     if (t.status === S.DRAFT) return false;

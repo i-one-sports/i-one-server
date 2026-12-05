@@ -2329,7 +2329,7 @@ any state before LIVE ──organiser cancels──▶ CANCELLED
 - A submit where every pitch is the organiser's own goes straight to `OPEN` (nothing to approve).
 - From submit until the tournament ends, its pitches are **held** for every tournament day: sessions can't be booked into those windows (`409`) and vice versa. A `DRAFT` or `CANCELLED` tournament holds nothing.
 - Entries close at `entry.closesAt` (or earlier with `POST /tournaments/:id/close-entries` once every spot has a ready team). Teams that aren't ready are dropped and refunded. Every spot ready → `TEAMS_LOCKED`; fewer → `AWAITING_DECISION`: the organiser has 24 h to extend (`POST /tournaments/:id/extend`, back to `OPEN`) or cancel; no answer → cancelled and refunded automatically.
-- `SCHEDULED`, `LIVE` and `COMPLETED` are reached in later releases.
+- `TEAMS_LOCKED` → `SCHEDULED`: the organiser generates the fixtures and publishes the schedule once every pitch has a referee (see [Fixtures and referees](#fixtures-and-referees)). `LIVE` and `COMPLETED` are reached in the next release (live results).
 - Who can see it: a `DRAFT` only its organiser; `PENDING_PITCH_APPROVAL` the organiser and the owners asked; everything else everyone, guests included.
 
 ### Formats
@@ -2397,6 +2397,7 @@ any state before LIVE ──organiser cancels──▶ CANCELLED
 - Signed-in `GET /tournaments/:id` adds `organizer` (public fields, `null` if their account was deleted) and `isOrganiser`.
 - `teams`: the teams still in, in registration order — names, player counts and how much of the fee is paid, no people. On `GET /tournaments/:id` and every stream event; **not** on lists (`GET /tournaments`, `/mine`).
 - `fundsReleased`: the organiser confirmed teams and the entry money was released to them.
+- `fixturesPublished`: the schedule is out (`SCHEDULED` or later). Then `fixtures` (on the detail page and every stream event) lists every match in play order, in the fixture shape below — no people.
 
 ---
 
@@ -2534,6 +2535,7 @@ Guest-readable; same visibility as `GET /tournaments/:id`. It sends `{"type":"co
 | `pool.updated` | a payment toward a team's fee (or a card checkout expired) |
 | `team.confirmed` | a team became ready (fee paid, enough players) |
 | `details.updated` | also: the organiser confirmed teams (`fundsReleased` flips) |
+| `fixtures.published` | the schedule was published (status `SCHEDULED`, `fixtures` filled in) |
 | `fixtures.published`, `match.updated`, `standings.updated`, `bracket.updated`, `schedule.shifted`, `awards.updated` | later releases |
 
 - Every event carries the **whole** snapshot. Replace what's on screen; never merge.
@@ -2626,6 +2628,73 @@ Organiser, `AWAITING_DECISION` only. `{ "closesAt": "2026-11-20T09:00:00.000Z" }
 
 #### POST /tournaments/:id/teams/confirm
 Organiser, `TEAMS_LOCKED`, once. Releases the held entry money to them → **`201`** `{ "released": 4800000 }`. Their wallet: `heldBalance` → `balance`, and it becomes `withdrawable`. `409` if already confirmed.
+
+---
+
+### Fixtures and referees
+
+Once teams are confirmed (`TEAMS_LOCKED`, `fundsReleased: true`) the organiser **generates the fixtures**: teams are seeded by their players' **average rating** (a player with no rating yet counts as 5.0; ties → registered first), drawn for the format, and put on the pitches and days. They can be generated again until the schedule is **published**, which needs an accepted referee on every pitch that has matches; publishing moves the tournament to `SCHEDULED` and tells every player their first match (`TOURNAMENT_SCHEDULE` notification).
+
+**How matches are drawn**
+- **Knockout:** standard bracket — 8 teams: 1v8, 4v5, 2v7, 3v6 (seeds 1 and 2 can only meet in the final). Not a power of 2 → the top seeds get byes and start in round 2 (no bye matches). Optional third-place match between the losing semi-finalists.
+- **League:** everyone plays everyone once (an odd count gives one team a rest each matchday).
+- **Groups → knockout:** groups filled in a snake (seeds 1..g into A..g, then back), round robin in each group; the knockout crosses groups (A1 v B2, B1 v A2; with 4 groups A1 v D2, B1 v C2 …).
+
+**How matches are timed:** each day is cut into slots of match length + changeover (30 + 10 → 14:00, 14:40, 15:20, 16:00 …), one per pitch. A match is never before the matches feeding it (a semi-final after both its quarter-finals; a knockout after all of its groups' matches) and, where the day allows, no team plays two slots in a row. Example — 8 teams, 2 pitches, 14:00–17:00: quarter-finals 14:00 and 14:40, semi-finals 15:20, final 16:00.
+
+**Fixture** (in `fixtures`, `GET …/fixtures`, `GET …/bracket`):
+```json
+{
+  "_id": "…", "stage": "QF", "round": 1, "order": 1, "label": "Quarter-final 1 · 1 v 8", "groupKey": null,
+  "teamOne": { "_id": "…", "name": "Lions", "seed": 1 }, "teamTwo": { "_id": "…", "name": "Hawks", "seed": 8 },
+  "teamOneFrom": null, "teamTwoFrom": null,
+  "pitch": { "bookingId": "…", "name": "Lakowe Turf" },
+  "slotStart": "2026-12-12T13:00:00.000Z", "slotEnd": "2026-12-12T13:30:00.000Z",
+  "status": "SCHEDULED", "score": { "teamOne": 0, "teamTwo": 0 }, "winner": null, "hasReferee": true
+}
+```
+`stage`: `GROUP`, `LEAGUE`, `R32`, `R16`, `QF`, `SF`, `THIRD`, `FINAL`. A side not known yet is `null` with `…From` saying where it comes from: `{ "matchId", "result": "WINNER" | "LOSER" }` or `{ "groupKey": "A", "place": 1 }`.
+
+#### POST /tournaments/:id/fixtures/generate
+Organiser, `TEAMS_LOCKED`. → **`201`** `{ "seeds": [{ "teamId", "name", "seed", "avgRating" }], "fixtures": [fixture] }`. Again = replaced. `400 TEAMS_NOT_CONFIRMED` (confirm teams first) · `409 SCHEDULE_DOES_NOT_FIT` (add a pitch, a day or more time).
+
+#### POST /tournaments/:id/schedule/publish
+Organiser. → **`201`** `{ "status": "SCHEDULED", "fixtures": [fixture] }`. Each match gets its pitch's first accepted referee. `400 NO_FIXTURES` · `400 REFEREES_MISSING { pitches: [bookingId] }`.
+
+#### GET /tournaments/:id/fixtures
+Guest-readable. `{ "published": true, "fixtures": [fixture] }`. Before publishing, everyone but the organiser gets `{ "published": false, "fixtures": [] }`; the organiser sees the draft.
+
+#### GET /tournaments/:id/bracket
+Guest-readable. Knockout matches by round: `{ "published", "rounds": [{ "round": 1, "stage": "QF", "matches": [fixture] }] }`.
+
+#### GET /tournament-matches/:matchId
+Guest-readable once published. One fixture; signed-in viewers also get `referee: { _id, mode, user, guestName }`.
+
+**Referees — as for sessions.** Each pitch has its referees; a pitch's referee covers its matches. Two ways, the same as session referees:
+- **On their own phone:** the organiser invites an i-One user → push `REFEREE_INVITE` (`payload.tournamentId`, `refereeId`) → they accept or decline.
+- **On someone's phone (`CAPTAIN_DEVICE`):** the **organiser or a captain** adds a guest by name and phone; accepted at once, and the guest records on that phone. A phone number that belongs to an i-One account links to it. The number is never returned and is deleted 30 days after the tournament ends.
+- Nobody playing in the tournament can referee it. Several referees per pitch are fine (backups).
+
+#### POST /tournaments/:id/referees/invite
+Organiser. `{ "bookingId": "…", "userId": "…" }` → **`201`** referee entry (`mode: "OWN_PHONE"`, `status: "INVITED"`). `400` a player in the tournament / already on the list.
+
+#### POST /tournaments/:id/referees/device
+Organiser or a captain. `{ "bookingId": "…", "guestName": "Musa", "guestPhone": "+234 803 999 1234" }` → **`201`** entry (`mode: "CAPTAIN_DEVICE"`, `status: "ACCEPTED"`, `deviceOwner`). `403` anyone else.
+
+#### POST /tournament-referees/:refereeId/accept · /decline
+The invited user. `409` if already answered.
+
+#### GET /tournaments/:id/referees
+The organiser, captains and referees. Entries: `{ _id, bookingId, pitchName, mode, status, user, guestName, deviceOwner, respondedAt }` (`user`/`deviceOwner` with public fields).
+
+#### DELETE /tournaments/:id/referees/:refereeId
+Organiser, until the schedule is published (afterwards swap the match's referee).
+
+#### PUT /tournament-matches/:matchId/referee · DELETE …/referee
+`{ "refereeId": "…" }` — as `PUT /matches/:matchId/referee` for sessions: the organiser or the match's current referee swaps in another accepted referee of the same pitch (or removes it). Each change is kept in the match's referee history.
+
+#### GET /tournament-referees/mine
+Everything you referee (own phone, or guests on your phone), with the tournament's name and status.
 
 ---
 

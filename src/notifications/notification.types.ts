@@ -38,6 +38,8 @@ export enum NOTIFICATION_TYPE {
   // Team entries and money: team ready / removed and refunded, entries
   // closed, money released to the organiser, cancelled with refunds (players).
   TOURNAMENT_ENTRY_UPDATE = 'TOURNAMENT_ENTRY_UPDATE',
+  // The schedule is out: a player's first match (team, opponent, time, pitch).
+  TOURNAMENT_SCHEDULE = 'TOURNAMENT_SCHEDULE',
   // future types added here as new notifications are built
 }
 

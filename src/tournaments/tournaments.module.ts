@@ -1,4 +1,19 @@
-import { Location, LocationSchema, Session, SessionSchema, Team, TeamSchema, Tournament, TournamentSchema, User, UserSchema } from '@app/common';
+import {
+  Location,
+  LocationSchema,
+  Session,
+  SessionSchema,
+  Team,
+  TeamSchema,
+  Tournament,
+  TournamentMatch,
+  TournamentMatchSchema,
+  TournamentReferee,
+  TournamentRefereeSchema,
+  TournamentSchema,
+  User,
+  UserSchema,
+} from '@app/common';
 import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import { LocationRepository } from 'src/locations/locations.repository';
@@ -7,6 +22,12 @@ import { UserRepository } from 'src/users/users.repository';
 import { NotificationsModule } from 'src/notifications/notifications.module';
 import { BillingModule } from 'src/billing/billing.module';
 import { SettingsModule } from 'src/settings/settings.module';
+import { StatsModule } from 'src/stats/stats.module';
+import { TournamentMatchRepository } from './fixtures/tournament-match.repository';
+import { FixturesService } from './fixtures/fixtures.service';
+import { TournamentFixturesController, TournamentMatchesController, TournamentRefereeInvitesController } from './fixtures/fixtures.controller';
+import { TournamentRefereeRepository } from './referees/tournament-referee.repository';
+import { TournamentRefereesService } from './referees/tournament-referees.service';
 import { TeamRepository } from './teams.repository';
 import { TournamentRepository } from './tournaments.repository';
 import { TournamentsService } from './tournaments.service';
@@ -26,15 +47,25 @@ import { TournamentEntryJobsService } from './tournament-entry-jobs.service';
     NotificationsModule,
     BillingModule,
     SettingsModule,
+    StatsModule,
     MongooseModule.forFeature([
       { name: Tournament.name, schema: TournamentSchema },
       { name: Team.name, schema: TeamSchema },
+      { name: TournamentMatch.name, schema: TournamentMatchSchema },
+      { name: TournamentReferee.name, schema: TournamentRefereeSchema },
       { name: Location.name, schema: LocationSchema },
       { name: Session.name, schema: SessionSchema },
       { name: User.name, schema: UserSchema },
     ]),
   ],
-  controllers: [TournamentsController, PitchOwnerBookingsController, TeamsController],
+  controllers: [
+    TournamentsController,
+    PitchOwnerBookingsController,
+    TeamsController,
+    TournamentFixturesController,
+    TournamentRefereeInvitesController,
+    TournamentMatchesController,
+  ],
   providers: [
     TournamentRepository,
     TeamRepository,
@@ -49,6 +80,10 @@ import { TournamentEntryJobsService } from './tournament-entry-jobs.service';
     TournamentEntriesService,
     TournamentTeamsService,
     TournamentEntryJobsService,
+    TournamentMatchRepository,
+    TournamentRefereeRepository,
+    TournamentRefereesService,
+    FixturesService,
   ],
   exports: [TournamentsService, TournamentStateService],
 })
