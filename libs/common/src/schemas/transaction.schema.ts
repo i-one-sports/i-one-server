@@ -130,6 +130,12 @@ export class Transaction extends AbstractDocument {
   @Prop({ type: String, required: false })
   provider?: string;
 
+  // How the payer paid inside the provider, from its confirmation: 'card',
+  // 'bank_transfer', 'ussd', 'bank'… (Paystack's `channel`). Absent for
+  // wallet payments and payments made before this was recorded.
+  @Prop({ type: String, required: false })
+  channel?: string;
+
   // Every call made to the provider for this payment, oldest first, capped at
   // 20. Sanitised: no card tokens, signatures or contact details.
   @Prop({ type: [Object], default: undefined })

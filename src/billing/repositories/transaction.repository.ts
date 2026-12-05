@@ -41,6 +41,13 @@ export class TransactionRepository extends AbstractRepository<Transaction> {
     return this.model.findOne({ reference, paymentType: { $exists: true } }).lean<Transaction>().exec();
   }
 
+  // How the payer paid inside the provider (card, bank_transfer…), on a
+  // payment that was refused and sent back (a credited one gets it when posted).
+  async recordChannel(transactionId: Types.ObjectId, channel: string | undefined): Promise<void> {
+    if (!channel) return;
+    await this.model.updateOne({ _id: transactionId }, { $set: { channel } }).exec();
+  }
+
   // PENDING → FAILED with the reason (no money moved). False if it wasn't pending.
   async failPending(transactionId: Types.ObjectId, reason: string): Promise<boolean> {
     const res = await this.model

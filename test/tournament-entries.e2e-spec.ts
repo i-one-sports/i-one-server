@@ -3,6 +3,7 @@ import { Types } from 'mongoose';
 import { LOCATION_TIER, PLAYER_POSITION } from '@app/common';
 import { lagosDateKey, lagosMidnight } from '@app/common/utils/lagos-time';
 import { TournamentEntriesService } from '../src/tournaments/tournament-entries.service';
+import { PaymentOrchestrator } from '../src/billing/payments/payment.orchestrator';
 import { authCookie, createE2eTestApp, E2eTestApp, mockPaystackService } from './helpers/e2e-app';
 
 // Tournament team entries over real HTTP, on the test Mongo (replica set —
@@ -287,7 +288,7 @@ describe('tournament entries (e2e)', () => {
     const abandoned = (await pay(t, hawks._id, lara, 'PROVIDER').expect(201)).body;
     expect((await teamDoc(hawks._id))?.pool.reserved).toBe(SHARE);
     mockPaystackService.verifyTransaction.mockResolvedValueOnce({ status: 'abandoned', amount: 0 });
-    await entries.expireCheckouts(new Date(Date.now() + 16 * 60_000));
+    await ctx.app.get(PaymentOrchestrator).expireStale(new Date(Date.now() + 16 * 60_000));
     expect((await teamDoc(hawks._id))?.pool.reserved).toBe(0);
     expect(await tx(abandoned.reference)).toMatchObject({ status: 'FAILED' });
     // …then pays the old checkout anyway → refunded in full, never credited.

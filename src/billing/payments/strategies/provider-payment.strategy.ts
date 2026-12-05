@@ -80,7 +80,7 @@ export class ProviderPaymentStrategy implements BillPaymentStrategy {
     }
   }
 
-  async confirm(payment: Transaction, received: { fees?: number }): Promise<Types.ObjectId[]> {
+  async confirm(payment: Transaction, received: { fees?: number; channel?: string }): Promise<Types.ObjectId[]> {
     // Completes the PENDING row in place; a second run finds it done.
     const [credit] = await this.posting.post([
       {
@@ -94,7 +94,7 @@ export class ProviderPaymentStrategy implements BillPaymentStrategy {
         description: payment.description,
         metadata: payment.metadata,
         initiatedBy: payment.initiatedBy,
-        payment: { paymentType: payment.paymentType as PaymentType, method: this.method, provider: payment.provider },
+        payment: { paymentType: payment.paymentType as PaymentType, method: this.method, provider: payment.provider, channel: received.channel },
         completes: payment._id as Types.ObjectId,
       },
     ]);
