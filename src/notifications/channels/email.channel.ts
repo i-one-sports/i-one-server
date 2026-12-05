@@ -25,6 +25,7 @@ const BATCH_TEMPLATE_BY_TYPE: Partial<Record<NOTIFICATION_TYPE, string>> = {
   [NOTIFICATION_TYPE.TOURNAMENT_OPEN]: 'tournament-open',
   [NOTIFICATION_TYPE.TOURNAMENT_CANCELLED]: 'tournament-cancelled',
   [NOTIFICATION_TYPE.TOURNAMENT_ENTRY_UPDATE]: 'tournament-update',
+  [NOTIFICATION_TYPE.TOURNAMENT_SCHEDULE]: 'tournament-update',
 };
 
 @Injectable()

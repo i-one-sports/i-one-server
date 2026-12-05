@@ -4,6 +4,8 @@ import { ClientSession, FilterQuery, Types, UpdateQuery } from 'mongoose';
 import { TournamentRepository } from './tournaments.repository';
 import { TournamentEventService } from './tournament-event.service';
 import { TeamRepository } from './teams.repository';
+import { TournamentMatchRepository } from './fixtures/tournament-match.repository';
+import { fixturesPublished } from './tournament-snapshot';
 import { toTournamentSnapshot } from './tournament-snapshot';
 
 const S = TournamentStatus;
@@ -45,6 +47,7 @@ export class TournamentStateService {
     private readonly tournaments: TournamentRepository,
     private readonly events: TournamentEventService,
     private readonly teams: TeamRepository,
+    private readonly matches: TournamentMatchRepository,
   ) {}
 
   // Moves the tournament from one of `from` to `to` in one atomic update:
@@ -103,7 +106,11 @@ export class TournamentStateService {
         tournamentId: doc._id.toString(),
         event,
         status: doc.status,
-        snapshot: toTournamentSnapshot(doc, await this.teams.findActive(doc._id)),
+        snapshot: toTournamentSnapshot(
+          doc,
+          await this.teams.findActive(doc._id),
+          fixturesPublished(doc.status) ? await this.matches.forTournament(doc._id) : undefined,
+        ),
         at: new Date().toISOString(),
       });
     } catch (error) {

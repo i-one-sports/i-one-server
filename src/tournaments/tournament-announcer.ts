@@ -21,6 +21,9 @@ export interface Announcement {
 const dayLabel = new Intl.DateTimeFormat('en-GB', { timeZone: 'Africa/Lagos', weekday: 'short', day: 'numeric', month: 'short' });
 export const formatNaira = (kobo: number) => `₦${(kobo / 100).toLocaleString('en-NG', { maximumFractionDigits: 2 })}`;
 
+// "Sat 21 Nov, 2:00 PM" in Lagos time (one match slot).
+export const slotLabel = (at: Date) => `${dayLabel.format(at)}, ${lagosTimeLabel(at)}`;
+
 // "Sat 21 Nov, 2:00 PM – 5:00 PM (+1 more day)" in Lagos time.
 export function whenLabel(t: Pick<Tournament, 'days'>): string {
   const first = t.days[0];

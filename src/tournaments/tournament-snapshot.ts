@@ -2,6 +2,7 @@ import {
   PITCH_CITY,
   Team,
   Tournament,
+  TournamentMatch,
   TournamentFeeMode,
   TournamentFormat,
   TournamentPitchStatus,
@@ -9,6 +10,7 @@ import {
   TournamentStatus,
   TournamentTeamStatus,
 } from '@app/common';
+import { FixtureView, toFixtureView } from './fixtures/fixture-view';
 
 // A registered team as anyone may see it: no people, just the name, how
 // many players it has and how much of its entry fee is paid (kobo).
@@ -74,11 +76,19 @@ export interface TournamentSnapshot {
   // Teams still in the tournament, in registration order. Present on the
   // detail page and every live event; left out of lists.
   teams?: TeamSummary[];
+  // true once the organiser published the schedule (SCHEDULED or later).
+  fixturesPublished: boolean;
+  // The published fixtures in play order (detail + live events only).
+  fixtures?: FixtureView[];
 }
 
 const iso = (d: Date | string) => new Date(d).toISOString();
 
-export function toTournamentSnapshot(t: Tournament, teams?: Team[]): TournamentSnapshot {
+const PUBLISHED = [TournamentStatus.SCHEDULED, TournamentStatus.LIVE, TournamentStatus.COMPLETED];
+export const fixturesPublished = (status: TournamentStatus) => PUBLISHED.includes(status);
+
+export function toTournamentSnapshot(t: Tournament, teams?: Team[], matches?: TournamentMatch[]): TournamentSnapshot {
+  const published = fixturesPublished(t.status);
   const pitches = (t.pitches ?? []).map((p) => ({
     bookingId: p._id.toString(),
     locationId: p.location.toString(),
@@ -127,5 +137,9 @@ export function toTournamentSnapshot(t: Tournament, teams?: Team[]): TournamentS
     cancelledReason: t.cancelledReason ?? null,
     fundsReleased: !!t.fundsReleasedAt,
     ...(teams && { teams: teams.map(toTeamSummary) }),
+    fixturesPublished: published,
+    ...(published && matches && teams && {
+      fixtures: matches.map((m) => toFixtureView(m, new Map(teams.map((team) => [team._id.toString(), team])), t)),
+    }),
   };
 }
