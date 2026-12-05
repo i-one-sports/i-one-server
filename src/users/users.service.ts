@@ -38,7 +38,10 @@ import { LocationRepository } from 'src/locations/locations.repository';
 import { BankAccountRepository } from 'src/billing/repositories/bank-account.repository';
 import { PaystackService } from '@app/common/providers/paystack.service';
 import { NotificationService } from 'src/notifications/notification.service';
-import { NOTIFICATION_CHANNEL, NOTIFICATION_TYPE } from 'src/notifications/notification.types';
+import {
+  NOTIFICATION_CHANNEL,
+  NOTIFICATION_TYPE,
+} from 'src/notifications/notification.types';
 
 @Injectable()
 export class UsersService {
@@ -60,7 +63,9 @@ export class UsersService {
   async registerOwner(request: RegisterOwnerRequest) {
     const { user: userDto, location: locationDto, payout } = request;
     const formattedEmail = userDto.email.toLowerCase();
-    const formattedPhone = internationalisePhoneNumber(userDto.phoneNumber);
+    const formattedPhone = userDto.phoneNumber
+      ? internationalisePhoneNumber(userDto.phoneNumber)
+      : undefined;
     const nickname =
       userDto.nickname || this.buildOwnerNickname(formattedEmail);
 
@@ -80,7 +85,7 @@ export class UsersService {
         const user = await this.usersRepository.create(
           {
             email: formattedEmail,
-            phoneNumber: formattedPhone,
+            ...(formattedPhone ? { phoneNumber: formattedPhone } : {}),
             password: hashedPassword,
             firstName: userDto.firstName,
             lastName: userDto.lastName,
@@ -208,15 +213,17 @@ export class UsersService {
     dateOfBirth,
   }: registerUserRequest) {
     this.logger.log(`Registering user: ${email} (${nickname})`);
-    const formattedPhone = internationalisePhoneNumber(phoneNumber);
+    const formattedPhone = phoneNumber
+      ? internationalisePhoneNumber(phoneNumber)
+      : undefined;
     const formattedEmail = email.toLowerCase();
-    await this.checkExistingUser(phoneNumber, email, nickname);
+    await this.checkExistingUser(formattedPhone, formattedEmail, nickname);
 
     const payload: Partial<User> = {
       email: formattedEmail,
-      phoneNumber: formattedPhone,
       password: await bcrypt.hash(password, 10),
-      address,
+      ...(formattedPhone ? { phoneNumber: formattedPhone } : {}),
+      ...(address ? { address } : {}),
       lastName,
       firstName,
       location,
@@ -224,7 +231,7 @@ export class UsersService {
       isOwner: false,
       nickname,
       height,
-      dateOfBirth,
+      ...(dateOfBirth ? { dateOfBirth } : {}),
       avatar,
       role: USER_ROLE.USER,
     };
@@ -292,16 +299,18 @@ export class UsersService {
   }
 
   private async checkExistingOwnerUser(
-    phoneNumber: string,
+    phoneNumber: string | undefined,
     email: string,
     nickname: string,
   ) {
-    const existingPhone = await this.usersRepository.findOne({ phoneNumber });
-    if (existingPhone) {
-      throw new CustomHttpException(
-        'Phone Number is  already registered.',
-        HttpStatus.CONFLICT,
-      );
+    if (phoneNumber) {
+      const existingPhone = await this.usersRepository.findOne({ phoneNumber });
+      if (existingPhone) {
+        throw new CustomHttpException(
+          'Phone Number is  already registered.',
+          HttpStatus.CONFLICT,
+        );
+      }
     }
 
     const existingEmail = await this.usersRepository.findOne({ email });
@@ -540,13 +549,13 @@ export class UsersService {
   }
 
   private async checkExistingUser(
-    phoneNumber: string,
+    phoneNumber: string | undefined,
     email: string,
     nickname: string,
   ): Promise<User> {
-    const _phone: User | null = await this.usersRepository.findOne({
-      phoneNumber,
-    });
+    const _phone: User | null = phoneNumber
+      ? await this.usersRepository.findOne({ phoneNumber })
+      : null;
 
     const _email: User | null = await this.usersRepository.findOne({ email });
 

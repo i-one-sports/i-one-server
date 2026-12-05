@@ -100,14 +100,18 @@ export class registerUserRequest {
   @IsNotEmpty()
   password: string;
 
+  @ValidateIf(
+    (_request, value) => value !== undefined && value !== null && value !== '',
+  )
   @IsString()
-  @IsNotEmpty()
-  address: string;
+  address?: string;
 
+  @ValidateIf(
+    (_request, value) => value !== undefined && value !== null && value !== '',
+  )
   @IsString()
-  @IsNotEmpty()
   @IsPhoneNumber('NG')
-  phoneNumber: string;
+  phoneNumber?: string;
 
   @IsEnum(PLAYER_POSITION)
   @IsNotEmpty()
@@ -124,9 +128,11 @@ export class registerUserRequest {
   @IsNotEmpty()
   height: number;
 
+  @ValidateIf(
+    (_request, value) => value !== undefined && value !== null && value !== '',
+  )
   @IsDateString()
-  @IsNotEmpty()
-  dateOfBirth: Date;
+  dateOfBirth?: Date;
 }
 
 export class RegisterOwnerUserDto {
@@ -155,10 +161,12 @@ export class RegisterOwnerUserDto {
   @IsNotEmpty()
   password: string;
 
+  @ValidateIf(
+    (_request, value) => value !== undefined && value !== null && value !== '',
+  )
   @IsString()
   @IsPhoneNumber('NG')
-  @IsNotEmpty()
-  phoneNumber: string;
+  phoneNumber?: string;
 }
 
 export class RegisterOwnerLocationCoordinatesDto {

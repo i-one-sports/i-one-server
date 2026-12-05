@@ -11,7 +11,10 @@ import {
   USER_ROLE,
 } from '@app/common';
 import { UsersService } from './users.service';
-import { NOTIFICATION_CHANNEL, NOTIFICATION_TYPE } from 'src/notifications/notification.types';
+import {
+  NOTIFICATION_CHANNEL,
+  NOTIFICATION_TYPE,
+} from 'src/notifications/notification.types';
 import { RegisterOwnerRequest } from './dto/user.dto';
 
 jest.mock('bcrypt', () => ({
@@ -125,21 +128,32 @@ describe('UsersService', () => {
       expect(statsService.initializeStat).toHaveBeenCalledWith(
         userId.toString(),
       );
-      expect(notificationService.send).toHaveBeenCalledWith(NOTIFICATION_CHANNEL.EMAIL, {
-        type: NOTIFICATION_TYPE.WELCOME,
-        to: 'jane@example.com',
-        variables: { firstName: 'Jane' },
-      });
+      expect(notificationService.send).toHaveBeenCalledWith(
+        NOTIFICATION_CHANNEL.EMAIL,
+        {
+          type: NOTIFICATION_TYPE.WELCOME,
+          to: 'jane@example.com',
+          variables: { firstName: 'Jane' },
+        },
+      );
       expect(cacheService.set).toHaveBeenCalledWith(
         'email_verify:jane@example.com',
         '111111',
         600,
       );
-      expect(notificationService.send).toHaveBeenCalledWith(NOTIFICATION_CHANNEL.EMAIL, {
-        type: NOTIFICATION_TYPE.EMAIL_VERIFICATION_OTP,
-        to: 'jane@example.com',
-        variables: { otp: 111111, code: 111111, expiresInMinutes: 10, email: 'jane@example.com' },
-      });
+      expect(notificationService.send).toHaveBeenCalledWith(
+        NOTIFICATION_CHANNEL.EMAIL,
+        {
+          type: NOTIFICATION_TYPE.EMAIL_VERIFICATION_OTP,
+          to: 'jane@example.com',
+          variables: {
+            otp: 111111,
+            code: 111111,
+            expiresInMinutes: 10,
+            email: 'jane@example.com',
+          },
+        },
+      );
     });
 
     it('rejects duplicate nicknames before creating a user', async () => {
@@ -160,6 +174,35 @@ describe('UsersService', () => {
       ).rejects.toMatchObject({ status: HttpStatus.CONFLICT });
 
       expect(usersRepository.create).not.toHaveBeenCalled();
+    });
+
+    it('registers without optional phone, address, and date of birth', async () => {
+      (bcrypt.hash as jest.Mock).mockResolvedValue('hashed-password');
+      usersRepository.findOne.mockResolvedValue(null);
+      usersRepository.create.mockResolvedValue({
+        _id: userId,
+        email: 'jane@example.com',
+      });
+
+      await service.registerUser({
+        firstName: 'Jane',
+        lastName: 'Doe',
+        nickname: 'jane',
+        email: 'jane@example.com',
+        password: 'secret',
+      } as any);
+
+      expect(usersRepository.findOne).toHaveBeenCalledTimes(2);
+      expect(usersRepository.findOne).toHaveBeenNthCalledWith(1, {
+        email: 'jane@example.com',
+      });
+      expect(usersRepository.create).toHaveBeenCalledWith(
+        expect.not.objectContaining({
+          phoneNumber: expect.anything(),
+          address: expect.anything(),
+          dateOfBirth: expect.anything(),
+        }),
+      );
     });
   });
 
@@ -192,35 +235,35 @@ describe('UsersService', () => {
       });
 
       const ownerRequest: RegisterOwnerRequest = {
-          user: {
-            firstName: 'Jane',
-            lastName: 'Doe',
-            nickname: 'owner_jane',
-            email: 'OWNER@EXAMPLE.COM',
-            phoneNumber: '08012345678',
-            password: 'secret123',
-            role: 'Manager',
-          },
-          location: {
-            name: 'Jane Arena',
-            address: 'No 11, Trinity Estate',
-            openingHour: '09:00',
-            closingHour: '12:00',
-            pitchMax: '5 x 5',
-            pitchSize: '175m x 180m',
-            tier: LOCATION_TIER.PAID,
-            pricingOption: LOCATION_PRICING_OPTION.HOURLY,
-            pricePerHour: 2500,
-            location: { coordinates: [3.1, 6.4] },
-          },
-          payout: {
-            bankCode: '058',
-            bankName: 'GTBank',
-            accountNumber: '0123456789',
-          },
-          termsAccepted: true,
-          newsletterOptIn: true,
-        };
+        user: {
+          firstName: 'Jane',
+          lastName: 'Doe',
+          nickname: 'owner_jane',
+          email: 'OWNER@EXAMPLE.COM',
+          phoneNumber: '08012345678',
+          password: 'secret123',
+          role: 'Manager',
+        },
+        location: {
+          name: 'Jane Arena',
+          address: 'No 11, Trinity Estate',
+          openingHour: '09:00',
+          closingHour: '12:00',
+          pitchMax: '5 x 5',
+          pitchSize: '175m x 180m',
+          tier: LOCATION_TIER.PAID,
+          pricingOption: LOCATION_PRICING_OPTION.HOURLY,
+          pricePerHour: 2500,
+          location: { coordinates: [3.1, 6.4] },
+        },
+        payout: {
+          bankCode: '058',
+          bankName: 'GTBank',
+          accountNumber: '0123456789',
+        },
+        termsAccepted: true,
+        newsletterOptIn: true,
+      };
 
       await expect(service.registerOwner(ownerRequest)).resolves.toMatchObject({
         message: 'Owner registration submitted successfully',
@@ -268,17 +311,27 @@ describe('UsersService', () => {
         }),
         expect.any(Object),
       );
-      expect(statsService.initializeStat).toHaveBeenCalledWith(userId.toString());
+      expect(statsService.initializeStat).toHaveBeenCalledWith(
+        userId.toString(),
+      );
       expect(cacheService.set).toHaveBeenCalledWith(
         'email_verify:owner@example.com',
         '111111',
         600,
       );
-      expect(notificationService.send).toHaveBeenCalledWith(NOTIFICATION_CHANNEL.EMAIL, {
-        type: NOTIFICATION_TYPE.EMAIL_VERIFICATION_OTP,
-        to: 'owner@example.com',
-        variables: { otp: 111111, code: 111111, expiresInMinutes: 10, email: 'owner@example.com' },
-      });
+      expect(notificationService.send).toHaveBeenCalledWith(
+        NOTIFICATION_CHANNEL.EMAIL,
+        {
+          type: NOTIFICATION_TYPE.EMAIL_VERIFICATION_OTP,
+          to: 'owner@example.com',
+          variables: {
+            otp: 111111,
+            code: 111111,
+            expiresInMinutes: 10,
+            email: 'owner@example.com',
+          },
+        },
+      );
 
       const freeOwnerRequest: RegisterOwnerRequest = {
         user: {
@@ -286,7 +339,6 @@ describe('UsersService', () => {
           lastName: 'Doe',
           nickname: 'owner_jane_2',
           email: 'owner2@example.com',
-          phoneNumber: '08012345679',
           password: 'secret123',
         },
         location: {
@@ -307,9 +359,9 @@ describe('UsersService', () => {
 
       const result = await service.registerOwner(freeOwnerRequest);
 
-      expect(Object.prototype.hasOwnProperty.call(result.user, 'password')).toBe(
-        false,
-      );
+      expect(
+        Object.prototype.hasOwnProperty.call(result.user, 'password'),
+      ).toBe(false);
     });
   });
 
@@ -331,11 +383,14 @@ describe('UsersService', () => {
           otpExpiration: expect.any(Date),
         }),
       );
-      expect(notificationService.send).toHaveBeenCalledWith(NOTIFICATION_CHANNEL.EMAIL, {
-        type: NOTIFICATION_TYPE.PASSWORD_RESET,
-        to: 'jane@example.com',
-        variables: { otp: 123456, expiresInMinutes: 15 },
-      });
+      expect(notificationService.send).toHaveBeenCalledWith(
+        NOTIFICATION_CHANNEL.EMAIL,
+        {
+          type: NOTIFICATION_TYPE.PASSWORD_RESET,
+          to: 'jane@example.com',
+          variables: { otp: 123456, expiresInMinutes: 15 },
+        },
+      );
     });
 
     it('verifies a valid OTP', async () => {
@@ -415,11 +470,19 @@ describe('UsersService', () => {
         '654321',
         600,
       );
-      expect(notificationService.send).toHaveBeenCalledWith(NOTIFICATION_CHANNEL.EMAIL, {
-        type: NOTIFICATION_TYPE.EMAIL_VERIFICATION_OTP,
-        to: 'jane@example.com',
-        variables: { otp: 654321, code: 654321, expiresInMinutes: 10, email: 'jane@example.com' },
-      });
+      expect(notificationService.send).toHaveBeenCalledWith(
+        NOTIFICATION_CHANNEL.EMAIL,
+        {
+          type: NOTIFICATION_TYPE.EMAIL_VERIFICATION_OTP,
+          to: 'jane@example.com',
+          variables: {
+            otp: 654321,
+            code: 654321,
+            expiresInMinutes: 10,
+            email: 'jane@example.com',
+          },
+        },
+      );
     });
 
     it('confirms email verification and deletes the cached OTP', async () => {
