@@ -11,6 +11,7 @@ import { RescheduleDto, ResolveResultDto, WalkoverDto } from '../dto/results.dto
 import { TournamentRecordingService } from './tournament-recording.service';
 import { TournamentResultsService } from './tournament-results.service';
 import { TournamentMatchEventService } from './tournament-match-event.service';
+import { TournamentStatsService } from '../stats/tournament-stats.service';
 
 interface SseMessage {
   data: string;
@@ -100,7 +101,16 @@ export class TournamentRecordingController {
 @Controller('tournaments/:id')
 @UseGuards(JwtAuthGuard)
 export class TournamentResultsController {
-  constructor(private readonly results: TournamentResultsService) {}
+  constructor(
+    private readonly results: TournamentResultsService,
+    private readonly playerStats: TournamentStatsService,
+  ) {}
+
+  // Goals, assists, clean sheets per player (signed in: it names players).
+  @Get('stats')
+  stats(@Param('id') id: string) {
+    return this.playerStats.leaderboard(id);
+  }
 
   @GuestReadable()
   @Get('standings')

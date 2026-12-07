@@ -31,6 +31,7 @@ import { TournamentRefereesService } from './referees/tournament-referees.servic
 import { TournamentRecordingService } from './matches/tournament-recording.service';
 import { TournamentResultsService } from './matches/tournament-results.service';
 import { TournamentMatchEventService } from './matches/tournament-match-event.service';
+import { TournamentStatsService } from './stats/tournament-stats.service';
 import { TournamentRecordingController, TournamentResultsController } from './matches/tournament-recording.controller';
 import { TeamRepository } from './teams.repository';
 import { TournamentRepository } from './tournaments.repository';
@@ -93,6 +94,7 @@ import { TournamentEntryJobsService } from './tournament-entry-jobs.service';
     TournamentMatchEventService,
     TournamentResultsService,
     TournamentRecordingService,
+    TournamentStatsService,
   ],
   exports: [TournamentsService, TournamentStateService],
 })

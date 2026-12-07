@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { Types } from 'mongoose';
 import { MATCH_OUTCOME } from '@app/common';
 import { PlayerMatchStatRepository } from './player-match-stat.repository';
+import { TournamentPlayerStatRepository } from './tournament-player-stat.repository';
 import { VotesService } from 'src/votes/votes.service';
 
 // The player rating (out of 10), from the profile designs. Every part is
@@ -51,23 +52,37 @@ export function scoreRating(i: RatingInputs) {
 }
 
 // Built only from counted (officiated, not disputed) match rows, over the
-// player's last 20 sessions with such a match — the session that just
-// finished included as soon as its matches are counted. Calculated on every
-// request, so there's nothing stored to go stale.
+// player's last 20 "units", newest first: a session with such a match, or a
+// tournament match (each counts like one session, and like one set: one game
+// played, won if it was won). Calculated on every request, so there's
+// nothing stored to go stale. With no tournament matches this is exactly the
+// session-only rating.
 @Injectable()
 export class RatingService {
   constructor(
     private readonly statRepository: PlayerMatchStatRepository,
     private readonly votes: VotesService,
+    private readonly tournamentStats: TournamentPlayerStatRepository,
   ) {}
 
   async rating(userId: string) {
     const user = new Types.ObjectId(userId);
 
-    // Last 20 sessions, newest first.
-    const recent = await this.statRepository.recentSessions(user, RATING.WINDOW_SESSIONS);
+    // The last 20 units, newest first: sessions and tournament matches.
+    const [recentSessions, recentTournament] = await Promise.all([
+      this.statRepository.recentSessions(user, RATING.WINDOW_SESSIONS),
+      this.tournamentStats.recentFor(user, RATING.WINDOW_SESSIONS),
+    ]);
+    const units = [
+      ...recentSessions.map((s) => ({ at: new Date(s.lastPlayed).getTime(), session: s, match: null })),
+      ...recentTournament.map((m) => ({ at: new Date(m.playedAt).getTime(), session: null, match: m })),
+    ]
+      .sort((a, b) => b.at - a.at)
+      .slice(0, RATING.WINDOW_SESSIONS);
+    const recent = units.flatMap((u) => (u.session ? [u.session] : []));
+    const tournamentRows = units.flatMap((u) => (u.match ? [u.match] : []));
     const sessionIds = recent.map((s) => s._id);
-    const sessions = sessionIds.length;
+    const sessions = units.length;
 
     const [rows, teamWins, shares] = await Promise.all([
       this.statRepository.forUserInSessions(user, sessionIds),
@@ -75,19 +90,22 @@ export class RatingService {
       this.votes.voteShares(userId, sessionIds),
     ]);
 
-    const goals = rows.reduce((n, r: any) => n + (r.goals ?? 0), 0);
-    const assists = rows.reduce((n, r: any) => n + (r.assists ?? 0), 0);
-    const cleanSheets = rows.filter((r: any) => r.cleanSheet === true).length;
-    const gamesPlayed = rows.length;
-    const gamesWon = rows.filter((r: any) => r.result === MATCH_OUTCOME.WON).length;
+    const goals = rows.reduce((n, r) => n + (r.goals ?? 0), 0) + tournamentRows.reduce((n, r) => n + r.goals, 0);
+    const assists = rows.reduce((n, r) => n + (r.assists ?? 0), 0) + tournamentRows.reduce((n, r) => n + r.assists, 0);
+    const cleanSheets = rows.filter((r) => r.cleanSheet === true).length + tournamentRows.filter((r) => r.cleanSheet).length;
+    const tournamentWins = tournamentRows.filter((r) => r.result === MATCH_OUTCOME.WON).length;
+    const gamesPlayed = rows.length + tournamentRows.length;
+    const gamesWon = rows.filter((r) => r.result === MATCH_OUTCOME.WON).length + tournamentWins;
 
     // A session counts as won only if the player's team won strictly more
     // games than every other team in it. A tie for most: nobody.
-    const sessionsWon = recent.filter(({ _id, team }) => {
-      const wins = teamWins.get(_id.toString()) ?? new Map<string, number>();
-      const mine = wins.get(team.toString()) ?? 0;
-      return mine > 0 && [...wins].every(([t, w]) => t === team.toString() || w < mine);
-    }).length;
+    // A tournament match won counts as a session won.
+    const sessionsWon =
+      recent.filter(({ _id, team }) => {
+        const wins = teamWins.get(_id.toString()) ?? new Map<string, number>();
+        const mine = wins.get(team.toString()) ?? 0;
+        return mine > 0 && [...wins].every(([t, w]) => t === team.toString() || w < mine);
+      }).length + tournamentWins;
 
     const voteShare = shares.length ? shares.reduce((a, b) => a + b, 0) / shares.length : 0;
     const scored = scoreRating({
@@ -103,7 +121,7 @@ export class RatingService {
       userId,
       // null until the player has a counted session.
       rating: scored.rating,
-      window: { sessions, of: RATING.WINDOW_SESSIONS },
+      window: { sessions, of: RATING.WINDOW_SESSIONS, tournamentMatches: tournamentRows.length },
       totals: {
         goals,
         assists,

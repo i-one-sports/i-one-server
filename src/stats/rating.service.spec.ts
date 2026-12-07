@@ -1,4 +1,9 @@
-import { scoreRating } from './rating.service';
+import { Types } from 'mongoose';
+import { MATCH_OUTCOME, TournamentPlayerStat } from '@app/common';
+import { RatingService, scoreRating } from './rating.service';
+import { PlayerMatchStatRepository } from './player-match-stat.repository';
+import { TournamentPlayerStatRepository } from './tournament-player-stat.repository';
+import { VotesService } from '../votes/votes.service';
 
 describe('scoreRating', () => {
   const byKey = (r: any) => Object.fromEntries(r.components.map((c: any) => [c.key, c.score]));
@@ -24,5 +29,83 @@ describe('scoreRating', () => {
 
   it('no counted sessions: no rating', () => {
     expect(scoreRating({ sessions: 0, contributions: 0, gamesPlayed: 0, gamesWon: 0, sessionsWon: 0, voteShare: 0 }).rating).toBeNull();
+  });
+});
+
+describe('RatingService.rating with tournament matches', () => {
+  const user = new Types.ObjectId();
+  const team = new Types.ObjectId();
+  const day = (n: number) => new Date(Date.UTC(2026, 10, n, 18));
+
+  // Two sessions: the player's team won both games of s1 (session won), lost s2.
+  const s1 = new Types.ObjectId();
+  const s2 = new Types.ObjectId();
+  const sessions = [
+    { _id: s2, team, lastPlayed: day(10) },
+    { _id: s1, team, lastPlayed: day(5) },
+  ];
+  const sessionRows = [
+    { session: s1, goals: 2, assists: 1, cleanSheet: false, result: MATCH_OUTCOME.WON },
+    { session: s1, goals: 0, assists: 0, cleanSheet: false, result: MATCH_OUTCOME.WON },
+    { session: s2, goals: 1, assists: 0, cleanSheet: false, result: MATCH_OUTCOME.LOST },
+  ];
+  const tRow = (n: number, result: MATCH_OUTCOME, goals = 0, cleanSheet = false) =>
+    ({ goals, assists: 0, cleanSheet, result, playedAt: day(n) }) as unknown as TournamentPlayerStat;
+
+  const build = (tournamentRows: TournamentPlayerStat[], recentSessions = sessions) => {
+    const statRepository = {
+      recentSessions: jest.fn().mockResolvedValue(recentSessions),
+      forUserInSessions: jest.fn((_u: Types.ObjectId, ids: Types.ObjectId[]) =>
+        Promise.resolve(sessionRows.filter((r) => ids.some((id) => id.equals(r.session)))),
+      ),
+      teamWins: jest.fn().mockResolvedValue([{ _id: { session: s1, team }, wins: 2 }]),
+    };
+    const votes = { voteShares: jest.fn().mockResolvedValue([0.2]) };
+    const tournamentStats = { recentFor: jest.fn().mockResolvedValue(tournamentRows) };
+    return {
+      service: new RatingService(
+        statRepository as unknown as PlayerMatchStatRepository,
+        votes as unknown as VotesService,
+        tournamentStats as unknown as TournamentPlayerStatRepository,
+      ),
+      statRepository,
+      votes,
+    };
+  };
+
+  it('no tournament rows: the same numbers as sessions alone', async () => {
+    const { service } = build([]);
+    const r = await service.rating(user.toString());
+
+    // Worked by hand from the session rows only.
+    const expected = scoreRating({ sessions: 2, contributions: 4, gamesPlayed: 3, gamesWon: 2, sessionsWon: 1, voteShare: 0.2 });
+    expect(r.rating).toBe(expected.rating);
+    expect(r.components).toEqual(expected.components);
+    expect(r.window).toEqual({ sessions: 2, of: 20, tournamentMatches: 0 });
+    expect(r.totals).toMatchObject({ goals: 3, assists: 1, cleanSheets: 0, gamesPlayed: 3, gamesWon: 2, sessionsWon: 1 });
+  });
+
+  it('a tournament match is one unit: a game, and a session won if won', async () => {
+    const { service, votes } = build([tRow(12, MATCH_OUTCOME.WON, 1), tRow(8, MATCH_OUTCOME.LOST, 0, true)]);
+    const r = await service.rating(user.toString());
+
+    expect(r.window).toEqual({ sessions: 4, of: 20, tournamentMatches: 2 });
+    expect(r.totals).toMatchObject({ goals: 4, assists: 1, cleanSheets: 1, gamesPlayed: 5, gamesWon: 3, sessionsWon: 2 });
+    expect(r.rating).toBe(
+      scoreRating({ sessions: 4, contributions: 6, gamesPlayed: 5, gamesWon: 3, sessionsWon: 2, voteShare: 0.2 }).rating,
+    );
+    // Vote shares stay session-only.
+    expect(votes.voteShares).toHaveBeenCalledWith(user.toString(), [s2, s1]);
+  });
+
+  it('keeps only the newest 20 units across both', async () => {
+    // 20 tournament matches newer than both sessions: the sessions drop out.
+    const rows = Array.from({ length: 20 }, (_, i) => tRow(11 + i, MATCH_OUTCOME.DRAWN));
+    const { service, statRepository } = build(rows);
+    const r = await service.rating(user.toString());
+
+    expect(r.window).toEqual({ sessions: 20, of: 20, tournamentMatches: 20 });
+    expect(statRepository.forUserInSessions).toHaveBeenCalledWith(user, []);
+    expect(r.totals).toMatchObject({ gamesPlayed: 20, gamesWon: 0, sessionsWon: 0, goals: 0 });
   });
 });
