@@ -1,4 +1,6 @@
 import {
+  AWARD_METHOD,
+  AWARD_POLL_STATUS,
   PITCH_CITY,
   Team,
   Tournament,
@@ -9,6 +11,8 @@ import {
   TournamentPrizeType,
   TournamentStatus,
   TournamentTeamStatus,
+  TournamentAwardPoll,
+  VotedAward,
 } from '@app/common';
 import { FixtureView, toFixtureView } from './fixtures/fixture-view';
 import { StandingTable, tablesFor } from './matches/standings';
@@ -84,6 +88,36 @@ export interface TournamentSnapshot {
   // League table or group tables, from finished and undisputed results
   // (detail + live events; empty for a straight knockout).
   standings?: StandingTable[];
+  // Awards, once the tournament is COMPLETED (detail + live events). Vote
+  // winners only after voting closes; details on GET /tournaments/:id/awards.
+  awards?: AwardsSummary | null;
+}
+
+export interface AwardsSummary {
+  status: AWARD_POLL_STATUS;
+  opensAt: string;
+  closesAt: string;
+  champion: string | null; // team id
+  runnerUp: string | null; // team id
+  goldenBoot: string | null; // user id
+  voted: Array<{ award: VotedAward; winner: string | null; method: AWARD_METHOD | null }>;
+}
+
+export function toAwardsSummary(poll: TournamentAwardPoll): AwardsSummary {
+  const closed = poll.status === AWARD_POLL_STATUS.CLOSED;
+  return {
+    status: poll.status,
+    opensAt: iso(poll.opensAt),
+    closesAt: iso(poll.closesAt),
+    champion: poll.champion?.toString() ?? null,
+    runnerUp: poll.runnerUp?.toString() ?? null,
+    goldenBoot: poll.goldenBoot?.toString() ?? null,
+    voted: poll.ballots.map((b) => ({
+      award: b.award,
+      winner: closed ? (b.result?.winner?.toString() ?? null) : null,
+      method: closed ? (b.result?.method ?? null) : null,
+    })),
+  };
 }
 
 const iso = (d: Date | string) => new Date(d).toISOString();
@@ -91,7 +125,7 @@ const iso = (d: Date | string) => new Date(d).toISOString();
 const PUBLISHED = [TournamentStatus.SCHEDULED, TournamentStatus.LIVE, TournamentStatus.COMPLETED];
 export const fixturesPublished = (status: TournamentStatus) => PUBLISHED.includes(status);
 
-export function toTournamentSnapshot(t: Tournament, teams?: Team[], matches?: TournamentMatch[]): TournamentSnapshot {
+export function toTournamentSnapshot(t: Tournament, teams?: Team[], matches?: TournamentMatch[], awards?: TournamentAwardPoll | null): TournamentSnapshot {
   const published = fixturesPublished(t.status);
   const pitches = (t.pitches ?? []).map((p) => ({
     bookingId: p._id.toString(),
@@ -146,5 +180,6 @@ export function toTournamentSnapshot(t: Tournament, teams?: Team[], matches?: To
       fixtures: matches.map((m) => toFixtureView(m, new Map(teams.map((team) => [team._id.toString(), team])), t)),
       standings: tablesFor(matches, teams),
     }),
+    ...(awards !== undefined && { awards: awards ? toAwardsSummary(awards) : null }),
   };
 }

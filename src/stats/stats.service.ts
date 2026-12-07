@@ -6,6 +6,7 @@ import { VotesService } from 'src/votes/votes.service';
 import { RatingService } from './rating.service';
 import { Types } from 'mongoose';
 import { CustomHttpException } from '@app/common';
+import { TournamentAccoladeRepository } from './tournament-accolade.repository';
 
 @Injectable()
 export class StatsService {
@@ -16,6 +17,7 @@ export class StatsService {
     private readonly matchStats: MatchStatsService,
     private readonly votes: VotesService,
     private readonly ratings: RatingService,
+    private readonly accolades: TournamentAccoladeRepository,
   ) {}
 
   // Summed from officiated match records. The stored Stat counters are no
@@ -25,11 +27,12 @@ export class StatsService {
     if (!Types.ObjectId.isValid(userId)) {
       throw new CustomHttpException('Invalid user id', HttpStatus.BAD_REQUEST);
     }
-    const [totals, playerOfSessionAwards] = await Promise.all([
+    const [totals, playerOfSessionAwards, tournamentAccolades] = await Promise.all([
       this.matchStats.totals(userId, season),
       this.votes.awardsFor(userId, season),
+      this.accolades.countsFor(new Types.ObjectId(userId), season),
     ]);
-    return { ...totals, playerOfSessionAwards };
+    return { ...totals, playerOfSessionAwards, tournamentAccolades };
   }
 
   public async rating(userId: string) {
