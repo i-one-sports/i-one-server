@@ -1,8 +1,9 @@
 import { Injectable } from '@nestjs/common';
 import { Types } from 'mongoose';
-import { MATCH_OUTCOME } from '@app/common';
+import { MATCH_OUTCOME, TOURNAMENT_AWARD, TournamentPlayerStat } from '@app/common';
 import { PlayerMatchStatRepository } from './player-match-stat.repository';
 import { TournamentPlayerStatRepository } from './tournament-player-stat.repository';
+import { TournamentAwardResultsRepository } from './tournament-accolade.repository';
 import { VotesService } from 'src/votes/votes.service';
 
 // The player rating (out of 10), from the profile designs. Every part is
@@ -63,6 +64,7 @@ export class RatingService {
     private readonly statRepository: PlayerMatchStatRepository,
     private readonly votes: VotesService,
     private readonly tournamentStats: TournamentPlayerStatRepository,
+    private readonly awardResults: TournamentAwardResultsRepository,
   ) {}
 
   async rating(userId: string) {
@@ -84,11 +86,13 @@ export class RatingService {
     const sessionIds = recent.map((s) => s._id);
     const sessions = units.length;
 
-    const [rows, teamWins, shares] = await Promise.all([
+    const [rows, teamWins, sessionShares, tournamentShares] = await Promise.all([
       this.statRepository.forUserInSessions(user, sessionIds),
       this.teamWinsBySession(sessionIds),
       this.votes.voteShares(userId, sessionIds),
+      this.tournamentVoteShares(userId, tournamentRows),
     ]);
+    const shares = [...sessionShares, ...tournamentShares];
 
     const goals = rows.reduce((n, r) => n + (r.goals ?? 0), 0) + tournamentRows.reduce((n, r) => n + r.goals, 0);
     const assists = rows.reduce((n, r) => n + (r.assists ?? 0), 0) + tournamentRows.reduce((n, r) => n + r.assists, 0);
@@ -137,6 +141,20 @@ export class RatingService {
       },
       components: scored.components,
     };
+  }
+
+  // One share per tournament in the window: the player's share of its Player
+  // of the Tournament votes. Closed votes with at least one vote cast only,
+  // whatever the turnout (as sessions).
+  private async tournamentVoteShares(userId: string, rows: TournamentPlayerStat[]): Promise<number[]> {
+    const ids = [...new Map(rows.map((r) => [r.tournament.toString(), r.tournament])).values()];
+    const polls = await this.awardResults.closedFor(ids);
+    return polls.flatMap((poll) => {
+      const result = poll.ballots.find((b) => b.award === TOURNAMENT_AWARD.PLAYER_OF_TOURNAMENT)?.result;
+      if (!result?.votesCast) return [];
+      const mine = result.tallies.find((t) => t.nominee.toString() === userId)?.votes ?? 0;
+      return [mine / result.votesCast];
+    });
   }
 
   // session -> team -> games won, across every team in each session (counted

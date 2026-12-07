@@ -13,6 +13,17 @@ export interface StatTotals {
   losses: number;
 }
 
+export interface LeaderboardRow {
+  _id: Types.ObjectId; // user
+  team: Types.ObjectId;
+  matches: number;
+  goals: number;
+  assists: number;
+  cleanSheets: number;
+  conceded: number;
+  wins: number;
+}
+
 // Tournament match rows (TournamentPlayerStat). Written by the tournaments
 // module (TournamentStatsService); read here for profile totals and rating.
 @Injectable()
@@ -73,7 +84,7 @@ export class TournamentPlayerStatRepository extends AbstractRepository<Tournamen
   }
 
   // Per player in one tournament (leaderboard).
-  leaderboard(tournament: Types.ObjectId): Promise<Array<{ _id: Types.ObjectId; matches: number; goals: number; assists: number; cleanSheets: number; wins: number }>> {
+  leaderboard(tournament: Types.ObjectId): Promise<LeaderboardRow[]> {
     return this.model.aggregate([
       { $match: { tournament, void: false } },
       {
@@ -84,6 +95,8 @@ export class TournamentPlayerStatRepository extends AbstractRepository<Tournamen
           assists: { $sum: '$assists' },
           cleanSheets: { $sum: { $cond: [{ $eq: ['$cleanSheet', true] }, 1, 0] } },
           wins: { $sum: { $cond: [{ $eq: ['$result', MATCH_OUTCOME.WON] }, 1, 0] } },
+          conceded: { $sum: '$conceded' },
+          team: { $first: '$team' },
         },
       },
       { $sort: { goals: -1, assists: -1, matches: 1 } },

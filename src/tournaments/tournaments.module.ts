@@ -6,6 +6,10 @@ import {
   Team,
   TeamSchema,
   Tournament,
+  TournamentAwardPoll,
+  TournamentAwardPollSchema,
+  TournamentAwardVote,
+  TournamentAwardVoteSchema,
   TournamentMatch,
   TournamentMatchSchema,
   TournamentReferee,
@@ -32,6 +36,9 @@ import { TournamentRecordingService } from './matches/tournament-recording.servi
 import { TournamentResultsService } from './matches/tournament-results.service';
 import { TournamentMatchEventService } from './matches/tournament-match-event.service';
 import { TournamentStatsService } from './stats/tournament-stats.service';
+import { TournamentAwardsService } from './awards/tournament-awards.service';
+import { TournamentAwardsController } from './awards/tournament-awards.controller';
+import { TournamentAwardPollRepository, TournamentAwardVoteRepository } from './awards/tournament-award.repository';
 import { TournamentRecordingController, TournamentResultsController } from './matches/tournament-recording.controller';
 import { TeamRepository } from './teams.repository';
 import { TournamentRepository } from './tournaments.repository';
@@ -58,6 +65,8 @@ import { TournamentEntryJobsService } from './tournament-entry-jobs.service';
       { name: Team.name, schema: TeamSchema },
       { name: TournamentMatch.name, schema: TournamentMatchSchema },
       { name: TournamentReferee.name, schema: TournamentRefereeSchema },
+      { name: TournamentAwardPoll.name, schema: TournamentAwardPollSchema },
+      { name: TournamentAwardVote.name, schema: TournamentAwardVoteSchema },
       { name: Location.name, schema: LocationSchema },
       { name: Session.name, schema: SessionSchema },
       { name: User.name, schema: UserSchema },
@@ -72,6 +81,7 @@ import { TournamentEntryJobsService } from './tournament-entry-jobs.service';
     TournamentMatchesController,
     TournamentRecordingController,
     TournamentResultsController,
+    TournamentAwardsController,
   ],
   providers: [
     TournamentRepository,
@@ -95,6 +105,9 @@ import { TournamentEntryJobsService } from './tournament-entry-jobs.service';
     TournamentResultsService,
     TournamentRecordingService,
     TournamentStatsService,
+    TournamentAwardsService,
+    TournamentAwardPollRepository,
+    TournamentAwardVoteRepository,
   ],
   exports: [TournamentsService, TournamentStateService],
 })

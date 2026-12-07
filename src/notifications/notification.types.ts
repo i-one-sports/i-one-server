@@ -40,6 +40,10 @@ export enum NOTIFICATION_TYPE {
   TOURNAMENT_ENTRY_UPDATE = 'TOURNAMENT_ENTRY_UPDATE',
   // The schedule is out: a player's first match (team, opponent, time, pitch).
   TOURNAMENT_SCHEDULE = 'TOURNAMENT_SCHEDULE',
+  // Award voting opened / closes in 4 hours / results are in (players + referees).
+  TOURNAMENT_AWARDS_OPEN = 'TOURNAMENT_AWARDS_OPEN',
+  TOURNAMENT_AWARDS_REMINDER = 'TOURNAMENT_AWARDS_REMINDER',
+  TOURNAMENT_AWARDS_RESULT = 'TOURNAMENT_AWARDS_RESULT',
   // future types added here as new notifications are built
 }
 

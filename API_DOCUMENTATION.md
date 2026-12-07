@@ -2541,9 +2541,10 @@ Guest-readable; same visibility as `GET /tournaments/:id`. It sends `{"type":"co
 | `standings.updated` | a group or league result counted (or was disputed) |
 | `schedule.shifted` | the organiser pushed a pitch's matches back |
 | `status.changed` | also: `LIVE` (first match started), `COMPLETED` |
-| `awards.updated` | later release |
+| `awards.updated` | award voting opened (champions, runners-up, Golden Boot decided) or closed (results in) |
 
 - Every event carries the **whole** snapshot. Replace what's on screen; never merge.
+- Once `COMPLETED`, the snapshot (and `GET /tournaments/:id`) has `awards`: `null` until voting opens, then `{ "status": "OPEN" | "CLOSED", "opensAt", "closesAt", "champion": "<teamId>", "runnerUp": "<teamId>", "goldenBoot": "<userId>" | null, "voted": [{ "award": "PLAYER_OF_TOURNAMENT", "winner": "<userId>" | null, "method": "VOTE" | "STATS" | "NOT_AWARDED" | null }] }`. `winner`/`method` stay `null` until voting closes. Before `COMPLETED` the field isn't there.
 - If you can't watch it (not found or not visible to you) or the stream is full, the response is still `200 text/event-stream`, with a single `event: error` (e.g. `Tournament not found`) and then the stream closes.
 - Guests share a cap of 1,000 connections across tournaments; each tournament allows 500.
 
@@ -2748,6 +2749,50 @@ Signed in (it names players). The tournament's player leaderboard — the Golden
 ```
 Order: goals → assists → fewer matches. Counted results only (same rules as player stats below: a disputed match drops out until settled; a walkover adds nothing). Players with no counted match aren't listed. `400` invalid id · `401` signed out · `404` unknown tournament.
 
+#### Awards
+When a tournament is `COMPLETED` and no result can still be disputed (the final's 10 minutes are over), award voting opens for **24 hours** (within a minute of the window ending).
+
+| Award | How |
+|---|---|
+| Champions (`TOURNAMENT_WINNER`) / runners-up (`TOURNAMENT_RUNNER_UP`) | Automatic: the final's winner and loser (penalties count); in a league, 1st and 2nd. Every player of the team gets it. |
+| Golden Boot (`GOLDEN_BOOT`) | Stats: most goals → most assists → fewer matches. Nobody scored → none. |
+| Player of the Tournament (`PLAYER_OF_TOURNAMENT`) | Vote. Shortlist: top 5 by goals + assists + clean sheets (then goals, assists, fewer matches). |
+| Best Goalkeeper (`BEST_GK`) | Vote. Shortlist: top 3 `GK`s by clean sheets, then fewest goals conceded per match. |
+| Best Defender (`BEST_DF`) | Vote. Shortlist: top 3 `DF`s by clean sheets, then goals + assists. |
+| Best Midfielder (`BEST_MF`) | Vote. Shortlist: top 3 `MF`s by goals + assists, then team wins. |
+
+- Positions are the players' profile positions when voting opens (then frozen). Shortlisted players must have played at least half their team's matches. A shortlist can be empty (e.g. no keeper) → that award is `NOT_AWARDED`.
+- **Voters:** every player of the tournament's teams, plus referees who refereed on their own account (a guest on someone's phone can't vote). One vote per award, never for yourself (teammates are fine), anonymous, final.
+- **Close:** if fewer than 40% of voters voted in an award, the shortlist's first (the stats leader) wins it — `method: "STATS"`. A tie in votes goes to the higher stats rank. Every award has at most one winner.
+- Pushes (in-app + push): `TOURNAMENT_AWARDS_OPEN` to every voter, `TOURNAMENT_AWARDS_REMINDER` 4 hours before close to voters with awards left, `TOURNAMENT_AWARDS_RESULT` when it closes. `payload: { tournamentId }`.
+- Every award won is on the winner's profile (`tournamentAccolades` on `GET /stats/:userId`).
+
+#### GET /tournaments/:id/awards
+Signed in. `404` until voting opens.
+```json
+{
+  "tournamentId": "…", "status": "OPEN", "opensAt": "…", "closesAt": "…",
+  "eligibleCount": 16, "minTurnout": 0.4, "isVoter": true,
+  "champion": { "teamId": "…", "name": "Lekki Lions" },
+  "runnerUp": { "teamId": "…", "name": "Ajah FC" },
+  "goldenBoot": { "user": { "_id": "…", "firstName": "Ada", "nickname": "ada9", "avatar": "…", "position": "ST" } },
+  "awards": [{
+    "award": "PLAYER_OF_TOURNAMENT", "name": "Player of the Tournament",
+    "votesCast": 9, "myVote": "<userId>" | null, "canVote": false,
+    "shortlist": [{ "user": { …public profile… }, "team": "Lekki Lions", "position": "ST", "matches": 3, "goals": 4, "assists": 1, "cleanSheets": 0, "conceded": 2, "wins": 3 }],
+    "result": null
+  }]
+}
+```
+- `awards` is always the four voted awards, in this order: `PLAYER_OF_TOURNAMENT`, `BEST_GK`, `BEST_DF`, `BEST_MF`. `shortlist` is in stats order. `champion`/`runnerUp`/`goldenBoot` can be `null`.
+- While open you see turnout (`votesCast`) and your own vote, never the tally. `canVote`: open, you're a voter, you haven't voted in that award, and someone other than you is on its shortlist.
+- After close (`status: "CLOSED"`), `result` is `{ "method": "VOTE" | "STATS" | "NOT_AWARDED", "winner": { …public profile… } | null, "votesCast": 9, "tallies": [{ "nominee": "<userId>", "votes": 5, "percent": 56 }] }`.
+
+#### POST /tournaments/:id/awards/vote
+Signed in. `{ "award": "BEST_GK", "nomineeId": "<userId>" }` → `201` with the same body as `GET /tournaments/:id/awards`.
+- Sending the same vote again (a retry) answers as the first time.
+- `400` voting closed (`VOTING_CLOSED`), voting for yourself, or the player isn't on that award's shortlist (also for an unknown `award`) · `403` not a voter · `404` voting hasn't opened · `409` you already voted differently in this award.
+
 ---
 
 ### Pitch owners: tournament bookings (T05)
@@ -2831,12 +2876,14 @@ Any user's stats — public profile lookup, not scoped to the caller.
   "losses": 4,
   "cleanSheets": 3,
   "tournaments": { "totalMatches": 3, "goals": 2, "assists": 1, "cleanSheets": 0, "wins": 2, "draws": 0, "losses": 1 },
-  "playerOfSessionAwards": 2
+  "playerOfSessionAwards": 2,
+  "tournamentAccolades": { "TOURNAMENT_WINNER": 1, "TOURNAMENT_RUNNER_UP": 0, "GOLDEN_BOOT": 1, "PLAYER_OF_TOURNAMENT": 0, "BEST_GK": 0, "BEST_DF": 0, "BEST_MF": 0 }
 }
 ```
 - Every top-level number is **sessions + tournament matches** together. `tournaments` is the tournament part on its own (included in the top-level numbers, not on top of them).
 - `season` — `null` for all-time totals.
 - A penalty-shootout win counts in `wins`; shootout goals never count in `goals`.
+- `tournamentAccolades` — tournament awards won, every key always present (see **Awards** under tournaments). With `season`, counts awards from tournaments whose voting opened in that year.
 - `playerOfSessionAwards` — Player of the Session wins (see **Voting**). A shared award counts for each winner. With `season`, counts awards from votes that opened in that year.
 - `cleanSheets` — **goalkeepers and defenders only**: counted matches where the player's team conceded nothing while the player's profile position was Goalkeeper (`GK`) or Defender (`DF`). The position is saved with each match when it's counted, so changing position later never changes past clean sheets. Matches counted before positions were saved have no clean sheets.
 
@@ -2874,14 +2921,14 @@ The profile rating (out of 10) and how it's made. Public like stats.
 }
 ```
 
-**How it's made** — over the player's **last 20 sessions** with a counted match (refereed, not disputed), the one that just finished included. **A counted tournament match is one "session" here**: the window is the newest 20 of sessions and tournament matches together, and a tournament match adds 1 game played (1 won if won — on penalties too), its goals, assists and clean sheet, and counts as a session won if won. `window.sessions` is the total in the window, `window.tournamentMatches` how many of those are tournament matches. Vote shares are from sessions only. A player who has never played a tournament gets exactly the rating they had before. Each part is how far the player is toward that part's cap, times its weight:
+**How it's made** — over the player's **last 20 sessions** with a counted match (refereed, not disputed), the one that just finished included. **A counted tournament match is one "session" here**: the window is the newest 20 of sessions and tournament matches together, and a tournament match adds 1 game played (1 won if won — on penalties too), its goals, assists and clean sheet, and counts as a session won if won. `window.sessions` is the total in the window, `window.tournamentMatches` how many of those are tournament matches. Votes: each tournament with a match in the window adds one share — the player's share of its Player of the Tournament votes (closed, at least one vote cast; position awards don't count). A player who has never played a tournament gets exactly the rating they had before. Each part is how far the player is toward that part's cap, times its weight:
 
 | Part | Max | Calculation |
 |---|---|---|
 | `contribution` | 3.5 | (goals + assists + clean sheets) per session ÷ 3, capped. Clean sheets only exist for goalkeepers and defenders, so for everyone else this is goals + assists. |
 | `setWin` | 2 | games won ÷ games played. A penalty-shootout win is a win. |
 | `sessionWin` | 1.5 | sessions where the player's team won **more games than every other team** ÷ sessions. A tie for most wins counts for nobody. |
-| `votes` | 2 | average share of Player of the Session votes ÷ 30%, capped. Every closed vote counts whatever the turnout; sessions with no vote, or nobody voting, are left out. |
+| `votes` | 2 | average share of Player of the Session votes (and Player of the Tournament votes, one per tournament) ÷ 30%, capped. Every closed vote counts whatever the turnout; sessions with no vote, or nobody voting, are left out. |
 | `experience` | 1 | sessions played ÷ 20, capped. |
 
 - `rating` is the sum, rounded to one decimal; `null` until the player has a counted session. There's no minimum number of sessions — a new player can score high on a small sample.
