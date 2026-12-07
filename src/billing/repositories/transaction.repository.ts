@@ -176,4 +176,14 @@ export class TransactionRepository extends AbstractRepository<Transaction> {
     ]);
     return new Map(rows.map((r) => [String(r._id), r.paid]));
   }
+
+  // Withdrawals whose bank transfer is still on its way, started before `before`.
+  findPendingWithdrawals(before: Date, limit: number): Promise<Transaction[]> {
+    return this.model
+      .find({ source: TransactionSource.WITHDRAWAL, 'metadata.transferStatus': 'PENDING', createdAt: { $lt: before } })
+      .sort({ createdAt: 1 })
+      .limit(limit)
+      .lean<Transaction[]>()
+      .exec();
+  }
 }

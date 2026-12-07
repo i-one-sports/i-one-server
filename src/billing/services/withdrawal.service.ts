@@ -1,6 +1,8 @@
 import { Injectable, Logger, NotFoundException, BadRequestException, ForbiddenException, HttpStatus } from '@nestjs/common';
+import { Cron, CronExpression } from '@nestjs/schedule';
+import { TransactionRepository } from '../repositories/transaction.repository';
 import { CustomHttpException } from '@app/common';
-import { TransactionType } from '@app/common/schemas/transaction.schema';
+import { Transaction, TransactionType } from '@app/common/schemas/transaction.schema';
 import { Wallet, WALLET_KIND } from '@app/common/schemas/wallet.schema';
 import { SettingsService } from '../../settings/settings.service';
 import { WalletPostingService } from './wallet-posting.service';
@@ -12,6 +14,22 @@ import { Types } from 'mongoose';
 import { TransactionSource } from '@app/common/schemas/transaction.schema';
 import { randomUUID } from 'crypto';
 
+// Where a withdrawal's bank transfer is (Transaction.metadata.transferStatus).
+// The wallet is debited when the withdrawal starts; FAILED and REVERSED mean
+// the money came back to the wallet (once, WITHDRAWAL_RETURNED_<reference>).
+export enum TRANSFER_STATUS {
+  PENDING = 'PENDING',
+  SUCCESS = 'SUCCESS',
+  FAILED = 'FAILED',
+  REVERSED = 'REVERSED',
+}
+const SETTLED = [TRANSFER_STATUS.SUCCESS, TRANSFER_STATUS.FAILED, TRANSFER_STATUS.REVERSED];
+// A transfer still pending this long is checked with Paystack by the job.
+const CHECK_AFTER_MS = 15 * 60 * 1000;
+// …and flagged for a person after this long.
+const STUCK_AFTER_MS = 24 * 60 * 60 * 1000;
+const naira = (kobo: number) => `₦${(kobo / 100).toLocaleString('en-NG')}`;
+
 @Injectable()
 export class WithdrawalService {
   private readonly logger = new Logger(WithdrawalService.name);
@@ -22,6 +40,7 @@ export class WithdrawalService {
     private readonly paystackService: PaystackService,
     private readonly posting: WalletPostingService,
     private readonly settings: SettingsService,
+    private readonly transactions: TransactionRepository,
   ) {}
 
   // Pitch owners withdraw their balance. Anyone else only ever withdraws
@@ -222,55 +241,136 @@ export class WithdrawalService {
     }
 
     const reference = `WITHDRAWAL_${randomUUID()}`;
+    const meta = {
+      bankAccountId: bankAccount._id.toString(),
+      accountNumber: bankAccount.accountNumber,
+      bankName: bankAccount.bankName,
+      transferStatus: TRANSFER_STATUS.PENDING,
+      ...(earningsOnly && { earningsOnly: true }),
+    };
+    const bankView = { accountNumber: bankAccount.accountNumber, bankName: bankAccount.bankName, accountName: bankAccount.accountName };
+
+    // The money is set aside first (taken from the wallet), then sent.
+    if (earningsOnly) {
+      // Earnings and balance both checked inside the same write.
+      await this.posting.post([
+        {
+          walletId: wallet._id as Types.ObjectId,
+          type: TransactionType.DEBIT,
+          amount,
+          source: TransactionSource.WITHDRAWAL,
+          reference,
+          earnings: -amount,
+          metadata: meta,
+          initiatedBy: new Types.ObjectId(userId),
+        },
+      ]);
+    } else {
+      await this.walletService.debitWallet(wallet._id, amount, TransactionSource.WITHDRAWAL, reference, meta, new Types.ObjectId(userId));
+    }
 
     try {
-      const meta = {
-        bankAccountId: bankAccount._id.toString(),
-        accountNumber: bankAccount.accountNumber,
-        bankName: bankAccount.bankName,
-      };
-      if (earningsOnly) {
-        // Earnings and balance both checked inside the same write.
-        await this.posting.post([
-          {
-            walletId: wallet._id as Types.ObjectId,
-            type: TransactionType.DEBIT,
-            amount,
-            source: TransactionSource.WITHDRAWAL,
-            reference,
-            earnings: -amount,
-            metadata: meta,
-            initiatedBy: new Types.ObjectId(userId),
-          },
-        ]);
-      } else {
-        await this.walletService.debitWallet(wallet._id, amount, TransactionSource.WITHDRAWAL, reference, meta, new Types.ObjectId(userId));
-      }
-
-      const transferData = await this.paystackService.initiateTransfer(
-        amount,
-        bankAccount.paystackRecipientCode,
-        reference,
-        reason || 'Withdrawal',
-      );
-
+      const transferData = await this.paystackService.initiateTransfer(amount, bankAccount.paystackRecipientCode, reference, reason || 'Withdrawal');
       this.logger.log(`Withdrawal initiated successfully: ${reference}`);
+      return { message: 'Withdrawal request submitted successfully', reference, amount, status: TRANSFER_STATUS.PENDING, bankAccount: bankView, transferData };
+    } catch (error: unknown) {
+      this.logger.error(`Starting the transfer for withdrawal ${reference} failed: ${(error as Error)?.message}`);
+      return this.afterStartFailed(reference, amount, bankView);
+    }
+  }
 
+  // Paystack refused or didn't answer: was anything sent? Never sent → the
+  // money goes straight back; sent or unknown → it stays on its way and the
+  // webhook (or the check job) settles it.
+  private async afterStartFailed(reference: string, amount: number, bankView: Record<string, string>) {
+    let transfer: { status: string } | null;
+    try {
+      transfer = await this.paystackService.verifyTransfer(reference);
+    } catch {
       return {
-        message: 'Withdrawal request submitted successfully',
+        message: "We're confirming this withdrawal with the bank. If it doesn't go through, the money comes back to your wallet.",
         reference,
         amount,
-        bankAccount: {
-          accountNumber: bankAccount.accountNumber,
-          bankName: bankAccount.bankName,
-          accountName: bankAccount.accountName,
-        },
-        transferData,
+        status: TRANSFER_STATUS.PENDING,
+        bankAccount: bankView,
       };
-    } catch (error: any) {
-      this.logger.error(`Withdrawal failed: ${error.message}`);
-      throw new BadRequestException('Withdrawal request failed. Please try again later.');
     }
+    if (!transfer || ['failed', 'reversed', 'abandoned'].includes(transfer.status)) {
+      await this.returnToWallet(reference, TRANSFER_STATUS.FAILED, 'The transfer could not be started');
+      throw new CustomHttpException(
+        `The withdrawal couldn't be sent — nothing left your account and your ${naira(amount)} is back in your wallet. Please try again later.`,
+        HttpStatus.BAD_REQUEST,
+        { code: 'WITHDRAWAL_FAILED', reference },
+      );
+    }
+    if (transfer.status === 'success') await this.markSent(reference);
+    return { message: 'Withdrawal request submitted successfully', reference, amount, status: TRANSFER_STATUS.PENDING, bankAccount: bankView };
+  }
+
+  // ─── Settling a withdrawal (webhooks and the check job) ─────────────────
+  async markSent(reference: string): Promise<void> {
+    const tx = await this.withdrawal(reference);
+    if (!tx) return;
+    const status = tx.metadata?.transferStatus;
+    if (status === TRANSFER_STATUS.FAILED || status === TRANSFER_STATUS.REVERSED) {
+      // Money was returned and also sent: needs a person (no automatic clawback).
+      this.logger.error(`CRITICAL: withdrawal ${reference} reported sent after it was returned to the wallet — check with Paystack`);
+      return;
+    }
+    await this.transactions
+      .findRaw()
+      .updateOne({ _id: tx._id }, { $set: { status: 'SUCCESS', 'metadata.transferStatus': TRANSFER_STATUS.SUCCESS, 'metadata.settledAt': new Date() } })
+      .exec();
+  }
+
+  // The transfer failed or was reversed: the money comes back to the wallet —
+  // once, whatever arrives twice — and an organiser can withdraw it again.
+  async returnToWallet(reference: string, status: TRANSFER_STATUS.FAILED | TRANSFER_STATUS.REVERSED, reason: string): Promise<boolean> {
+    const tx = await this.withdrawal(reference);
+    if (!tx) return false;
+    await this.posting.post([
+      {
+        walletId: tx.walletId,
+        type: TransactionType.CREDIT,
+        amount: tx.amount,
+        source: TransactionSource.REFUND,
+        reference: `WITHDRAWAL_RETURNED_${reference}`,
+        ...(tx.metadata?.earningsOnly && { earnings: tx.amount }),
+        description: `Withdrawal returned: ${reason}`,
+        metadata: { withdrawal: reference, reason },
+      },
+    ]);
+    await this.transactions
+      .findRaw()
+      .updateOne({ _id: tx._id }, { $set: { 'metadata.transferStatus': status, 'metadata.settledAt': new Date(), 'metadata.returnReason': reason } })
+      .exec();
+    this.logger.log(`Withdrawal ${reference} returned to the wallet (${reason})`);
+    return true;
+  }
+
+  // Every 10 minutes: withdrawals still on their way after 15 minutes are
+  // checked with Paystack (a lost webhook, or a start we couldn't confirm).
+  @Cron(CronExpression.EVERY_10_MINUTES, { name: 'withdrawal-transfers' })
+  async checkPendingTransfers(now = new Date()): Promise<void> {
+    const pending = await this.transactions.findPendingWithdrawals(new Date(now.getTime() - CHECK_AFTER_MS), 50);
+    for (const tx of pending) {
+      try {
+        const transfer = await this.paystackService.verifyTransfer(tx.reference);
+        if (!transfer) await this.returnToWallet(tx.reference, TRANSFER_STATUS.FAILED, 'Paystack has no record of the transfer');
+        else if (transfer.status === 'success') await this.markSent(tx.reference);
+        else if (transfer.status === 'failed' || transfer.status === 'abandoned') await this.returnToWallet(tx.reference, TRANSFER_STATUS.FAILED, `Transfer ${transfer.status}`);
+        else if (transfer.status === 'reversed') await this.returnToWallet(tx.reference, TRANSFER_STATUS.REVERSED, 'Transfer reversed');
+        else if (now.getTime() - new Date(tx.createdAt ?? now).getTime() > STUCK_AFTER_MS) {
+          this.logger.error(`Withdrawal ${tx.reference} has been ${transfer.status} at Paystack for over 24 hours — needs a person`);
+        }
+      } catch (error: unknown) {
+        this.logger.warn(`Couldn't check withdrawal ${tx.reference} with Paystack: ${(error as Error)?.message}`);
+      }
+    }
+  }
+
+  private async withdrawal(reference: string): Promise<Transaction | null> {
+    return this.transactions.findOne({ reference, source: TransactionSource.WITHDRAWAL });
   }
 
   async deleteBankAccount(userId: string, bankAccountId: string) {
