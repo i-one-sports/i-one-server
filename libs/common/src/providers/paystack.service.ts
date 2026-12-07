@@ -222,6 +222,21 @@ export class PaystackService {
     }
   }
 
+  // What happened to a transfer we started, by its reference. `null` when
+  // Paystack has no transfer with that reference (it was never created);
+  // throws when Paystack can't be asked (network, 5xx) — then we don't know.
+  async verifyTransfer(reference: string): Promise<{ status: string; reference: string; amount: number } | null> {
+    try {
+      const { data } = await this.axios.get(`/transfer/verify/${encodeURIComponent(reference)}`);
+      return data.data;
+    } catch (error: unknown) {
+      const status = (error as { response?: { status?: number } })?.response?.status;
+      if (status === 404 || status === 400) return null;
+      this.logger.error('Failed to verify transfer', (error as { response?: { data?: unknown }; message?: string })?.response?.data ?? (error as Error)?.message);
+      throw error;
+    }
+  }
+
   // Refunds a previously successful transaction back to the payer's original
   // payment source. `amount` is kobo — omit for a full refund of the
   // original charge. Paystack processes this async on their end; a

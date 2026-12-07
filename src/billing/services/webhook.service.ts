@@ -10,6 +10,7 @@ import { MonthlyPassService } from './monthly-pass.service';
 import { WebhookEventRepository } from '../repositories/webhook-event.repository';
 import { TransactionRepository } from '../repositories/transaction.repository';
 import { WalletRepository } from '../repositories/wallet.repository';
+import { TRANSFER_STATUS, WithdrawalService } from './withdrawal.service';
 import { Types } from 'mongoose';
 import { TransactionSource, TransactionStatus } from '@app/common/schemas/transaction.schema';
 import { randomUUID } from 'crypto';
@@ -49,6 +50,7 @@ export class WebhookService {
     private readonly transactionRepository: TransactionRepository,
     private readonly walletRepository: WalletRepository,
     private readonly monthlyPassService: MonthlyPassService,
+    private readonly withdrawals: WithdrawalService,
   ) {}
 
   // Every delivery from a provider is stored (sanitised) BEFORE processing,
@@ -85,9 +87,11 @@ export class WebhookService {
     this.logger.log(`Received webhook event: ${event} | ref: ${parsed.reference}`);
 
     // One row per event. charge/transfer events are keyed by their reference;
-    // refund events by event + the refunded charge's reference.
+    // refund events by event + the refunded charge's reference; a transfer
+    // reversal by event + reference too — it arrives after transfer.success
+    // for the same reference and must not look like a repeat of it.
     const eventId =
-      parsed.kind === 'refund'
+      parsed.kind === 'refund' || event === 'transfer.reversed'
         ? `${event}_${parsed.reference ?? randomUUID()}`
         : (parsed.reference ?? `${event}_${randomUUID()}`);
 
@@ -304,44 +308,20 @@ export class WebhookService {
     return { outcome: WebhookOutcome.IGNORED, detail: 'charge with no matching payment and unrecognised metadata — check it' };
   }
 
-  private async handleTransferSuccess(data: any) {
+  private async handleTransferSuccess(data: ProviderData) {
     this.logger.log(`Transfer successful: ${data.reference}`);
-
-    await this.transactionRepository.findOneAndUpdate(
-      { reference: data.reference, source: TransactionSource.WITHDRAWAL },
-      { status: TransactionStatus.SUCCESS },
-    );
+    await this.withdrawals.markSent(String(data.reference));
   }
 
-  private async handleTransferFailed(data: any) {
+  // The money comes back to the wallet, once (WithdrawalService.returnToWallet).
+  private async handleTransferFailed(data: ProviderData) {
     this.logger.error(`Transfer failed: ${data.reference}`);
-    await this.refundWithdrawal(data, 'Withdrawal failed');
+    await this.withdrawals.returnToWallet(String(data.reference), TRANSFER_STATUS.FAILED, 'Withdrawal failed');
   }
 
-  private async handleTransferReversed(data: any) {
+  private async handleTransferReversed(data: ProviderData) {
     this.logger.warn(`Transfer reversed: ${data.reference}`);
-    await this.refundWithdrawal(data, 'Withdrawal reversed by Paystack');
+    await this.withdrawals.returnToWallet(String(data.reference), TRANSFER_STATUS.REVERSED, 'Withdrawal reversed by Paystack');
   }
 
-  private async refundWithdrawal(data: any, reason: string) {
-    const transaction = await this.transactionRepository.findOne({
-      reference: data.reference,
-      source: TransactionSource.WITHDRAWAL,
-    });
-
-    if (!transaction) return;
-
-    try {
-      await this.walletService.creditWallet(
-        transaction.walletId,
-        transaction.amount,
-        TransactionSource.REFUND,
-        `REFUND_${randomUUID()}`,
-        { originalReference: data.reference, reason, paystackData: data },
-      );
-      this.logger.log(`Refunded withdrawal: ${data.reference}`);
-    } catch (error: any) {
-      this.logger.error(`Failed to refund withdrawal ${data.reference}: ${error.message}`);
-    }
-  }
 }

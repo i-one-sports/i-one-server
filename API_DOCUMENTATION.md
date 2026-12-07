@@ -3471,9 +3471,17 @@ Withdraw funds to a bank account.
 - Owners: amount must be ≤ wallet balance
 - Organisers: amount ≥ ₦1,000 and ≤ `withdrawable`
 
-**Success Response** `201 Created**: Transfer initiation result from Paystack.
+**What happens to the money:** it leaves the wallet as soon as the withdrawal starts and is sent to the bank by Paystack. If the transfer fails or Paystack reverses it, **the whole amount comes back to the wallet automatically** (once — a transaction `WITHDRAWAL_RETURNED_<reference>`), and for an organiser it can be withdrawn again. Each withdrawal's transaction carries `metadata.transferStatus`: `PENDING` (on its way) → `SUCCESS` | `FAILED` | `REVERSED` (the last two: money returned). A withdrawal Paystack hasn't settled after 15 minutes is checked with Paystack every 10 minutes.
+
+**Success Response** `201 Created`:
+```json
+{ "message": "Withdrawal request submitted successfully", "reference": "WITHDRAWAL_…", "amount": 5000000, "status": "PENDING",
+  "bankAccount": { "accountNumber": "0123456789", "bankName": "GTB", "accountName": "…" }, "transferData": { … } }
+```
+If Paystack couldn't be reached to confirm the transfer started, `message` says it's being confirmed with the bank and `transferData` is absent; the money comes back by itself if it doesn't go through.
 
 **Error Responses**:
+- `400 WITHDRAWAL_FAILED` `{ reference }` — Paystack refused the transfer and nothing was sent: the money is **already back in the wallet**; try again later.
 - `400` — insufficient balance (owners)
 - `400 WITHDRAWAL_TOO_SMALL` `{ min }` / `400 MORE_THAN_WITHDRAWABLE` `{ available }` (organisers)
 - `403` — not an owner or organiser with entry fees
@@ -4321,9 +4329,9 @@ Receive and process events from a payment provider. **Called by the provider, no
 | `charge.success` (cancelled bill) | a per-player bill that was cancelled (`EXPIRED`, e.g. by the monthly pass migration) gets paid on a page the player still had open → refunded in full, credited to nobody (`metadata.neverCredited`); its `refund.processed` doesn't debit the owner |
 | `charge.success` (monthly pass) | metadata has `type: "MONTHLY_PASS"` + `passId` → activates the pass (30 days, queued after the player's current pass), credits the owner `baseAmount` (`MONTHLY_PASS`) and posts commission/fees to the platform wallet. A payment that can't become a pass (second charge, lapsed checkout, pitch no longer monthly) is refunded in full and credited to nobody. Refund events for those are matched by reference |
 | `charge.success` (wallet funding) | metadata has `type: "WALLET_FUNDING"` + `walletId` → credits the owner's wallet and marks the pending transaction as SUCCESS |
-| `transfer.success` | Marks the withdrawal transaction as SUCCESS |
-| `transfer.failed` | Refunds the debited wallet amount |
-| `transfer.reversed` | Refunds the debited wallet amount |
+| `transfer.success` | Withdrawal sent: `metadata.transferStatus: SUCCESS` |
+| `transfer.failed` | The amount comes back to the wallet, once (`WITHDRAWAL_RETURNED_<reference>`; an organiser's withdrawable earnings too); `transferStatus: FAILED` |
+| `transfer.reversed` | Same, `transferStatus: REVERSED`. Stored as its own event (`transfer.reversed_<reference>`), so a reversal after a success is never mistaken for a repeat |
 | `refund.pending` / `refund.processing` | Logged only — the payment is already `REFUND_PENDING` from the initial refund request (`POST /sessions/cancel/:sessionId` or `DELETE /sessions/leave/:sessionId`) |
 | `refund.processed` | Debits the owner's wallet by `baseAmount`, marks the `SessionPayment` as `REFUNDED`, and flips the session to `REFUNDED` once every paid member on it has cleared |
 | `refund.failed` | Marks the payment `REFUND_FAILED` — needs manual follow-up/retry, no automatic retry |
