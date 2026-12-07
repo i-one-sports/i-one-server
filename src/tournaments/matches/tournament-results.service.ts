@@ -19,6 +19,7 @@ import { TournamentRepository } from '../tournaments.repository';
 import { TournamentStateService } from '../tournament-state.service';
 import { TournamentAnnouncer, slotLabel } from '../tournament-announcer';
 import { TournamentMatchRepository } from '../fixtures/tournament-match.repository';
+import { TournamentStatsService } from '../stats/tournament-stats.service';
 import { TournamentRefereeRepository } from '../referees/tournament-referee.repository';
 import { isCounted, StandingTable, tableFor, tablesFor } from './standings';
 
@@ -78,6 +79,7 @@ export class TournamentResultsService {
     private readonly state: TournamentStateService,
     private readonly announcer: TournamentAnnouncer,
     private readonly referees: TournamentRefereeRepository,
+    private readonly playerStats: TournamentStatsService,
   ) {}
 
   // ─── After a result ─────────────────────────────────────────────────────
@@ -85,6 +87,8 @@ export class TournamentResultsService {
   async afterResult(match: TournamentMatch): Promise<void> {
     const t = await this.tournaments.findRaw().findById(match.tournament).lean<Tournament>().exec();
     if (!t) return;
+    // Player stats follow the result (counted, corrected or voided).
+    await this.playerStats.syncQuietly(match._id as Types.ObjectId);
     let bracketMoved = false;
     if (isCounted(match) && isKnockout(match.stage)) bracketMoved = await this.advance(match);
     if (match.groupKey && isCounted(match)) bracketMoved = (await this.fillFromGroup(t, match.groupKey)) || bracketMoved;
@@ -166,6 +170,7 @@ export class TournamentResultsService {
       { resultStatus: MATCH_RESULT_STATUS.CONFIRMED, confirmedBy: user, confirmedAt: new Date() },
     );
     if (!updated) throw conflict('This result just changed — refresh and try again');
+    await this.playerStats.syncQuietly(match._id as Types.ObjectId);
     await this.state.publish(t._id, 'match.updated');
     return { matchId, resultStatus: MATCH_RESULT_STATUS.CONFIRMED };
   }
@@ -186,6 +191,7 @@ export class TournamentResultsService {
       { resultStatus: MATCH_RESULT_STATUS.DISPUTED },
     );
     if (!updated) throw conflict('This result just changed — refresh and try again');
+    await this.playerStats.syncQuietly(match._id as Types.ObjectId); // voided until settled
     await this.state.publish(t._id, 'match.updated');
     if (!isKnockout(match.stage)) await this.state.publish(t._id, 'standings.updated');
     await this.announcer.announce(t, [{

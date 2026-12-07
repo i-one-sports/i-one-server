@@ -222,6 +222,11 @@ export class TournamentMatch extends AbstractDocument {
   @Prop({ type: Boolean })
   walkover?: boolean;
 
+  // When this match's player stats were last brought in line with its result
+  // (TournamentStatsService.sync); unset = not yet.
+  @Prop({ type: Date })
+  statsSyncedAt?: Date;
+
   createdAt?: Date;
   updatedAt?: Date;
 }

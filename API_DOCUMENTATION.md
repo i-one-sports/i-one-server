@@ -2741,6 +2741,13 @@ Organiser, when a match overruns: `{ "delayMin": 15 }` (1–240) pushes that mat
 #### GET /tournaments/:id/standings
 Guest-readable once published. `{ "tables": [{ "groupKey": "A" | null, "rows": [{ "teamId", "name", "position", "played", "won", "drawn", "lost", "goalsFor", "goalsAgainst", "goalDifference", "points", "seed" }] }] }` — the league table (`groupKey: null`) or one per group; empty for a straight knockout. Win 3, draw 1; order: points → goal difference → goals scored → head-to-head among the teams still level → seed. Disputed results wait until settled.
 
+#### GET /tournaments/:id/stats
+Signed in (it names players). The tournament's player leaderboard — the Golden Boot race.
+```json
+{ "players": [{ "position": 1, "user": { "_id": "…", "firstName": "Ada", "lastName": "…", "nickname": "ada9", "avatar": "…", "position": "ST" }, "matches": 3, "goals": 4, "assists": 1, "cleanSheets": 0, "wins": 2 }] }
+```
+Order: goals → assists → fewer matches. Counted results only (same rules as player stats below: a disputed match drops out until settled; a walkover adds nothing). Players with no counted match aren't listed. `400` invalid id · `401` signed out · `404` unknown tournament.
+
 ---
 
 ### Pitch owners: tournament bookings (T05)
@@ -2823,9 +2830,11 @@ Any user's stats — public profile lookup, not scoped to the caller.
   "draws": 2,
   "losses": 4,
   "cleanSheets": 3,
+  "tournaments": { "totalMatches": 3, "goals": 2, "assists": 1, "cleanSheets": 0, "wins": 2, "draws": 0, "losses": 1 },
   "playerOfSessionAwards": 2
 }
 ```
+- Every top-level number is **sessions + tournament matches** together. `tournaments` is the tournament part on its own (included in the top-level numbers, not on top of them).
 - `season` — `null` for all-time totals.
 - A penalty-shootout win counts in `wins`; shootout goals never count in `goals`.
 - `playerOfSessionAwards` — Player of the Session wins (see **Voting**). A shared award counts for each winner. With `season`, counts awards from votes that opened in that year.
@@ -2846,7 +2855,7 @@ The profile rating (out of 10) and how it's made. Public like stats.
 {
   "userId": "507f...",
   "rating": 5.7,
-  "window": { "sessions": 12, "of": 20 },
+  "window": { "sessions": 12, "of": 20, "tournamentMatches": 2 },
   "totals": {
     "goals": 14, "assists": 8, "cleanSheets": 0,
     "gamesPlayed": 20, "gamesWon": 12, "setWinPct": 60,
@@ -2865,7 +2874,7 @@ The profile rating (out of 10) and how it's made. Public like stats.
 }
 ```
 
-**How it's made** — over the player's **last 20 sessions** with a counted match (refereed, not disputed), the one that just finished included. Each part is how far the player is toward that part's cap, times its weight:
+**How it's made** — over the player's **last 20 sessions** with a counted match (refereed, not disputed), the one that just finished included. **A counted tournament match is one "session" here**: the window is the newest 20 of sessions and tournament matches together, and a tournament match adds 1 game played (1 won if won — on penalties too), its goals, assists and clean sheet, and counts as a session won if won. `window.sessions` is the total in the window, `window.tournamentMatches` how many of those are tournament matches. Vote shares are from sessions only. A player who has never played a tournament gets exactly the rating they had before. Each part is how far the player is toward that part's cap, times its weight:
 
 | Part | Max | Calculation |
 |---|---|---|
@@ -2886,7 +2895,9 @@ The profile rating (out of 10) and how it's made. Public like stats.
 
 **Where the numbers come from.** Stats are never self-reported and there is no endpoint to edit them. When a match result counts (see `resultStatus` under `GET /matches/details/:matchId`), one record per player is written: goals and assists from `goalScorers`, goals conceded, and won/drawn/lost. Records are never edited; the totals above are added up from them every time. A disputed result's records are marked void and drop out of the totals. A background job checks every minute for counted matches whose records weren't written (e.g. a crash mid-request) and writes them, and closes review windows that have run out.
 
-Not counted: matches with no referee (`UNOFFICIAL`), matches from before referees existed, and tournament matches. The old stored stats counters are no longer read.
+Not counted: matches with no referee (`UNOFFICIAL`) and matches from before referees existed. The old stored stats counters are no longer read.
+
+**Tournament matches** are counted the same way, in their own records: when a result is recorded (referee or organiser: counts at once; a captain's phone: counts at once, as sessions, while it waits for the other captain), one record per squad player of both teams. Goals and assists from `goalScorers` (shootout goals never count), conceded = the other team's score, won/drawn/lost from the winner (a knockout won on penalties is a win). A dispute voids them until the organiser settles it; a correction updates them; a walkover writes none (nobody played). They count in totals and rating as above, but not in session awards, badges or Player of the Session votes. The same every-minute job catches any result whose records weren't written.
 
 ---
 
