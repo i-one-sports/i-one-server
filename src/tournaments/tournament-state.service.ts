@@ -1,10 +1,11 @@
 import { HttpStatus, Injectable, Logger } from '@nestjs/common';
-import { CustomHttpException, Tournament, TournamentEventType, TournamentStatus } from '@app/common';
+import { CustomHttpException, Tournament, TournamentAwardPoll, TournamentEventType, TournamentStatus } from '@app/common';
 import { ClientSession, FilterQuery, Types, UpdateQuery } from 'mongoose';
 import { TournamentRepository } from './tournaments.repository';
 import { TournamentEventService } from './tournament-event.service';
 import { TeamRepository } from './teams.repository';
 import { TournamentMatchRepository } from './fixtures/tournament-match.repository';
+import { TournamentAwardPollRepository } from './awards/tournament-award.repository';
 import { fixturesPublished } from './tournament-snapshot';
 import { toTournamentSnapshot } from './tournament-snapshot';
 
@@ -48,6 +49,7 @@ export class TournamentStateService {
     private readonly events: TournamentEventService,
     private readonly teams: TeamRepository,
     private readonly matches: TournamentMatchRepository,
+    private readonly awardPolls: TournamentAwardPollRepository,
   ) {}
 
   // Moves the tournament from one of `from` to `to` in one atomic update:
@@ -92,6 +94,12 @@ export class TournamentStateService {
     return updated;
   }
 
+  // The awards poll for the snapshot: undefined (left out) until COMPLETED,
+  // then null until voting opens.
+  async awardsFor(t: Pick<Tournament, '_id' | 'status'>): Promise<TournamentAwardPoll | null | undefined> {
+    return t.status === TournamentStatus.COMPLETED ? this.awardPolls.forTournament(t._id) : undefined;
+  }
+
   // Sends the tournament's public snapshot to everyone watching. Never
   // throws: the write has already happened; a missed event is corrected by
   // the next one (each carries the full snapshot).
@@ -110,6 +118,7 @@ export class TournamentStateService {
           doc,
           await this.teams.findActive(doc._id),
           fixturesPublished(doc.status) ? await this.matches.forTournament(doc._id) : undefined,
+          await this.awardsFor(doc),
         ),
         at: new Date().toISOString(),
       });

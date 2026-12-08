@@ -48,6 +48,7 @@ describe('TournamentStateService', () => {
       { emit } as unknown as TournamentEventService,
       { findActive: jest.fn().mockResolvedValue([]) } as never,
       { forTournament: jest.fn().mockResolvedValue([]) } as never,
+      { forTournament: jest.fn().mockResolvedValue(null) } as never,
     );
   });
 

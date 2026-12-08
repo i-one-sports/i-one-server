@@ -20,6 +20,7 @@ import { TournamentStateService } from '../tournament-state.service';
 import { TournamentAnnouncer, slotLabel } from '../tournament-announcer';
 import { TournamentMatchRepository } from '../fixtures/tournament-match.repository';
 import { TournamentStatsService } from '../stats/tournament-stats.service';
+import { TournamentAwardsService } from '../awards/tournament-awards.service';
 import { TournamentRefereeRepository } from '../referees/tournament-referee.repository';
 import { isCounted, StandingTable, tableFor, tablesFor } from './standings';
 
@@ -80,6 +81,7 @@ export class TournamentResultsService {
     private readonly announcer: TournamentAnnouncer,
     private readonly referees: TournamentRefereeRepository,
     private readonly playerStats: TournamentStatsService,
+    private readonly awards: TournamentAwardsService,
   ) {}
 
   // ─── After a result ─────────────────────────────────────────────────────
@@ -143,6 +145,9 @@ export class TournamentResultsService {
     if (!all.length || !all.every(isCounted)) return;
     const done = await this.state.transition(tournamentId, S.LIVE, S.COMPLETED).catch(() => null); // only one caller moves it
     if (done) this.logger.log(`Tournament ${tournamentId} completed`);
+    // Opens now if no result can still be disputed; otherwise the awards job
+    // opens it once the last 10-minute window is over.
+    if (done) await this.awards.openQuietly(tournamentId);
   }
 
   // ─── Standings ───────────────────────────────────────────────────────────

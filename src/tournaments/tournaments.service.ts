@@ -392,6 +392,7 @@ export class TournamentsService {
         { ...tournament, organizer: tournament.organizer?._id } as Tournament,
         await this.teams.findActive(tournament._id),
         await this.publishedMatches(tournament._id, tournament.status),
+        await this.state.awardsFor(tournament),
       ),
       organizer: tournament.organizer,
       isOrganiser: !!viewerId && organiserId === viewerId,
@@ -402,7 +403,12 @@ export class TournamentsService {
   async publicSnapshot(id: string): Promise<TournamentSnapshot> {
     const tournament = await this.tournaments.findRaw().findById(oid(id)).lean<Tournament>().exec();
     if (!tournament || !this.canSee(tournament)) throw new CustomHttpException('Tournament not found', HttpStatus.NOT_FOUND);
-    return toTournamentSnapshot(tournament, await this.teams.findActive(tournament._id), await this.publishedMatches(tournament._id, tournament.status));
+    return toTournamentSnapshot(
+      tournament,
+      await this.teams.findActive(tournament._id),
+      await this.publishedMatches(tournament._id, tournament.status),
+      await this.state.awardsFor(tournament),
+    );
   }
 
   // Who may open the live stream: anyone who may see the tournament.
