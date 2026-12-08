@@ -14,6 +14,7 @@ export * from './schemas/group.schema';
 export * from './schemas/tournament.schema';
 export * from './schemas/tournament-match.schema';
 export * from './schemas/tournament-referee.schema';
+export * from './schemas/tournament-player-stat.schema';
 export * from './schemas/wallet.schema';
 export * from './schemas/transaction.schema';
 export * from './schemas/ledger-entry.schema';

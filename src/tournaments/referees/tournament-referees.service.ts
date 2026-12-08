@@ -19,6 +19,7 @@ import { TeamRepository } from '../teams.repository';
 import { TournamentRepository } from '../tournaments.repository';
 import { TournamentMatchRepository } from '../fixtures/tournament-match.repository';
 import { TournamentRefereeRepository } from './tournament-referee.repository';
+import { TournamentMatchEventService } from '../matches/tournament-match-event.service';
 
 const S = TournamentStatus;
 // Referees can be lined up from when entries open until play ends.
@@ -55,6 +56,7 @@ export class TournamentRefereesService {
     private readonly matches: TournamentMatchRepository,
     private readonly users: UserRepository,
     private readonly outbox: NotificationOutboxService,
+    private readonly matchEvents: TournamentMatchEventService,
   ) {}
 
   // Organiser picks an i-One user to referee a pitch on their own phone.
@@ -204,6 +206,12 @@ export class TournamentRefereesService {
       actor,
     );
     if (!updated) throw new CustomHttpException('This match just changed — refresh and try again', HttpStatus.CONFLICT);
+    await this.matchEvents.emit({
+      type: 'referee_changed',
+      matchId: updated._id.toString(),
+      tournamentId: t._id.toString(),
+      referee: next ? next._id.toString() : null,
+    });
     return { matchId: updated._id.toString(), referee: next ? this.toPublic(next, t) : null };
   }
 

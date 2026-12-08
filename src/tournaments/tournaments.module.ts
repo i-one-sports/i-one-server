@@ -28,6 +28,11 @@ import { FixturesService } from './fixtures/fixtures.service';
 import { TournamentFixturesController, TournamentMatchesController, TournamentRefereeInvitesController } from './fixtures/fixtures.controller';
 import { TournamentRefereeRepository } from './referees/tournament-referee.repository';
 import { TournamentRefereesService } from './referees/tournament-referees.service';
+import { TournamentRecordingService } from './matches/tournament-recording.service';
+import { TournamentResultsService } from './matches/tournament-results.service';
+import { TournamentMatchEventService } from './matches/tournament-match-event.service';
+import { TournamentStatsService } from './stats/tournament-stats.service';
+import { TournamentRecordingController, TournamentResultsController } from './matches/tournament-recording.controller';
 import { TeamRepository } from './teams.repository';
 import { TournamentRepository } from './tournaments.repository';
 import { TournamentsService } from './tournaments.service';
@@ -65,6 +70,8 @@ import { TournamentEntryJobsService } from './tournament-entry-jobs.service';
     TournamentFixturesController,
     TournamentRefereeInvitesController,
     TournamentMatchesController,
+    TournamentRecordingController,
+    TournamentResultsController,
   ],
   providers: [
     TournamentRepository,
@@ -84,6 +91,10 @@ import { TournamentEntryJobsService } from './tournament-entry-jobs.service';
     TournamentRefereeRepository,
     TournamentRefereesService,
     FixturesService,
+    TournamentMatchEventService,
+    TournamentResultsService,
+    TournamentRecordingService,
+    TournamentStatsService,
   ],
   exports: [TournamentsService, TournamentStateService],
 })
