@@ -1,3 +1,4 @@
+import { PitchAvailabilityModule } from 'src/locations/availability/pitch-availability.module';
 import { SetsModule } from 'src/sets/sets.module';
 import {
   Location,
@@ -28,6 +29,7 @@ import { NotificationsModule } from 'src/notifications/notifications.module';
 
 @Module({
   imports: [
+    PitchAvailabilityModule,
     MongooseModule.forFeature([
       { name: Session.name, schema: SessionSchema },
       { name: User.name, schema: UserSchema },

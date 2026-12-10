@@ -19,6 +19,7 @@ import { MonthlyPassService } from 'src/billing/services/monthly-pass.service';
 import { Types } from 'mongoose';
 import { CacheService } from 'src/cache/cache.service';
 
+import { PitchAvailabilityService } from './availability/pitch-availability.service';
 @Injectable()
 export class LocationsService {
   // Redis-backed (not in-process) so the exact-name cache stays correct and
@@ -36,6 +37,7 @@ export class LocationsService {
     private readonly withdrawalService: WithdrawalService,
     private readonly cacheService: CacheService,
     private readonly monthlyPassService: MonthlyPassService,
+    private readonly availability: PitchAvailabilityService,
   ) {}
 
   private nameSearchCacheKey(nameLower: string): string {
@@ -323,6 +325,7 @@ export class LocationsService {
       { openingHour: dto.openingHour, closingHour: dto.closingHour },
     );
     await this.cacheService.delete(this.nameSearchCacheKey(location.nameLower));
+    await this.availability.changed([locationId]); // the calendar shows the hours
 
     return { message: 'Opening hours updated', location: updated };
   }

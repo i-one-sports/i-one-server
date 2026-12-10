@@ -1,13 +1,16 @@
 import { HttpStatus, Injectable, Logger } from '@nestjs/common';
 import { CustomHttpException, Tournament, TournamentAwardPoll, TournamentEventType, TournamentStatus } from '@app/common';
 import { ClientSession, FilterQuery, Types, UpdateQuery } from 'mongoose';
-import { TournamentRepository } from './tournaments.repository';
+import { HOLDING_STATUSES, TournamentRepository } from './tournaments.repository';
 import { TournamentEventService } from './tournament-event.service';
 import { TeamRepository } from './teams.repository';
 import { TournamentMatchRepository } from './fixtures/tournament-match.repository';
 import { TournamentAwardPollRepository } from './awards/tournament-award.repository';
+import { PitchAvailabilityService } from 'src/locations/availability/pitch-availability.service';
 import { fixturesPublished } from './tournament-snapshot';
 import { toTournamentSnapshot } from './tournament-snapshot';
+
+const holds = (status: TournamentStatus) => HOLDING_STATUSES.includes(status);
 
 const S = TournamentStatus;
 
@@ -50,6 +53,7 @@ export class TournamentStateService {
     private readonly teams: TeamRepository,
     private readonly matches: TournamentMatchRepository,
     private readonly awardPolls: TournamentAwardPollRepository,
+    private readonly availability: PitchAvailabilityService,
   ) {}
 
   // Moves the tournament from one of `from` to `to` in one atomic update:
@@ -90,8 +94,18 @@ export class TournamentStateService {
       );
     }
 
-    if (!options.tx) await this.publish(updated, 'status.changed');
+    if (!options.tx) {
+      // A move into or out of holding the pitches changes their calendars.
+      // Inside a transaction the caller does this after it commits.
+      if (fromList.some((f) => holds(f) !== holds(to))) await this.pitchesChanged(updated);
+      await this.publish(updated, 'status.changed');
+    }
     return updated;
+  }
+
+  // Tells the pitch calendars (availability cache) this tournament's holds changed.
+  async pitchesChanged(t: Pick<Tournament, 'pitches'>): Promise<void> {
+    await this.availability.changed((t.pitches ?? []).map((p) => p.location));
   }
 
   // The awards poll for the snapshot: undefined (left out) until COMPLETED,

@@ -1,3 +1,4 @@
+import { PitchAvailabilityModule } from 'src/locations/availability/pitch-availability.module';
 import {
   Location,
   LocationSchema,
@@ -56,6 +57,7 @@ import { TournamentEntryJobsService } from './tournament-entry-jobs.service';
 
 @Module({
   imports: [
+    PitchAvailabilityModule,
     NotificationsModule,
     BillingModule,
     SettingsModule,
