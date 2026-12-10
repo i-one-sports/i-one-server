@@ -17,6 +17,7 @@ import {
   VotedAward,
 } from '@app/common';
 import { FixtureView, toFixtureView } from './fixtures/fixture-view';
+import { fitShape, fitsOn, schedulePitches } from './fixtures/fits';
 import { StandingTable, tablesFor } from './matches/standings';
 
 // A registered team as anyone may see it: no people, just the name, how
@@ -81,6 +82,11 @@ export interface TournamentSnapshot {
   cancelledReason: string | null;
   // true once the organiser confirmed teams and the entry money was released to them.
   fundsReleased: boolean;
+  // PENDING_PITCH_APPROVAL only (else null): how the owners' answers stand.
+  // fits: every match fits on the days not declined (so once nothing is
+  // waiting, on the approved days). false → "not enough pitch time: add a
+  // pitch or a day, or move back to draft".
+  approval: ApprovalSummary | null;
   // Teams still in the tournament, in registration order. Present on the
   // detail page and every live event; left out of lists.
   teams?: TeamSummary[];
@@ -124,6 +130,25 @@ export function toAwardsSummary(poll: TournamentAwardPoll): AwardsSummary {
 }
 
 const iso = (d: Date | string) => new Date(d).toISOString();
+
+export interface ApprovalSummary {
+  pendingDays: number; // waiting for an owner
+  suggestedDays: number; // waiting for the organiser to answer other hours
+  declinedDays: number;
+  fits: boolean;
+}
+
+export function approvalSummary(t: Tournament): ApprovalSummary | null {
+  if (t.status !== TournamentStatus.PENDING_PITCH_APPROVAL) return null;
+  const days = (t.pitches ?? []).flatMap((p) => p.days ?? []);
+  const count = (status: TournamentPitchDayStatus) => days.filter((d) => d.status === status).length;
+  return {
+    pendingDays: count(TournamentPitchDayStatus.PENDING),
+    suggestedDays: count(TournamentPitchDayStatus.SUGGESTED),
+    declinedDays: count(TournamentPitchDayStatus.DECLINED),
+    fits: fitsOn(fitShape(t), schedulePitches(t.pitches ?? [])),
+  };
+}
 
 export interface BookingDayView {
   date: string;
@@ -203,6 +228,7 @@ export function toTournamentSnapshot(t: Tournament, teams?: Team[], matches?: To
     decisionDeadline: t.decisionDeadline ? iso(t.decisionDeadline) : null,
     cancelledReason: t.cancelledReason ?? null,
     fundsReleased: !!t.fundsReleasedAt,
+    approval: approvalSummary(t),
     ...(teams && { teams: teams.map(toTeamSummary) }),
     fixturesPublished: published,
     ...(published && matches && teams && {

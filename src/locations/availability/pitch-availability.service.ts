@@ -66,6 +66,20 @@ export class PitchAvailabilityService {
     return fresh;
   }
 
+  // The same month without one tournament's holds, for its organiser (so
+  // their own approved days don't show as clashes while they look for a
+  // replacement pitch). Rare: read straight from the database, not cached.
+  async forMonthExcluding(locationId: string, month: string, tournamentId: string, viewerId: string | undefined, now = new Date()): Promise<PitchAvailability> {
+    if (!Types.ObjectId.isValid(locationId)) throw new CustomHttpException('Invalid pitch id', HttpStatus.BAD_REQUEST);
+    if (!Types.ObjectId.isValid(tournamentId)) throw new CustomHttpException('Invalid tournament id', HttpStatus.BAD_REQUEST);
+    const range = monthRange(month, now);
+    const tournament = await this.tournaments.findById(tournamentId).select('organizer').lean<Pick<Tournament, 'organizer'>>().exec();
+    if (!tournament || !viewerId || tournament.organizer.toString() !== viewerId) {
+      throw new CustomHttpException("Only the tournament's organiser can leave out its holds", HttpStatus.FORBIDDEN);
+    }
+    return this.compute(new Types.ObjectId(locationId), month, range, new Types.ObjectId(tournamentId));
+  }
+
   // Call after anything that changes what's held at these pitches is saved.
   // Never throws: the change already happened; the 5-minute expiry covers a
   // missed bump.
@@ -74,7 +88,12 @@ export class PitchAvailabilityService {
     await Promise.all(ids.map((id) => this.quietly(() => this.cache.incr(versionKey(id)), 0)));
   }
 
-  private async compute(location: Types.ObjectId, month: string, { start, end }: { start: Date; end: Date }): Promise<PitchAvailability> {
+  private async compute(
+    location: Types.ObjectId,
+    month: string,
+    { start, end }: { start: Date; end: Date },
+    excludeTournament?: Types.ObjectId,
+  ): Promise<PitchAvailability> {
     const pitch = await this.locations.findById(location).select('openingHour closingHour').lean<Pick<Location, 'openingHour' | 'closingHour'>>().exec();
     if (!pitch) throw new CustomHttpException('Pitch not found', HttpStatus.NOT_FOUND);
 
@@ -88,6 +107,7 @@ export class PitchAvailabilityService {
       // day, or the hours outside an owner's suggestion, are free).
       this.tournaments
         .find({
+          ...(excludeTournament && { _id: { $ne: excludeTournament } }),
           status: { $in: HOLDING_STATUSES },
           pitches: {
             $elemMatch: {

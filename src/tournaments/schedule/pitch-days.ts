@@ -1,4 +1,4 @@
-import { TournamentDay, TournamentPitchDayStatus, TournamentPitchStatus } from '@app/common';
+import { TournamentDay, TournamentPitch, TournamentPitchDay, TournamentPitchDayStatus, TournamentPitchStatus } from '@app/common';
 
 // Rules for the days of a pitch booking (TournamentPitch.days), shared by
 // create/edit, submit, owner decisions, fixtures and the migration. Pure.
@@ -19,6 +19,11 @@ export interface BookingDay {
 }
 
 export const isHeld = (day: Pick<BookingDay, 'status'>) => HELD_DAY_STATUSES.includes(day.status);
+
+// Days still waiting for an answer: from the owner (PENDING) or from the
+// organiser on the owner's other hours (SUGGESTED).
+export const WAITING_DAY_STATUSES = [D.PENDING, D.SUGGESTED];
+export const isWaiting = (day: Pick<BookingDay, 'status'>) => WAITING_DAY_STATUSES.includes(day.status);
 
 // The booking's summary status: DECLINED when nothing is held, PENDING while
 // any day awaits an answer (from the owner, or from the organiser on a
@@ -82,4 +87,30 @@ export function legacyBookingDays(
     ...(booking.decidedAt && status !== D.PENDING && { decidedAt: booking.decidedAt }),
     ...(booking.declineReason && status === D.DECLINED && { declineReason: booking.declineReason }),
   }));
+}
+
+// A booking with new days: its summary status and hire follow them.
+export function withDays(booking: TournamentPitch, days: TournamentPitchDay[], now: Date): TournamentPitch {
+  const status = bookingStatus(days);
+  return {
+    ...booking,
+    days,
+    status,
+    hireTotal: hireTotalOf(booking.hirePerHour, days.filter(isHeld)),
+    ...(status !== TournamentPitchStatus.PENDING && { decidedAt: now }),
+  };
+}
+
+// The tournament's days and first start / last finish from its bookings'
+// held days (all asked days when none is held, e.g. a draft whose only
+// pitch was declined, so it still shows its dates).
+export function tournamentTimes(pitches: Array<Pick<TournamentPitch, 'days'>>): { days: TournamentDay[]; startsAt: Date; endsAt: Date } {
+  const asked = pitches.flatMap((p) => p.days ?? []);
+  const held = asked.filter(isHeld);
+  const days = deriveDays(held.length ? held : asked);
+  return {
+    days,
+    startsAt: days[0].startsAt,
+    endsAt: days.reduce((latest, d) => (d.endsAt > latest ? d.endsAt : latest), days[0].endsAt),
+  };
 }

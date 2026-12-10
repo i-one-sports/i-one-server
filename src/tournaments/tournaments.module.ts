@@ -44,6 +44,8 @@ import { TournamentRecordingController, TournamentResultsController } from './ma
 import { TeamRepository } from './teams.repository';
 import { TournamentRepository } from './tournaments.repository';
 import { TournamentsService } from './tournaments.service';
+import { TournamentApprovalsService } from './approvals/tournament-approvals.service';
+import { PitchHoldsService } from './approvals/pitch-holds.service';
 import { TournamentStateService } from './tournament-state.service';
 import { TournamentEventService } from './tournament-event.service';
 import { TournamentsController } from './tournaments.controller';
@@ -92,6 +94,8 @@ import { TournamentEntryJobsService } from './tournament-entry-jobs.service';
     SessionRepository,
     UserRepository,
     TournamentsService,
+    TournamentApprovalsService,
+    PitchHoldsService,
     TournamentStateService,
     TournamentEventService,
     TournamentAnnouncer,
