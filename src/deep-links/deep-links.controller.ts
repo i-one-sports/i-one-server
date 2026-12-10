@@ -23,7 +23,7 @@ export class DeepLinksController {
         details: [
           {
             appID: `${teamId}.${bundleId}`,
-            paths: ['/sessions/*'],
+            paths: ['/sessions/*', '/tournaments/*'],
           },
         ],
       },

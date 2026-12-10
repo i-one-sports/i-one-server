@@ -4539,7 +4539,7 @@ Everything about a payment is stored, with secrets removed. Nothing here needs t
 
 ## Universal / App Links
 
-Serves the platform link-verification files that let iOS/Android open the app directly (instead of a browser) when a user taps a shared session link (`https://<link-domain>/sessions/:sessionId`).
+Serves the platform link-verification files that let iOS/Android open the app directly (instead of a browser) when a user taps a shared session link (`https://<link-domain>/sessions/:sessionId`) or tournament link (`https://<link-domain>/tournaments/:tournamentId`). The organiser shares the tournament link; the app opens the tournament (guest-readable), and after sign-in the player creates a team (`POST /tournaments/:id/teams`) or joins one with its code.
 
 **Not under the `/i-one` prefix** — these are fetched directly by the OS (Apple's CDN / Android's Digital Asset Links verifier) at the domain root, so `app.setGlobalPrefix('i-one', { exclude: [...] })` excludes both paths in `main.ts`.
 
@@ -4554,7 +4554,7 @@ Apple App Site Association (AASA) file. Built from `APPLE_TEAM_ID` + `APPLE_BUND
   "applinks": {
     "apps": [],
     "details": [
-      { "appID": "<APPLE_TEAM_ID>.<APPLE_BUNDLE_ID>", "paths": ["/sessions/*"] }
+      { "appID": "<APPLE_TEAM_ID>.<APPLE_BUNDLE_ID>", "paths": ["/sessions/*", "/tournaments/*"] }
     ]
   }
 }
