@@ -7,12 +7,13 @@ import {
   Location,
   SESSION_STATUS,
   Tournament,
-  TournamentPitchStatus,
+  TournamentPitchDay,
 } from '@app/common';
 import { Session } from '@app/common/schemas/session.schema';
 import { lagosMidnight, lagosParts } from '@app/common/utils/lagos-time';
 import { CacheService } from 'src/cache/cache.service';
 import { HOLDING_STATUSES } from 'src/tournaments/tournaments.repository';
+import { HELD_DAY_STATUSES, isHeld } from 'src/tournaments/schedule/pitch-days';
 
 export type BusyKind = 'SESSION' | 'TOURNAMENT';
 
@@ -31,7 +32,6 @@ const MONTHS_AHEAD = 12;
 // Same rules as the booking clash checks (SessionRepository.findAnyClash,
 // TournamentRepository.findAnyClash), so the calendar and submit agree.
 const NOT_HOLDING_SESSION = [SESSION_STATUS.CANCELLED, SESSION_STATUS.REFUNDED];
-const HOLDING_PITCH = [TournamentPitchStatus.PENDING, TournamentPitchStatus.APPROVED];
 
 const versionKey = (locationId: string) => `pitch-availability-v:${locationId}`;
 const monthKey = (locationId: string, version: string, month: string) => `pitch-availability:${locationId}:${version}:${month}`;
@@ -84,22 +84,30 @@ export class PitchAvailabilityService {
         .select('startTime stopTime')
         .lean<Array<{ startTime: Date; stopTime: Date }>>()
         .exec(),
+      // Each booking of this pitch holds only its own held days (a declined
+      // day, or the hours outside an owner's suggestion, are free).
       this.tournaments
         .find({
           status: { $in: HOLDING_STATUSES },
-          pitches: { $elemMatch: { location, status: { $in: HOLDING_PITCH } } },
-          days: { $elemMatch: { startsAt: { $lt: end }, endsAt: { $gt: start } } },
+          pitches: {
+            $elemMatch: {
+              location,
+              days: { $elemMatch: { status: { $in: HELD_DAY_STATUSES }, startsAt: { $lt: end }, endsAt: { $gt: start } } },
+            },
+          },
         })
-        .select('days.startsAt days.endsAt')
-        .lean<Array<{ days: Array<{ startsAt: Date; endsAt: Date }> }>>()
+        .select('pitches.location pitches.days.status pitches.days.startsAt pitches.days.endsAt')
+        .lean<Array<{ pitches: Array<{ location: Types.ObjectId; days: Array<Pick<TournamentPitchDay, 'status' | 'startsAt' | 'endsAt'>> }> }>>()
         .exec(),
     ]);
 
     const busy = [
       ...sessions.map((s) => ({ start: new Date(s.startTime), end: new Date(s.stopTime), kind: 'SESSION' as const })),
       ...tournaments.flatMap((t) =>
-        t.days
-          .filter((d) => new Date(d.startsAt) < end && new Date(d.endsAt) > start)
+        t.pitches
+          .filter((p) => location.equals(p.location))
+          .flatMap((p) => p.days ?? [])
+          .filter((d) => isHeld(d) && new Date(d.startsAt) < end && new Date(d.endsAt) > start)
           .map((d) => ({ start: new Date(d.startsAt), end: new Date(d.endsAt), kind: 'TOURNAMENT' as const })),
       ),
     ]

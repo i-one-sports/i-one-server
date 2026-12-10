@@ -7,6 +7,8 @@ import {
   TournamentMatch,
   TournamentFeeMode,
   TournamentFormat,
+  TournamentPitchDay,
+  TournamentPitchDayStatus,
   TournamentPitchStatus,
   TournamentPrizeType,
   TournamentStatus,
@@ -66,6 +68,7 @@ export interface TournamentSnapshot {
     hirePerHour: number | null; // kobo, display only; null = owner hasn't set a price
     hireTotal: number | null; // kobo, display only
     status: TournamentPitchStatus;
+    days: BookingDayView[]; // this pitch's own days, each decided on its own
   }>;
   pitchHireTotal: number; // kobo, display only — the organiser pays owners directly
   // false when a pitch has no price yet: show "agree the price with the owner"
@@ -122,6 +125,31 @@ export function toAwardsSummary(poll: TournamentAwardPoll): AwardsSummary {
 
 const iso = (d: Date | string) => new Date(d).toISOString();
 
+export interface BookingDayView {
+  date: string;
+  startTime: string; // hours held now (asked, suggested or agreed)
+  mustFinishBy: string;
+  startsAt: string;
+  endsAt: string;
+  status: TournamentPitchDayStatus;
+  askedStartTime: string | null; // set when the owner suggested other hours
+  askedMustFinishBy: string | null;
+  declineReason: string | null;
+}
+
+export const bookingDaysView = (days: TournamentPitchDay[]): BookingDayView[] =>
+  days.map((d) => ({
+    date: d.date,
+    startTime: d.startTime,
+    mustFinishBy: d.mustFinishBy,
+    startsAt: iso(d.startsAt),
+    endsAt: iso(d.endsAt),
+    status: d.status,
+    askedStartTime: d.askedStartTime ?? null,
+    askedMustFinishBy: d.askedMustFinishBy ?? null,
+    declineReason: d.declineReason ?? null,
+  }));
+
 const PUBLISHED = [TournamentStatus.SCHEDULED, TournamentStatus.LIVE, TournamentStatus.COMPLETED];
 export const fixturesPublished = (status: TournamentStatus) => PUBLISHED.includes(status);
 
@@ -134,6 +162,7 @@ export function toTournamentSnapshot(t: Tournament, teams?: Team[], matches?: To
     hirePerHour: p.hirePerHour ?? null,
     hireTotal: p.hireTotal ?? null,
     status: p.status,
+    days: bookingDaysView(p.days ?? []),
   }));
   const active = pitches.filter((p) => p.status !== TournamentPitchStatus.DECLINED);
   const teamsRegistered = t.registeredTeams?.length ?? 0;

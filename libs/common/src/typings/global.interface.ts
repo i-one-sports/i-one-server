@@ -94,6 +94,15 @@ export enum TournamentPitchStatus {
   DECLINED = 'DECLINED',
 }
 
+// One day of a pitch booking. SUGGESTED: the owner offered other hours and
+// the organiser hasn't answered yet.
+export enum TournamentPitchDayStatus {
+  PENDING = 'PENDING',
+  APPROVED = 'APPROVED',
+  DECLINED = 'DECLINED',
+  SUGGESTED = 'SUGGESTED',
+}
+
 export interface MatchScoreUpdateEvent {
   type?: 'score';
   matchId: string | Types.ObjectId;

@@ -25,7 +25,7 @@ export const formatNaira = (kobo: number) => `₦${(kobo / 100).toLocaleString('
 export const slotLabel = (at: Date) => `${dayLabel.format(at)}, ${lagosTimeLabel(at)}`;
 
 // "Sat 21 Nov, 2:00 PM – 5:00 PM (+1 more day)" in Lagos time.
-export function whenLabel(t: Pick<Tournament, 'days'>): string {
+export function whenLabel(t: { days: Array<{ startsAt: Date; endsAt: Date }> }): string {
   const first = t.days[0];
   if (!first) return '';
   const more = t.days.length > 1 ? ` (+${t.days.length - 1} more day${t.days.length > 2 ? 's' : ''})` : '';
@@ -79,7 +79,8 @@ export class TournamentAnnouncer {
           variables: {
             firstName: contact.firstName || 'there',
             tournamentName: t.name,
-            when: whenLabel(t),
+            // About one pitch: that booking's own days.
+            when: whenLabel(item.pitch?.days?.length ? item.pitch : t),
             pitchName: item.pitch?.name ?? '',
             hire: item.pitch ? hireLabel(item.pitch) : '',
             decision: '',

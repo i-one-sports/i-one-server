@@ -187,7 +187,8 @@ describe('tournament results (e2e)', () => {
     // The day's finish time is soon after third place: 4 hours later is more than an hour past it.
     await ctx.connection.collection('tournaments').updateOne(
       { _id: new Types.ObjectId(t.id) },
-      { $set: { 'days.0.endsAt': new Date(Date.parse(third.slotStart) + 3 * 60 * 60_000) } },
+      // The pitch's own day is what reschedule checks against.
+      { $set: { 'days.0.endsAt': new Date(Date.parse(third.slotStart) + 3 * 60 * 60_000), 'pitches.0.days.0.endsAt': new Date(Date.parse(third.slotStart) + 3 * 60 * 60_000) } },
     );
     await ctx.agent.post(`/i-one/tournaments/${t.id}/reschedule-from/${third._id}`).set('Cookie', t.organiser.cookie).send({ delayMin: 240 }).expect(409)
       .expect((r) => expect(r.body.details.code).toBe('RESCHEDULE_TOO_LATE'));

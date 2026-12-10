@@ -15,6 +15,7 @@ import {
   Max,
   MaxLength,
   Min,
+  ValidateIf,
   ValidateNested,
 } from 'class-validator';
 import { Type } from 'class-transformer';
@@ -77,6 +78,13 @@ export class TournamentFormatDto {
   @Min(0)
   @Max(60)
   changeoverMin?: number;
+}
+
+// One pitch and the days the organiser wants it ("your playing days at
+// Lakowe Turf"). Each day is decided by the pitch owner on its own.
+export class TournamentPitchRequestDto {
+  @IsMongoId()
+  locationId: string;
 
   @ValidateNested({ each: true })
   @Type(() => TournamentDayDto)
@@ -86,12 +94,30 @@ export class TournamentFormatDto {
 }
 
 export class EstimateTournamentDto extends TournamentFormatDto {
+  // The tournament's days. Required unless `pitches` is sent (then they're
+  // worked out from the pitches' days).
+  @ValidateIf((o: EstimateTournamentDto) => o.pitches === undefined)
+  @ValidateNested({ each: true })
+  @Type(() => TournamentDayDto)
+  @ArrayMinSize(1)
+  @ArrayMaxSize(14)
+  days?: TournamentDayDto[];
+
   // How many pitches the organiser has picked so far (shows options up to it).
   @IsOptional()
   @IsInt()
   @Min(1)
   @Max(16)
   pitchCount?: number;
+
+  // The pitches picked so far with their own days: `pickedFits` then says
+  // whether every match fits on exactly these.
+  @IsOptional()
+  @ValidateNested({ each: true })
+  @Type(() => TournamentPitchRequestDto)
+  @ArrayMinSize(1)
+  @ArrayMaxSize(16)
+  pitches?: TournamentPitchRequestDto[];
 }
 
 export class TournamentEntryDto {
@@ -160,12 +186,30 @@ export class CreateTournamentDto extends TournamentFormatDto {
   @IsEnum(PITCH_CITY, { message: `city must be one of: ${Object.values(PITCH_CITY).join(', ')}` })
   city: PITCH_CITY;
 
-  // Any listed pitches, picked the same way as for a session.
+  // Any listed pitches, picked the same way as for a session, each with its
+  // own days. Send this, or the older pitchIds + days (every pitch on every
+  // day), not both.
+  @ValidateIf((o: CreateTournamentDto) => o.pitches !== undefined || (o.pitchIds === undefined && o.days === undefined))
+  @ValidateNested({ each: true })
+  @Type(() => TournamentPitchRequestDto)
+  @ArrayMinSize(1)
+  @ArrayMaxSize(16)
+  pitches?: TournamentPitchRequestDto[];
+
+  // Older shape, kept for one release: every pitch in pitchIds on every day.
+  @ValidateIf((o: CreateTournamentDto) => o.pitches === undefined)
   @IsMongoId({ each: true })
   @ArrayUnique()
   @ArrayMinSize(1)
   @ArrayMaxSize(16)
-  pitchIds: string[];
+  pitchIds?: string[];
+
+  @ValidateIf((o: CreateTournamentDto) => o.pitches === undefined)
+  @ValidateNested({ each: true })
+  @Type(() => TournamentDayDto)
+  @ArrayMinSize(1)
+  @ArrayMaxSize(14)
+  days?: TournamentDayDto[];
 
   @ValidateNested()
   @Type(() => TournamentEntryDto)
