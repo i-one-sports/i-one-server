@@ -22,6 +22,7 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import * as multer from 'multer'
 import { AwsService } from '@app/common/providers/aws.service';
 import { GuestReadable } from 'src/auth/decorators/guest-readable.decorator';
+import { PitchAvailabilityService } from './availability/pitch-availability.service';
 import { toGuestPitch } from 'src/guest/guest-views';
 
 @Controller('location')
@@ -34,7 +35,9 @@ import { toGuestPitch } from 'src/guest/guest-views';
 export class LocationsController {
   constructor(
     private locationsService: LocationsService,
-    private readonly awsService: AwsService) {}
+    private readonly awsService: AwsService,
+    private readonly availability: PitchAvailabilityService,
+  ) {}
 
 
     @UseGuards(IsOwnerGuard)
@@ -245,6 +248,15 @@ export class LocationsController {
       @Body() data: UpdateOpeningHoursDto,
     ) {
       return this.locationsService.updateOpeningHours(locationId, user._id.toString(), data);
+    }
+
+    // A month of the pitch's busy times for the booking calendar (guest
+    // mode: times only, no people). The app decides free / partly booked /
+    // clash. Cached; see PitchAvailabilityService.
+    @GuestReadable()
+    @Get(':locationId/availability')
+    async availabilityFor(@Param('locationId') locationId: string, @Query('month') month: string) {
+      return this.availability.forMonth(locationId, month);
     }
 
     // Public pitch details (guest mode). Declared last so the fixed paths

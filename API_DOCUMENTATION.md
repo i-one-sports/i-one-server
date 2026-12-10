@@ -57,7 +57,7 @@ Signed-out users can browse (App Store guideline 5.1.1(v)). Only these `GET` rou
 
 | Area | Routes |
 |---|---|
-| Pitches | `GET /location/nearby`, `GET /location/:locationId` |
+| Pitches | `GET /location/nearby`, `GET /location/:locationId`, `GET /location/:locationId/availability` |
 | Tournaments | `GET /tournaments`, `GET /tournaments/:id`, `GET /tournaments/:id/stream` |
 | Sessions & schedules | `GET /sessions/nearby-sessions`, `GET /sessions/all`, `GET /sessions/by-location/:locationId`, `GET /sessions/:sessionId` |
 | Live scores | `GET /matches/matchups/:sessionId`, `GET /matches/details/:matchId`, SSE `GET /matches/stream/:matchId`, SSE `GET /matches/stream/session/:sessionId` |
@@ -1086,6 +1086,36 @@ Get all matches played at a specific location. Owner only.
 - `locationId` — location ID
 
 **Success Response** `200 OK`: Array of match documents for that location, each with `teamOne`, `teamTwo`, scores, `status`, `sequence`, `winner`, `isStarted` (deprecated) and `session`.
+
+---
+
+### GET /location/:locationId/availability?month=YYYY-MM
+A month of the pitch's **busy times**, for booking calendars (e.g. Create Tournament → Pitches). One call per month. Guest-readable: times only, no people.
+
+**Query:** `month` — `YYYY-MM`, from last month up to 12 months ahead.
+
+**Success Response** `200 OK`:
+```json
+{
+  "locationId": "…", "month": "2026-12", "timeZone": "Africa/Lagos",
+  "openingHour": "06:00", "closingHour": "23:00",
+  "busy": [
+    { "start": "2026-12-19T08:00:00.000Z", "end": "2026-12-19T10:00:00.000Z", "kind": "SESSION" },
+    { "start": "2026-12-25T16:00:00.000Z", "end": "2026-12-25T21:00:00.000Z", "kind": "TOURNAMENT" },
+    { "start": "2026-12-27T13:00:00.000Z", "end": "2026-12-27T15:00:00.000Z", "kind": "SESSION" }
+  ]
+}
+```
+- `busy` — everything holding the pitch at some point in the month, sorted by `start`. Times are UTC. `kind` is `SESSION` (any session not cancelled/refunded) or `TOURNAMENT` (a tournament that asked for or was given the pitch; one entry per held day). These are the same rules the server uses to refuse a clashing booking.
+- `openingHour` / `closingHour` — the pitch's hours (`null` if not set). A closing hour earlier than the opening hour means open overnight; the same for both means open 24 hours.
+- The server doesn't decide colours or clashes — **the app does**, from `busy`:
+  1. **Put each busy time on its day in `timeZone` (Africa/Lagos), not the phone's time zone.** `2026-12-19T08:00:00.000Z` is 19 Dec, 9:00–… in Lagos. A busy time that crosses midnight (e.g. 22:00–01:00) belongs to both days.
+  2. **Free:** no busy time that day. **Partly booked:** some busy time that day, but none overlapping the organiser's hours. **Clash:** a busy time overlaps the organiser's hours that day (`busyStart < theirEnd && busyEnd > theirStart`). Past days: before today in Lagos.
+     Example: the organiser wants 9 AM–6 PM. 27 Dec has a session 2–4 PM → **clash** ("Sun 27 Dec clashes with a session 2–4 PM"). 19 Dec has 9–11 AM; with hours 12–6 PM → **partly booked**.
+  3. The calendar is a preview: submitting still checks in the database and returns `409` naming any clash.
+- Up to date within seconds of any change (a session booked, rescheduled, cancelled or deleted; a tournament submitted, declined, cancelled or finished; new opening hours). Cached for speed, so call it freely — e.g. on every month swipe.
+
+**Error Responses**: `400` invalid pitch id or `month` · `404` unknown pitch.
 
 ---
 

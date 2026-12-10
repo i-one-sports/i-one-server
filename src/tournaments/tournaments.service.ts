@@ -218,6 +218,7 @@ export class TournamentsService {
       });
     });
 
+    await this.state.pitchesChanged(submitted); // now held: after the commit
     await this.state.publish(submitted, 'status.changed');
     await this.notifyOwnersOfRequest(submitted);
     return this.detail(id, userId);

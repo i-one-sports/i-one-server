@@ -16,6 +16,7 @@ import { SessionsService } from 'src/sessions/sessions.service';
 import { SessionPaymentService } from 'src/billing/services/session-payment.service';
 import { SessionPaymentEventService } from 'src/billing/services/session-payment-event.service';
 import { LocationsController } from 'src/locations/locations.controller';
+import { PitchAvailabilityService } from 'src/locations/availability/pitch-availability.service';
 import { LocationsService } from 'src/locations/locations.service';
 
 // Over real HTTP: the real controllers, JwtAuthGuard, JWT strategy and cookie
@@ -71,6 +72,15 @@ describe('guest access over HTTP', () => {
           },
         },
         { provide: AwsService, useValue: {} },
+        {
+          provide: PitchAvailabilityService,
+          useValue: {
+            forMonth: jest.fn().mockResolvedValue({
+              locationId: pitch._id.toString(), month: '2026-12', timeZone: 'Africa/Lagos', openingHour: '06:00', closingHour: '23:00',
+              busy: [{ start: '2026-12-19T08:00:00.000Z', end: '2026-12-19T10:00:00.000Z', kind: 'SESSION' }],
+            }),
+          },
+        },
       ],
     }).compile();
 
@@ -90,6 +100,7 @@ describe('guest access over HTTP', () => {
     [`/sessions/${session._id}`],
     ['/location/nearby?lng=3.4&lat=6.4'],
     [`/location/${pitch._id}`],
+    [`/location/${pitch._id}/availability?month=2026-12`],
   ])('guest GET %s → 200 with no personal fields', async (path) => {
     const res = await request(app.getHttpServer()).get(path);
     expect(res.status).toBe(200);

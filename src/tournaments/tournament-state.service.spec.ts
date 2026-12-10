@@ -28,6 +28,7 @@ const doc = (status: TournamentStatus): Tournament =>
   }) as unknown as Tournament;
 
 describe('TournamentStateService', () => {
+  let changed: jest.Mock;
   let updateResult: Tournament | null;
   let current: { status: TournamentStatus } | null;
   let findOneAndUpdate: jest.Mock;
@@ -43,12 +44,14 @@ describe('TournamentStateService', () => {
       lean: () => Promise.resolve(updateResult),
     }));
     emit = jest.fn().mockResolvedValue(undefined);
+    changed = jest.fn().mockResolvedValue(undefined);
     service = new TournamentStateService(
       { findRaw: () => ({ findOneAndUpdate, findById }) } as unknown as TournamentRepository,
       { emit } as unknown as TournamentEventService,
       { findActive: jest.fn().mockResolvedValue([]) } as never,
       { forTournament: jest.fn().mockResolvedValue([]) } as never,
       { forTournament: jest.fn().mockResolvedValue(null) } as never,
+      { changed } as never,
     );
   });
 
@@ -86,6 +89,24 @@ describe('TournamentStateService', () => {
     await service.transition(new Types.ObjectId(), S.DRAFT, S.PENDING_PITCH_APPROVAL, { tx: tx as never });
     expect(findOneAndUpdate.mock.calls[0][2]).toMatchObject({ session: tx });
     expect(emit).not.toHaveBeenCalled();
+  });
+
+  it('a move into or out of holding the pitches tells their calendars; a move between holding statuses does not', async () => {
+    const location = new Types.ObjectId();
+    updateResult = { ...doc(S.DRAFT), pitches: [{ location }] } as unknown as Tournament;
+    await service.transition(new Types.ObjectId(), S.PENDING_PITCH_APPROVAL, S.DRAFT); // declined: released
+    expect(changed).toHaveBeenCalledWith([location]);
+
+    changed.mockClear();
+    updateResult = { ...doc(S.TEAMS_LOCKED), pitches: [{ location }] } as unknown as Tournament;
+    await service.transition(new Types.ObjectId(), S.OPEN, S.TEAMS_LOCKED); // still held
+    expect(changed).not.toHaveBeenCalled();
+  });
+
+  it('inside a transaction the calendars are left to the caller (after the commit)', async () => {
+    updateResult = { ...doc(S.PENDING_PITCH_APPROVAL), pitches: [{ location: new Types.ObjectId() }] } as unknown as Tournament;
+    await service.transition(new Types.ObjectId(), S.DRAFT, S.PENDING_PITCH_APPROVAL, { tx: { id: 'tx' } as never });
+    expect(changed).not.toHaveBeenCalled();
   });
 
   it('409 naming the current status when someone moved it first', async () => {

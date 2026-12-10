@@ -37,6 +37,7 @@ import { SessionEmailInput, sessionEmailDetails, sessionWhen } from './session-e
 import { OpeningHours, withinOpeningHours } from 'src/locations/opening-hours';
 import { TournamentRepository } from 'src/tournaments/tournaments.repository';
 
+import { PitchAvailabilityService } from 'src/locations/availability/pitch-availability.service';
 @Injectable()
 export class SessionsService implements OnModuleInit {
   private readonly logger = new Logger(SessionsService.name);
@@ -73,7 +74,7 @@ export class SessionsService implements OnModuleInit {
     update: UpdateQuery<Session>,
   ) {
     try {
-      return await this.connection.transaction(async (tx) => {
+      const booked = await this.connection.transaction(async (tx) => {
         await this.locationRepository
           .findRaw()
           .updateOne({ _id: session.location }, { $inc: { bookingVersion: 1 } }, { session: tx });
@@ -84,6 +85,10 @@ export class SessionsService implements OnModuleInit {
           .findRaw()
           .findOneAndUpdate({ _id: session._id }, update, { session: tx, new: true, lean: true });
       });
+      // The pitch's calendar changed (a new slot, or a reschedule's old and
+      // new slots): after the commit, outside the retried transaction.
+      await this.availability.changed([session.location]);
+      return booked;
     } catch (error: any) {
       if (/replica set|Transaction numbers/i.test(error?.message ?? '')) {
         this.logger.error(
@@ -210,6 +215,7 @@ export class SessionsService implements OnModuleInit {
     private readonly setsService: SetsService,
     private readonly monthlyPassService: MonthlyPassService,
     private readonly tournamentRepository: TournamentRepository,
+    private readonly availability: PitchAvailabilityService,
   ) {}
 
   onModuleInit() {
@@ -632,6 +638,7 @@ export class SessionsService implements OnModuleInit {
   ) {
     const cancelled = await this.sessionRepository.cancelIfOpen(sessionId, reason, extra);
     if (!cancelled) return null;
+    await this.availability.changed([cancelled.location]); // the slot is free again
 
     const id = sessionId.toString();
     const refunds = await this.sessionPaymentService.refundAllForSession(id);
@@ -979,6 +986,7 @@ export class SessionsService implements OnModuleInit {
     );
 
     await this.sessionRepository.delete(session._id);
+    await this.availability.changed([session.location]);
 
     return { message: 'Session deleted successfully' };
   }

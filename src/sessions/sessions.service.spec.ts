@@ -13,7 +13,10 @@ import { SessionsService } from './sessions.service';
 import { MonthlyPassService } from 'src/billing/services/monthly-pass.service';
 import { SetsService } from 'src/sets/sets.service';
 
+import { PitchAvailabilityService } from 'src/locations/availability/pitch-availability.service';
+
 describe('SessionsService', () => {
+  let availability: { changed: jest.Mock };
   let service: SessionsService;
   let sessionRepository: {
     find: jest.Mock;
@@ -111,6 +114,7 @@ describe('SessionsService', () => {
       }),
     };
 
+    availability = { changed: jest.fn().mockResolvedValue(undefined) };
     service = new SessionsService(
       sessionRepository as any,
       locationRepository as any,
@@ -124,6 +128,7 @@ describe('SessionsService', () => {
       setsService as unknown as SetsService,
       monthlyPassService as unknown as MonthlyPassService,
       tournamentRepository as unknown as TournamentRepository,
+      availability as unknown as PitchAvailabilityService,
     );
     sessionRepository.findRaw.mockReturnValue(sessionModel);
   });
@@ -768,6 +773,7 @@ describe('SessionsService', () => {
 
     it('bumps the pitch, checks for clashes, and saves — in that order, all in one transaction', async () => {
       await configure();
+      expect(availability.changed).toHaveBeenCalledWith([locationId]); // the pitch calendar, after the commit
 
       expect(connection.transaction).toHaveBeenCalledTimes(1);
       expect(locationModel.updateOne).toHaveBeenCalledWith(
@@ -1073,6 +1079,7 @@ describe('SessionsService', () => {
       expect((sessionPaymentService as unknown as Record<string, jest.Mock>).refundAllForSession).toHaveBeenCalledWith(sessionId.toString());
       expect(userRepository.updateMany).toHaveBeenCalledWith({ currentSession: { $in: [sessionId] } }, { $set: { currentSession: null } });
       expect(sessionPaymentService.publishSessionUpdate).toHaveBeenCalledWith(sessionId.toString(), 'cancelled');
+      expect(availability.changed).toHaveBeenCalledWith([locationId]); // the slot is free on the calendar
     });
 
     it('Cancel racing another close: "already cancelled", and no refund is attempted', async () => {
@@ -1080,6 +1087,7 @@ describe('SessionsService', () => {
       repo().cancelIfOpen.mockResolvedValue(null);
       await expect(service.cancelSession(sessionId.toString(), userId.toString())).rejects.toMatchObject({ status: HttpStatus.BAD_REQUEST });
       expect((sessionPaymentService as unknown as Record<string, jest.Mock>).refundAllForSession).not.toHaveBeenCalled();
+      expect(availability.changed).not.toHaveBeenCalled();
     });
 
     it('End: marks it over only if still open and clears pointers to it', async () => {

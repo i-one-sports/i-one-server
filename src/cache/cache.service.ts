@@ -63,4 +63,24 @@ export class CacheService implements OnModuleInit, OnModuleDestroy {
     await this.redis.del(key);
   }
 
+  // Adds 1 to a counter (created at 1) and returns it.
+  async incr(key: string): Promise<number> {
+    return this.redis.incr(key);
+  }
+
+  // JSON values. Reads return null for a missing or unreadable value.
+  async getJson<T>(key: string): Promise<T | null> {
+    const raw = await this.redis.get(key);
+    if (raw === null) return null;
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  async setJson(key: string, value: unknown, ttlSeconds: number): Promise<void> {
+    await this.redis.set(key, JSON.stringify(value), 'EX', ttlSeconds);
+  }
+
 }
