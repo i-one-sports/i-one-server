@@ -1,18 +1,17 @@
 import { BadRequestException, ConflictException, ForbiddenException, HttpStatus, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { Types } from 'mongoose';
-import { randomUUID } from 'crypto';
 import {
   CustomHttpException,
   IDEMPOTENCY_STATUS,
-  IdempotencyResponse,
   Location,
   LOCATION_PRICING_OPTION,
   LOCATION_STATUS,
   LOCATION_TIER,
   MONTHLY_PASS_DAYS,
   MONTHLY_PASS_STATUS,
-  PaymentIdempotencyKey,
+  PaymentMethod,
+  PaymentType,
   Session,
   SESSION_STATUS,
 } from '@app/common';
@@ -25,12 +24,12 @@ import { PaymentIdempotencyKeyRepository } from '../repositories/payment-idempot
 import { isDuplicateKeyError } from '../utils/mongo-errors';
 import { PlatformPostingService } from './platform-posting.service';
 import { WalletService } from './wallet.service';
+import { PaymentOrchestrator } from '../payments/payment.orchestrator';
+import { QuoteView } from '../payments/payment.types';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 // An unpaid checkout lapses after this (MP-5: a spot is held this long).
-const CHECKOUT_TTL_MS = 30 * 60 * 1000;
-// A checkout stuck in STARTED this long means the request died mid-way.
-const CHECKOUT_STUCK_MS = 60 * 1000;
+export const PASS_CHECKOUT_TTL_MS = 30 * 60 * 1000;
 
 const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 const httpStatusOf = (error: unknown): number | undefined =>
@@ -38,7 +37,11 @@ const httpStatusOf = (error: unknown): number | undefined =>
 
 export type PassState = 'PENDING' | 'QUEUED' | 'ACTIVE' | 'EXPIRED' | 'REFUND_PENDING' | 'REFUNDED' | 'REFUND_FAILED' | 'CANCELLED';
 
+// Card: the checkout to open (the fields app builds before wallets read, plus
+// status/checkoutUrl). Wallet: paid at once.
 export interface PassCheckout {
+  status: 'PENDING';
+  checkoutUrl: string;
   passId: string;
   authorizationUrl: string;
   accessCode?: string;
@@ -48,6 +51,13 @@ export interface PassCheckout {
   commissionAmount: number;
   processingFee: number;
   expiresAt: Date;
+}
+
+export interface PassPaid {
+  status: 'PAID';
+  reference: string;
+  quote: QuoteView;
+  pass: PassView;
 }
 
 export interface PassAlreadyPaid {
@@ -69,9 +79,11 @@ export interface PassView {
   commissionAmount: number;
   processingFee: number;
   paidAt: Date | null;
+  method: PaymentMethod | null; // null: bought before wallets
 }
 
 type CheckoutUser = { _id: Types.ObjectId; email: string };
+export type PassPrice = { baseAmount: number; commissionPercentage: number; commissionAmount: number; processingFee: number; amount: number };
 type PaidCharge = { reference: string; amount: number; fees?: number };
 type PitchRow = Location & { _id: Types.ObjectId };
 type SessionRow = Session & { _id: Types.ObjectId };
@@ -80,21 +92,34 @@ type SessionRow = Session & { _id: Types.ObjectId };
 // Registered by other modules so billing doesn't depend on them.
 export type PassActivatedHandler = (pass: MonthlyPassRow) => Promise<void>;
 
-// What the app needs to offer "buy a pass" (402 PASS_REQUIRED details).
+// What the app needs to offer "buy a pass" (402 PASS_REQUIRED details):
+// `price` through Paystack, `walletPrice` from the wallet (no processing fee).
 export interface PassOffer {
   locationId: string;
   salesPaused: boolean;
-  price: { baseAmount: number; commissionPercentage: number; commissionAmount: number; processingFee: number; amount: number } | null;
+  provider: string; // what `price` is paid through, e.g. 'paystack'
+  price: PassPrice | null;
+  walletPrice: PassPrice | null;
+}
+
+// Thrown while billing when an earlier checkout turns out to be paid: the
+// buy request answers "already paid" with that pass.
+export class PassAlreadyPaidError extends Error {
+  constructor(readonly pass: MonthlyPassRow) {
+    super('This monthly pass is already paid');
+  }
 }
 
 // Monthly passes (one player, one monthly pitch, 30 days). A paid pass lets
 // the player join sessions at that pitch whose start time it covers.
 //
-// Money: same split as a session payment. The player pays price + commission
-// + processing fee; on the verified webhook the owner is credited the price
-// and i-One the rest, as ledger rows. A payment that can't become a pass
-// (late, duplicate, or the pitch stopped being monthly) is refunded in full
-// and never credited to anyone.
+// Paying goes through the PaymentOrchestrator (MonthlyPassHandler): from the
+// wallet (price + commission, active at once) or through Paystack (+ processing fee,
+// active on the verified webhook). The owner is credited the price and i-One
+// the rest, as ledger rows. A payment that can't become a pass (late, or the
+// pitch stopped being monthly) is refunded in full and credited to nobody.
+// The Paystack-direct code under LEGACY only finishes checkouts opened before
+// passes moved onto the orchestrator.
 @Injectable()
 export class MonthlyPassService {
   private readonly logger = new Logger(MonthlyPassService.name);
@@ -108,6 +133,7 @@ export class MonthlyPassService {
     private readonly platformPosting: PlatformPostingService,
     private readonly walletService: WalletService,
     private readonly sessions: SessionRepository,
+    private readonly orchestrator: PaymentOrchestrator,
   ) {}
 
   onActivated(handler: PassActivatedHandler): void {
@@ -130,154 +156,60 @@ export class MonthlyPassService {
   async passOffer(locationId: Types.ObjectId): Promise<PassOffer> {
     const pitch = (await this.locations.findOne({ _id: locationId })) as PitchRow | null;
     const salesPaused = pitch?.monthlyPassSalesPaused === true;
-    const price = this.isMonthlyPitch(pitch) && !salesPaused
-      ? { baseAmount: pitch.paymentPerPersonMonthly as number, ...(await this.platformPosting.priceShare(pitch.paymentPerPersonMonthly as number)) }
-      : null;
-    return { locationId: locationId.toString(), salesPaused, price };
+    const selling = this.isMonthlyPitch(pitch) && !salesPaused;
+    return {
+      locationId: locationId.toString(),
+      salesPaused,
+      provider: this.orchestrator.providerName(),
+      price: selling ? await this.priceFor(pitch.paymentPerPersonMonthly as number, PaymentMethod.PROVIDER) : null,
+      walletPrice: selling ? await this.priceFor(pitch.paymentPerPersonMonthly as number, PaymentMethod.WALLET) : null,
+    };
+  }
+
+  // What a pass at `base` costs paid this way: through Paystack base + commission +
+  // processing fee; from the wallet base + commission.
+  async priceFor(base: number, method: PaymentMethod): Promise<PassPrice> {
+    const share = await this.platformPosting.priceShare(base);
+    return method === PaymentMethod.WALLET
+      ? { baseAmount: base, commissionPercentage: share.commissionPercentage, commissionAmount: share.commissionAmount, processingFee: 0, amount: base + share.commissionAmount }
+      : { baseAmount: base, commissionPercentage: share.commissionPercentage, commissionAmount: share.commissionAmount, processingFee: share.processingFee, amount: share.amount };
   }
 
   // ─── Buying ────────────────────────────────────────────────────────────
 
-  // One open checkout per player per pitch: double taps, retries and second
-  // devices get the same checkout back (payment_idempotency_keys).
+  // Pays for a 30-day pass through the PaymentOrchestrator. Double taps,
+  // retries and second devices get the same card checkout back.
   // `holdSessionId` (buy-to-join): also hold the player's spot in that
-  // session for the 30 minutes the checkout is open; they're added to it
-  // when the payment is confirmed.
-  async checkout(locationId: string, user: CheckoutUser, holdSessionId?: string): Promise<PassCheckout | PassAlreadyPaid> {
-    const pitch = await this.sellingPitch(locationId);
-    const holdSession = holdSessionId ? await this.holdTarget(pitch, holdSessionId, user._id) : null;
-    const key = `monthly-pass-checkout:${pitch._id}:${user._id}`;
-
-    const open: PaymentIdempotencyKey | null = await this.idempotencyKeys.findOpen(key);
-    if (open) {
-      const age = Date.now() - new Date(open.updatedAt).getTime();
-      const abandoned = open.response ? age > CHECKOUT_TTL_MS : age > CHECKOUT_STUCK_MS;
-      if (!abandoned) {
-        if (!open.response) throw this.checkoutInProgress();
-        const same = await this.sameCheckout(open.response);
-        if (same) return same;
-      }
-      await this.idempotencyKeys.close(open._id, IDEMPOTENCY_STATUS.EXPIRED);
-    }
-
-    let record: PaymentIdempotencyKey;
+  // session while they pay (card: 30 minutes); they're added to it once paid.
+  async buy(
+    locationId: string,
+    user: CheckoutUser,
+    method: PaymentMethod = PaymentMethod.PROVIDER,
+    holdSessionId?: string,
+  ): Promise<PassCheckout | PassPaid | PassAlreadyPaid> {
+    let outcome;
     try {
-      record = await this.idempotencyKeys.create({ key, status: IDEMPOTENCY_STATUS.STARTED });
-    } catch (error: unknown) {
-      if (isDuplicateKeyError(error)) throw this.checkoutInProgress();
-      throw error;
-    }
-
-    try {
-      const result = await this.openCheckout(pitch, user, holdSession);
-      if ('authorizationUrl' in result) {
-        await this.idempotencyKeys.complete(record._id, {
-          authorizationUrl: result.authorizationUrl,
-          accessCode: result.accessCode,
-          reference: result.reference,
-        });
-      } else {
-        await this.idempotencyKeys.close(record._id, IDEMPOTENCY_STATUS.PAID);
-      }
-      return result;
+      outcome = await this.orchestrator.pay({
+        type: PaymentType.MONTHLY_PASS,
+        method,
+        payer: { userId: user._id, email: user.email },
+        amount: 0, // priced by the handler from the pitch
+        context: { locationId, ...(holdSessionId && { holdSessionId }) },
+      });
     } catch (error) {
-      await this.idempotencyKeys.close(record._id, IDEMPOTENCY_STATUS.FAILED); // let them try again
+      if (error instanceof PassAlreadyPaidError) return { alreadyPaid: true, status: 'confirmed', pass: this.toView(error.pass) };
       throw error;
     }
-  }
-
-  private async openCheckout(pitch: PitchRow, user: CheckoutUser, holdSession: SessionRow | null): Promise<PassCheckout | PassAlreadyPaid> {
-    const price = pitch.paymentPerPersonMonthly ?? 0;
-    let pass = await this.passes.findOpenCheckout(user._id, pitch._id);
-
-    if (pass) {
-      // The player may have paid an earlier page without the webhook landing
-      // yet: confirm that instead of charging again.
-      // ('unknown' = Paystack unreachable: carry on; a late payment on the old
-      // page is still caught by the webhook and refunded, never charged twice.)
-      const paid = await this.findPaidReference(pass);
-      if (paid && paid !== 'unknown') {
-        const confirmed = await this.confirmPass(paid.reference, paid.amount, paid.fees);
-        return { alreadyPaid: true, status: 'confirmed', pass: this.toView(confirmed ?? pass) };
-      }
-      if (pass.baseAmount !== price) {
-        // The owner changed the price since: start again at the new price. A
-        // late payment on the old page is refunded (it's a cancelled pass).
-        const cancelled = await this.passes.transition(pass._id, MONTHLY_PASS_STATUS.PENDING, { status: MONTHLY_PASS_STATUS.CANCELLED });
-        if (cancelled) await this.releaseHold(cancelled);
-        pass = null;
-      }
-    }
-
-    const reference = `MONTHLY_PASS_${pitch._id}_${user._id}_${randomUUID()}`;
-    const expiresAt = new Date(Date.now() + CHECKOUT_TTL_MS);
-
-    if (pass) {
-      const previousHold = pass.holdSessionId;
-      pass = await this.passes.transition(pass._id, MONTHLY_PASS_STATUS.PENDING, {
-        $set: { paymentReference: reference, expiresAt, holdSessionId: holdSession?._id ?? null },
-        $addToSet: { previousReferences: pass.paymentReference },
-      });
-      if (pass && previousHold && previousHold.toString() !== holdSession?._id.toString()) {
-        await this.sessions.releasePassHold(previousHold, pass._id);
-      }
-      if (!pass) throw this.checkoutInProgress(); // settled by the webhook/expiry job just now
-    } else {
-      const share = await this.platformPosting.priceShare(price);
-      try {
-        pass = (await this.passes.create({
-          userId: user._id,
-          locationId: pitch._id,
-          ownerId: pitch.owner as Types.ObjectId,
-          baseAmount: price,
-          commissionAmount: share.commissionAmount,
-          commissionPercentage: share.commissionPercentage,
-          processingFee: share.processingFee,
-          amount: share.amount,
-          status: MONTHLY_PASS_STATUS.PENDING,
-          paymentReference: reference,
-          previousReferences: [],
-          expiresAt,
-          ...(holdSession && { holdSessionId: holdSession._id }),
-        })) as MonthlyPassRow;
-      } catch (error: unknown) {
-        if (isDuplicateKeyError(error)) throw this.checkoutInProgress(); // one open checkout per player per pitch
-        throw error;
-      }
-    }
-
-    if (holdSession && !(await this.sessions.placePassHold(holdSession._id, user._id, pass._id, expiresAt))) {
-      throw new CustomHttpException('This session just filled up', HttpStatus.CONFLICT, { code: 'SESSION_FULL' });
-    }
-
-    let result: { authorization_url: string; access_code?: string; reference: string };
-    try {
-      result = await this.paystack.initializeTransaction(user.email, pass.amount, reference, {
-        type: 'MONTHLY_PASS',
-        passId: pass._id.toString(),
-        userId: user._id.toString(),
-        locationId: pitch._id.toString(),
-      });
-    } catch (error: unknown) {
-      throw new BadRequestException(errorMessage(error) || 'Payment initialization failed');
-    }
-
-    this.logger.log(`Monthly pass checkout ${reference} (pass ${pass._id}, ${pass.amount} kobo)`);
-    return this.checkoutView(pass, result.authorization_url, result.reference, result.access_code);
-  }
-
-  private async sameCheckout(response: IdempotencyResponse): Promise<PassCheckout | null> {
-    const pass = await this.passes.findByReference(response.reference);
-    if (!pass || pass.status !== MONTHLY_PASS_STATUS.PENDING || pass.paymentReference !== response.reference) return null;
-    return this.checkoutView(pass, response.authorizationUrl, response.reference, response.accessCode);
-  }
-
-  private checkoutView(pass: MonthlyPassRow, authorizationUrl: string, reference: string, accessCode?: string): PassCheckout {
+    const pass = await this.passes.findByReference(outcome.reference);
+    if (!pass) throw new NotFoundException('Pass not found');
+    if (outcome.status === 'PAID') return { status: 'PAID', reference: outcome.reference, quote: outcome.quote, pass: this.toView(pass) };
     return {
+      status: 'PENDING',
+      checkoutUrl: outcome.checkoutUrl,
       passId: pass._id.toString(),
-      authorizationUrl,
-      accessCode,
-      reference,
+      authorizationUrl: outcome.checkoutUrl,
+      accessCode: outcome.accessCode,
+      reference: outcome.reference,
       amount: pass.amount,
       baseAmount: pass.baseAmount,
       commissionAmount: pass.commissionAmount,
@@ -286,8 +218,38 @@ export class MonthlyPassService {
     };
   }
 
+  // A paid pass: dated (starts now, or when the player's current pass here
+  // ends — MP-3), linked to its payment, buy-to-join finished. Only one
+  // checkout per player per pitch can be open (unique index), so no other
+  // pass of theirs can be activating at the same time. Null if it wasn't
+  // PENDING any more (already activated: safe to call twice).
+  async activatePaid(pass: MonthlyPassRow, payment: { reference: string; transactionId: Types.ObjectId }): Promise<MonthlyPassRow | null> {
+    const now = new Date();
+    const latest = await this.passes.latestEndsAt(pass.userId, pass.locationId);
+    const startsAt = latest && latest > now ? latest : now;
+    const endsAt = new Date(startsAt.getTime() + MONTHLY_PASS_DAYS * DAY_MS);
+    const activated = await this.passes.transition(pass._id, MONTHLY_PASS_STATUS.PENDING, {
+      status: MONTHLY_PASS_STATUS.ACTIVE,
+      startsAt,
+      endsAt,
+      paidReference: payment.reference,
+      paidAt: now,
+      transactionId: payment.transactionId,
+    });
+    if (!activated) return null;
+    this.logger.log(`Monthly pass ${activated._id} active ${startsAt.toISOString()} → ${endsAt.toISOString()}`);
+    await this.runActivatedHandlers(activated);
+    return activated;
+  }
+
+  // An unpaid checkout that will never be paid: cancelled, spot released.
+  async cancelPending(passId: Types.ObjectId): Promise<void> {
+    const cancelled = await this.passes.transition(passId, MONTHLY_PASS_STATUS.PENDING, { status: MONTHLY_PASS_STATUS.CANCELLED });
+    if (cancelled) await this.releaseHold(cancelled);
+  }
+
   // A pitch that is selling passes right now, or a clear error.
-  private async sellingPitch(locationId: string): Promise<PitchRow> {
+  async sellingPitch(locationId: string): Promise<PitchRow> {
     const pitch = Types.ObjectId.isValid(locationId)
       ? ((await this.locations.findOne({ _id: new Types.ObjectId(locationId) })) as PitchRow | null)
       : null;
@@ -308,7 +270,7 @@ export class MonthlyPassService {
   }
 
   // The session a buy-to-join checkout would hold a spot in, or a clear error.
-  private async holdTarget(pitch: PitchRow, sessionId: string, userId: Types.ObjectId): Promise<SessionRow> {
+  async holdTarget(pitch: PitchRow, sessionId: string, userId: Types.ObjectId): Promise<SessionRow> {
     const refuse = (message: string, code: string, status = HttpStatus.CONFLICT) =>
       new CustomHttpException(message, status, { code });
     const session = Types.ObjectId.isValid(sessionId)
@@ -339,11 +301,16 @@ export class MonthlyPassService {
     return session;
   }
 
-  private async releaseHold(pass: MonthlyPassRow): Promise<void> {
+  // Buy-to-join: holds the player's spot until `until`; false if it just filled up.
+  placeHold(sessionId: Types.ObjectId, userId: Types.ObjectId, passId: Types.ObjectId, until: Date): Promise<boolean> {
+    return this.sessions.placePassHold(sessionId, userId, passId, until);
+  }
+
+  async releaseHold(pass: MonthlyPassRow): Promise<void> {
     if (pass.holdSessionId) await this.sessions.releasePassHold(pass.holdSessionId, pass._id);
   }
 
-  private isMonthlyPitch(pitch: Location | null): pitch is Location {
+  isMonthlyPitch(pitch: Location | null): pitch is Location {
     return (
       !!pitch &&
       !!pitch.owner &&
@@ -353,11 +320,13 @@ export class MonthlyPassService {
     );
   }
 
-  private checkoutInProgress() {
-    return new ConflictException({ message: 'Checkout is being prepared — try again', code: 'CHECKOUT_IN_PROGRESS' });
+  checkoutInProgress() {
+    return new ConflictException({ message: 'Checkout is being prepared — try again', code: 'CHECKOUT_IN_PROGRESS', details: { code: 'CHECKOUT_IN_PROGRESS' } });
   }
 
-  // ─── Confirming (webhook, checkout retry, expiry job) ──────────────────
+  // ─── LEGACY: checkouts opened before passes moved onto the orchestrator ─
+  // Paystack-direct (webhook metadata.type MONTHLY_PASS). Only finishes those
+  // in flight at deploy (30 minutes); remove in a later cleanup.
 
   // Idempotent: safe to call again for the same reference.
   async confirmPass(reference: string, amount: number, paystackFee?: number): Promise<MonthlyPassRow | null> {
@@ -427,7 +396,7 @@ export class MonthlyPassService {
 
   // The pass is paid and credited whatever happens here, so a failing
   // handler (e.g. the held session filled up) is logged, never thrown.
-  private async runActivatedHandlers(pass: MonthlyPassRow): Promise<void> {
+  async runActivatedHandlers(pass: MonthlyPassRow): Promise<void> {
     for (const handler of this.activatedHandlers) {
       try {
         await handler(pass);
@@ -555,7 +524,7 @@ export class MonthlyPassService {
   // (confirmed if it was paid after all) and otherwise cancelled.
   @Cron(CronExpression.EVERY_MINUTE, { name: 'expire-monthly-pass-checkouts' })
   async expireLapsedCheckouts(): Promise<void> {
-    const lapsed = await this.passes.findLapsedCheckouts(new Date());
+    const lapsed = await this.passes.findLapsedLegacyCheckouts(new Date());
     for (const pass of lapsed) {
       try {
         const paid = await this.findPaidReference(pass);
@@ -577,7 +546,7 @@ export class MonthlyPassService {
 
   // Asks Paystack about every reference this checkout used: the paid one,
   // null if none was paid, or 'unknown' if Paystack couldn't be reached.
-  private async findPaidReference(pass: MonthlyPassRow): Promise<PaidCharge | null | 'unknown'> {
+  async findPaidReference(pass: MonthlyPassRow): Promise<PaidCharge | null | 'unknown'> {
     let unknown = false;
     for (const reference of [pass.paymentReference, ...(pass.previousReferences ?? [])]) {
       try {
@@ -614,8 +583,10 @@ export class MonthlyPassService {
       locationId: pitch._id.toString(),
       isMonthlyPitch: this.isMonthlyPitch(pitch),
       salesPaused: pitch.monthlyPassSalesPaused === true,
-      // What a new pass costs now (kobo), when the pitch is selling.
-      price: selling ? { baseAmount: pitch.paymentPerPersonMonthly as number, ...(await this.platformPosting.priceShare(pitch.paymentPerPersonMonthly as number)) } : null,
+      provider: this.orchestrator.providerName(),
+      // What a new pass costs now (kobo), when the pitch is selling: through Paystack / from the wallet.
+      price: selling ? await this.priceFor(pitch.paymentPerPersonMonthly as number, PaymentMethod.PROVIDER) : null,
+      walletPrice: selling ? await this.priceFor(pitch.paymentPerPersonMonthly as number, PaymentMethod.WALLET) : null,
       current: passes.find((p) => p.state === 'ACTIVE') ?? null,
       queued: passes.filter((p) => p.state === 'QUEUED'),
     };
@@ -641,7 +612,7 @@ export class MonthlyPassService {
     };
   }
 
-  private toView(row: MonthlyPassRow, now = new Date()): PassView {
+  toView(row: MonthlyPassRow, now = new Date()): PassView {
     const location = row.locationId as unknown;
     const populated = typeof location === 'object' && location !== null && 'name' in location
       ? (location as { _id: Types.ObjectId; name?: string; address?: string; pitchPhoto?: string })
@@ -663,6 +634,7 @@ export class MonthlyPassService {
       commissionAmount: row.commissionAmount,
       processingFee: row.processingFee,
       paidAt: row.paidAt ?? null,
+      method: row.method ?? null,
     };
   }
 

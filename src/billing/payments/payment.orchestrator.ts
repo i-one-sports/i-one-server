@@ -1,4 +1,4 @@
-import { BadRequestException, HttpStatus, Inject, Injectable, Logger, OnApplicationBootstrap } from '@nestjs/common';
+import { BadRequestException, ConflictException, HttpStatus, Inject, Injectable, Logger, OnApplicationBootstrap } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import { Types } from 'mongoose';
 import {
@@ -85,6 +85,12 @@ export class PaymentOrchestrator implements OnApplicationBootstrap {
     }
   }
 
+  // The provider new PROVIDER payments go through (e.g. 'paystack'), so the
+  // app can label the button ("Pay with Paystack") without hard-coding it.
+  providerName(): string {
+    return this.providers.active().name;
+  }
+
   registerHandler(handler: BillHandler): void {
     if (this.handlers.has(handler.type)) throw new Error(`Two payment handlers for ${handler.type}`);
     this.handlers.set(handler.type, handler);
@@ -140,7 +146,7 @@ export class PaymentOrchestrator implements OnApplicationBootstrap {
     let outcome: PaymentOutcome;
     try {
       bill = await handler.bill(intent);
-      const reference = `${intent.type}_${randomUUID()}`;
+      const reference = bill.reference ?? `${intent.type}_${randomUUID()}`;
       outcome = await strategy.pay(bill, intent.payer, reference);
     } catch (error) {
       // Nothing was paid: give back anything the bill set aside.
@@ -192,9 +198,13 @@ export class PaymentOrchestrator implements OnApplicationBootstrap {
     return null;
   }
 
+  // `code` both at the top level (what app builds read before these flows
+  // moved onto the orchestrator) and in `details` (like every other error here).
   private checkoutInProgress() {
-    return new CustomHttpException('A checkout for this is already being opened — try again in a moment', HttpStatus.CONFLICT, {
+    return new ConflictException({
+      message: 'A checkout for this is already being opened — try again in a moment',
       code: 'CHECKOUT_IN_PROGRESS',
+      details: { code: 'CHECKOUT_IN_PROGRESS' },
     });
   }
 
@@ -235,6 +245,7 @@ export class PaymentOrchestrator implements OnApplicationBootstrap {
       // the provider, so a redelivery after a later step failed can't refund
       // twice; released if the provider refuses, so the retry tries again.
       await this.transactions.failPending(tx._id, problem);
+      await this.transactions.recordChannel(tx._id, event.channel);
       const charged = event.amount ?? expected;
       if (await this.transactions.claimRefund(tx._id, 0, charged)) {
         try {
@@ -247,13 +258,14 @@ export class PaymentOrchestrator implements OnApplicationBootstrap {
       // The provider's fee on a refunded charge is i-One's cost (idempotent on the reference).
       await this.platformPosting.postPaystackFee(tx.reference, event.fees, { refundedPayment: tx.reference });
       await this.idempotencyKeys.closeByReference(tx.reference, IDEMPOTENCY_STATUS.FAILED);
+      await handler.onRefused?.(tx, problem);
       this.logger.warn(`Payment ${tx.reference} refunded: ${problem}`);
       return { ...base, outcome: WebhookOutcome.REFUNDED, detail: problem };
     }
 
     // The strategy that took the money writes the transaction + ledger; then
     // the feature does its own work.
-    const transactionIds = await this.strategyFor(tx).confirm(tx, { fees: event.fees });
+    const transactionIds = await this.strategyFor(tx).confirm(tx, { fees: event.fees, channel: event.channel });
     await handler.onPaid(tx);
     await this.idempotencyKeys.closeByReference(tx.reference, IDEMPOTENCY_STATUS.PAID);
     return { ...base, outcome: WebhookOutcome.CREDITED, detail: `${tx.paymentType} ${tx.amount} credited`, transactionIds };
@@ -268,6 +280,7 @@ export class PaymentOrchestrator implements OnApplicationBootstrap {
       at: new Date(),
       durationMs: 0,
     });
+    await this.handler(tx.paymentType!).onRefundEvent?.(tx, event.event);
     const failed = event.event === 'refund.failed' || event.event === 'refund.needs-attention';
     return {
       outcome: failed ? WebhookOutcome.FAILED : WebhookOutcome.HANDLED,
@@ -303,7 +316,7 @@ export class PaymentOrchestrator implements OnApplicationBootstrap {
         await this.wallets.creditWallet(wallet._id, amount, TransactionSource.WALLET_REFUND, `${reference}_REVERSED`, { topUp: topUp.reference });
         await this.transactions.claimRefund(topUp._id, already + amount, -amount);
         throw new CustomHttpException(
-          "We couldn't send your wallet balance back to your card just now. Please try again in a few minutes.",
+          "We couldn't send your wallet balance back the way you paid just now. Please try again in a few minutes.",
           HttpStatus.SERVICE_UNAVAILABLE,
           { code: 'WALLET_REFUND_FAILED' },
         );
@@ -314,7 +327,7 @@ export class PaymentOrchestrator implements OnApplicationBootstrap {
 
     if (remaining > 0) {
       throw new BadRequestException(
-        `₦${(remaining / 100).toLocaleString('en-NG')} of your wallet balance can't be sent back to a card automatically. Please contact support to delete your account.`,
+        `₦${(remaining / 100).toLocaleString('en-NG')} of your wallet balance can't be sent back automatically. Please contact support to delete your account.`,
       );
     }
     this.logger.log(`Sent ${refunded} kobo of player ${userId}'s wallet back to their card(s): ${reason}`);
@@ -342,6 +355,7 @@ export class PaymentOrchestrator implements OnApplicationBootstrap {
             reference,
             amount: data.amount,
             fees: data.fees,
+            channel: data.channel,
             raw: {},
           });
           return result.outcome === WebhookOutcome.CREDITED ? 'CONFIRMED' : 'EXPIRED';
@@ -356,6 +370,24 @@ export class PaymentOrchestrator implements OnApplicationBootstrap {
     await this.handler(tx.paymentType!).releaseBill?.({ base: tx.amount, metadata: tx.metadata });
     await this.idempotencyKeys.closeByReference(reference, IDEMPOTENCY_STATUS.EXPIRED);
     return 'EXPIRED';
+  }
+
+  // Every type whose checkouts expire (checkoutTtlMs): unpaid ones past
+  // their time are expired. Run by PaymentJobsService every minute.
+  async expireStale(now = new Date()): Promise<number> {
+    let expired = 0;
+    for (const handler of this.handlers.values()) {
+      if (!handler.checkoutTtlMs) continue;
+      const stale = await this.transactions.findStalePending(handler.type, new Date(now.getTime() - handler.checkoutTtlMs), 50);
+      for (const tx of stale) {
+        try {
+          if ((await this.expire(tx.reference)) !== 'SKIPPED') expired++;
+        } catch (error) {
+          this.logger.error(`Expiring checkout ${tx.reference} failed: ${(error as Error).message}`);
+        }
+      }
+    }
+    return expired;
   }
 
   // ─── Refunding a confirmed payment ──────────────────────────────────────

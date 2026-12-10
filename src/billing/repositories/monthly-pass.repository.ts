@@ -60,8 +60,16 @@ export class MonthlyPassRepository extends AbstractRepository<MonthlyPass> {
     return this.model.findOne({ paidReference: reference, status: { $in: REFUND_STATUSES } }).lean<MonthlyPassRow>();
   }
 
-  async findLapsedCheckouts(now: Date): Promise<MonthlyPassRow[]> {
-    return this.model.find({ status: MONTHLY_PASS_STATUS.PENDING, expiresAt: { $lt: now } }).lean<MonthlyPassRow[]>();
+  // Lapsed Paystack-direct checkouts (bought before the orchestrator; those
+  // paid through it are expired by the payment jobs).
+  async findLapsedLegacyCheckouts(now: Date): Promise<MonthlyPassRow[]> {
+    return this.model
+      .find({ status: MONTHLY_PASS_STATUS.PENDING, expiresAt: { $lt: now }, method: { $exists: false } })
+      .lean<MonthlyPassRow[]>();
+  }
+
+  findById(id: Types.ObjectId): Promise<MonthlyPassRow | null> {
+    return this.model.findById(id).lean<MonthlyPassRow>().exec();
   }
 
   async findForUser(userId: Types.ObjectId): Promise<MonthlyPassRow[]> {

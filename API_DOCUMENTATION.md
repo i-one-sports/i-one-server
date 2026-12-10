@@ -1450,12 +1450,14 @@ Join an existing session as a member.
       "pass": {
         "locationId": "…",
         "salesPaused": false,
-        "price": { "baseAmount": 2000000, "commissionPercentage": 15, "commissionAmount": 300000, "processingFee": 10000, "amount": 2310000 }
+        "price": { "baseAmount": 2000000, "commissionPercentage": 15, "commissionAmount": 300000, "processingFee": 10000, "amount": 2310000 },
+        "walletPrice": { "baseAmount": 2000000, "commissionPercentage": 15, "commissionAmount": 300000, "processingFee": 0, "amount": 2300000 },
+        "provider": "paystack"
       }
     }
   }
   ```
-  `price` is `null` (and the message says so) when the pitch isn't selling passes right now. To offer "Buy pass & join", call `POST /location/:locationId/monthly-pass/checkout` with `{ "holdSessionId": "<this session>" }`. The player's spot is held while they pay (30 min), and they're added automatically once the payment is confirmed.
+  `price` (through Paystack) and `walletPrice` are `null` (and the message says so) when the pitch isn't selling passes right now. To offer "Buy pass & join", call `POST /location/:locationId/monthly-pass/checkout` with `{ "holdSessionId": "<this session>", "method": "WALLET" | "PROVIDER" }`. From the wallet they're added at once; by card their spot is held while they pay (30 min) and they're added automatically once the payment is confirmed.
 - **Held spots count as taken.** Spots held for players buying a pass to join (`passHolds`) count toward `maxNumber` until they expire, so another player can be told `Session is full` while there are still fewer members than `maxNumber`.
 - If this join fills a **free** session or a **monthly-pitch** session (`paymentRequired: false`), its teams are created straight away. See [Sets](#sets).
 - If this join fills the session (`members.length === maxNumber`) **and** `paymentRequired` is true, payment opens:
@@ -2344,7 +2346,7 @@ An organiser (any player) runs a tournament across one or more listed pitches, o
 
 **Deploying per-pitch days:** run `npm run migrate:tournament-pitch-days` **before** the new code goes live. It gives every existing booking its tournament's days, each with the booking's status, so existing tournaments behave as before. It is safe to re-run.
 
-**What money the app handles.** Only the **team entry fee**: each team pays it as a pool (any teammate pays any part, from their wallet or by card). It is credited to the organiser **held** until they confirm teams, then it's theirs to spend or withdraw. See [Team entries](#team-entries). **Pitch hire and prizes are display-only**: each owner sets a tournament price per hour on their pitch, the app shows the total, and the organiser pays the owner directly. Prizes are whatever the organiser promises, handed out offline.
+**What money the app handles.** Only the **team entry fee**: each team pays it as a pool (any teammate pays any part, from their wallet or through Paystack — card, bank transfer and the other Paystack options). It is credited to the organiser **held** until they confirm teams, then it's theirs to spend or withdraw. See [Team entries](#team-entries). **Pitch hire and prizes are display-only**: each owner sets a tournament price per hour on their pitch, the app shows the total, and the organiser pays the owner directly. Prizes are whatever the organiser promises, handed out offline.
 
 All amounts are kobo. All times in requests are **Lagos wall clock**; responses also give each day as UTC instants.
 
@@ -2590,7 +2592,7 @@ Guest-readable; same visibility as `GET /tournaments/:id`. It sends `{"type":"co
 | `pitch.updated` | an owner approved while others are still pending |
 | `details.updated` | name / description / prize edited after submit |
 | `registration.updated` | a team registered, someone joined / left, a team withdrew or was dropped |
-| `pool.updated` | a payment toward a team's fee (or a card checkout expired) |
+| `pool.updated` | a payment toward a team's fee (or a Paystack checkout expired) |
 | `team.confirmed` | a team became ready (fee paid, enough players) |
 | `details.updated` | also: the organiser confirmed teams (`fundsReleased` flips) |
 | `fixtures.published` | the schedule was published (status `SCHEDULED`, `fixtures` filled in) |
@@ -2614,7 +2616,7 @@ A captain registers a team (taking one of the `teamCount` spots) and shares its 
 
 **What a share costs** (entry ₦6,000 per team, a ₦2,000 share, 15% commission):
 
-| | From wallet | By card |
+| | From wallet | Through Paystack |
 |---|---|---|
 | Toward the team's fee | ₦2,000 | ₦2,000 |
 | i-One commission | ₦300 | ₦300 |
@@ -2623,7 +2625,7 @@ A captain registers a team (taking one of the `teamCount` spots) and shares its 
 
 The ₦2,000 goes to the organiser **held**: shown in their wallet as `heldBalance`, not spendable or withdrawable until they confirm teams.
 
-**Refunds** (back the way it was paid — wallet instantly, card in 3–10 working days; card processing fees are never refunded):
+**Refunds** (back the way it was paid — wallet instantly, through Paystack in 3–10 working days; the Paystack processing fee is never refunded):
 
 | What happened | Back to the player for a ₦2,000 share |
 |---|---|
@@ -2657,7 +2659,7 @@ Guest-readable. `[{ "_id", "name", "status", "players", "minPlayers", "maxPlayer
   ]
 }
 ```
-`left` = still to pay; `inProgress` = in card checkouts right now (others can't pay that part until it's paid or expires after 15 min). `404` if you're not in a team.
+`left` = still to pay; `inProgress` = in Paystack checkouts right now (others can't pay that part until it's paid or expires after 15 min). `404` if you're not in a team.
 
 #### DELETE /tournaments/:id/teams/:teamId/players/:userId
 Leave (your own id) or, as captain, remove a player. Before entries close. The captain can't leave (`400 CAPTAIN_CANNOT_LEAVE`) — they withdraw the team.
@@ -2671,9 +2673,11 @@ Team members only. `amount` defaults to what's left (and is capped at it).
 {
   "left": 200000,
   "wallet": { "amount": 200000, "commission": 30000, "processingFee": 0, "total": 230000 },
-  "card":   { "amount": 200000, "commission": 30000, "processingFee": 4455, "total": 234455 }
+  "card":   { "amount": 200000, "commission": 30000, "processingFee": 4455, "total": 234455 },
+  "provider": "paystack"
 }
 ```
+`card` is the price paid through the provider named in `provider` (any Paystack option: card, bank transfer…); the key keeps its name so current builds keep working. Show it as "Pay with Paystack".
 `wallet`/`card` are `null` when nothing is left.
 
 #### POST /tournaments/:id/teams/:teamId/pay
@@ -2682,7 +2686,7 @@ Team members only. `amount` defaults to what's left (and is capped at it).
 - **Wallet** → **`201`** `{ "status": "PAID", "reference", "quote": { … } }`, done at once.
 - **Card** → **`201`** `{ "status": "PENDING", "reference", "checkoutUrl", "accessCode", "quote": { … } }`. Open `checkoutUrl`; the payment counts when Paystack confirms it (the stream sends `pool.updated` / `team.confirmed`). A double tap returns the same checkout. Unpaid checkouts expire after 15 minutes and their share is freed.
 
-Errors: `402 INSUFFICIENT_BALANCE` `{ shortfall }` (wallet short — top up or pay by card; nothing is taken) · `409 MORE_THAN_LEFT` `{ left }` · `409 POOL_COVERED` (paid, or the rest is in a teammate's checkout) · `409 CHECKOUT_IN_PROGRESS` · `400 CONTRIBUTION_TOO_SMALL` (under ₦100 unless that's all that's left) · `400 ENTRIES_CLOSED` · `400 NOTHING_TO_PAY` (free tournament) · `403` not in the team.
+Errors: `402 INSUFFICIENT_BALANCE` `{ shortfall }` (wallet short — top up or pay with Paystack; nothing is taken) · `409 MORE_THAN_LEFT` `{ left }` · `409 POOL_COVERED` (paid, or the rest is in a teammate's checkout) · `409 CHECKOUT_IN_PROGRESS` · `400 CONTRIBUTION_TOO_SMALL` (under ₦100 unless that's all that's left) · `400 ENTRIES_CLOSED` · `400 NOTHING_TO_PAY` (free tournament) · `403` not in the team.
 
 #### POST /tournaments/:id/close-entries
 Organiser. Every spot has a ready team → `TEAMS_LOCKED` now instead of waiting for `closesAt`. `400 TEAMS_NOT_READY` otherwise.
@@ -3255,7 +3259,7 @@ Refunds happen via `POST /sessions/cancel/:sessionId` (owner/captain cancels —
 
 ### Wallets for everyone
 Every signed-in user has a wallet, created the first time they open it:
-- **Players** top up by card and spend in the app (paying from the wallet comes with tournament entries). They **can't withdraw**. If a player deletes their account, their balance goes back to the cards it came from (see `DELETE /user/account`).
+- **Players** top up through Paystack and spend in the app (paying from the wallet comes with tournament entries). They **can't withdraw**. If a player deletes their account, their balance goes back to the cards it came from (see `DELETE /user/account`).
 - **Owners** get their wallet on KYC approval (a player wallet they already had becomes their owner wallet, balance kept) and can also withdraw.
 
 ### GET /wallet/me
@@ -3278,16 +3282,16 @@ What a top-up costs before paying. **The processing fee is added on top**, so th
 
 **Success Response** `200 OK`:
 ```json
-{ "amount": 1000000, "processingFee": 29562, "total": 1029562 }
+{ "amount": 1000000, "processingFee": 29562, "total": 1029562, "provider": "paystack" }
 ```
-₦10,000 into the wallet costs ₦10,295.62. The fee is the same as on card payments: 1.9% + ₦100, ₦100 waived under ₦2,500, capped at ₦2,000. So ₦100 costs ₦101.94, and ₦200,000 costs ₦202,000.
+₦10,000 into the wallet costs ₦10,295.62, paid through `provider` (show "Pay with Paystack": card, bank transfer and the other Paystack options). The fee is the same as on other Paystack payments: 1.9% + ₦100, ₦100 waived under ₦2,500, capped at ₦2,000. So ₦100 costs ₦101.94, and ₦200,000 costs ₦202,000.
 
 **Errors**: `400` `TOPUP_TOO_SMALL` under ₦100 (`10000`), `WALLET_INACTIVE` for a closed wallet.
 
 ---
 
 ### POST /wallet/fund
-Top up your wallet by card. Goes through the payment orchestrator: returns the checkout, and the wallet is credited when Paystack confirms the payment (webhook).
+Top up your wallet through Paystack (card, bank transfer…). Goes through the payment orchestrator: returns the checkout, and the wallet is credited when Paystack confirms the payment (webhook).
 
 **Auth required**: Yes (any signed-in user)
 
@@ -3371,13 +3375,13 @@ The signed-in user's wallet history, newest first (any signed-in user).
 {
   "transactions": [
     { "_id": "...", "type": "CREDIT", "amount": 1000000, "status": "SUCCESS", "source": "WALLET_FUNDING",
-      "reference": "WALLET_TOPUP_<uuid>", "paymentType": "WALLET_TOPUP", "method": "PROVIDER", "provider": "paystack",
+      "reference": "WALLET_TOPUP_<uuid>", "paymentType": "WALLET_TOPUP", "method": "PROVIDER", "provider": "paystack", "channel": "bank_transfer",
       "balanceBefore": 0, "balanceAfter": 1000000, "description": "Credit: WALLET_FUNDING", "createdAt": "..." }
   ],
   "pagination": { "page": 1, "limit": 50, "total": 1, "totalPages": 1 }
 }
 ```
-A top-up shows as `PENDING` from checkout until the webhook confirms it, then `SUCCESS`. A charge for the wrong amount, or one paid after the wallet was closed, shows as `FAILED` and is refunded. Provider call records are stored on the transaction for support (see *Debugging payments*) but are not returned here.
+`provider` = who took the money (`paystack`); `channel` = how the payer paid inside it (`card`, `bank_transfer`, `ussd`, `bank`…), set when the payment is confirmed (absent on wallet payments and older rows). A top-up shows as `PENDING` from checkout until the webhook confirms it, then `SUCCESS`. A charge for the wrong amount, or one paid after the wallet was closed, shows as `FAILED` and is refunded. Provider call records are stored on the transaction for support (see *Debugging payments*) but are not returned here.
 
 ---
 
@@ -3664,9 +3668,9 @@ A **monthly pass** is one player's 30-day pass for one **monthly** pitch (`tier:
 **Rules**
 - A pass covers `startsAt ≤ time < endsAt`, and `endsAt = startsAt + 30 days`.
 - **Buying early never loses days:** a new pass starts when the player's current pass at that pitch ends (`state: "QUEUED"` until then).
-- **Price:** the same split as a session payment. The player pays price + commission + processing fee. The owner is credited the price when the Paystack webhook confirms payment. Price changes only affect passes bought after the change.
-- **One open checkout per player per pitch.** It lapses after **30 minutes** unpaid.
-- **Refunds:** a payment that can't become a pass is refunded in full and never credited to anyone. That covers a second charge for a paid pass, a payment after the checkout lapsed, and a payment after the pitch stopped being monthly.
+- **Paying:** from the **wallet** (price + commission, active at once) or **through Paystack** (card, bank transfer…: price + commission + processing fee, active when the Paystack webhook confirms it). A ₦20,000 pass at 15%: **₦23,000** from the wallet, **₦23,547.41** by card. The owner is credited the price at once either way. Price changes only affect passes bought after the change.
+- **One open checkout per player per pitch.** A Paystack checkout lapses after **30 minutes** unpaid. Starting a new purchase (e.g. switching from Paystack to the wallet) first checks the open card checkout with Paystack: paid after all → `alreadyPaid`; otherwise it's closed.
+- **Refunds:** a payment that can't become a pass is refunded in full and never credited to anyone: a payment on a closed or lapsed checkout, or after the pitch stopped being monthly.
 - **Paused sales:** if the owner has paused sales (`monthlyPassSalesPaused: true`), new checkouts are refused. Passes already sold stay valid.
 
 **Moving existing data over (once, at deploy):** `npm run migrate:monthly-passes` (use `-- --dry-run` first). It:
@@ -3685,7 +3689,7 @@ It prints anything that needs a person: full sessions that now need teams (`POST
 | `ACTIVE` | Paid and covering now |
 | `EXPIRED` | Paid, ended |
 | `REFUND_PENDING` / `REFUNDED` / `REFUND_FAILED` | A payment being / been returned |
-| `CANCELLED` | Checkout lapsed unpaid (not listed) |
+| `CANCELLED` | Checkout lapsed or closed unpaid (not listed) |
 
 **Pass object**
 ```json
@@ -3695,27 +3699,36 @@ It prints anything that needs a person: full sessions that now need teams (`POST
   "state": "ACTIVE",
   "startsAt": "2026-12-01T13:00:00.000Z", "endsAt": "2026-12-31T13:00:00.000Z", "daysLeft": 30,
   "amount": 2310000, "baseAmount": 2000000, "commissionAmount": 300000, "processingFee": 10000,
-  "paidAt": "2026-12-01T13:00:00.000Z"
+  "paidAt": "2026-12-01T13:00:00.000Z",
+  "method": "WALLET"
 }
 ```
-`pitch` is filled in on `GET /user/monthly-passes`, and `null` elsewhere. `daysLeft` counts to `endsAt`, and is `null` unless the pass is paid and not over.
+`method`: `WALLET` or `PROVIDER` (through Paystack); `null` for passes bought before wallet payments. `pitch` is filled in on `GET /user/monthly-passes`, and `null` elsewhere. `daysLeft` counts to `endsAt`, and is `null` unless the pass is paid and not over.
 
 ---
 
 ### POST /location/:locationId/monthly-pass/checkout
-Opens a Paystack checkout for a 30-day pass at this pitch. Tapping again returns the same checkout while it's open.
+Buys a 30-day pass at this pitch, from the wallet or through Paystack. Tapping again returns the same Paystack checkout while it's open.
 
 **Auth required**: Yes (JWT cookie)
 
 **Body** (optional):
 ```json
-{ "holdSessionId": "…" }
+{ "method": "WALLET", "holdSessionId": "…" }
 ```
+`method`: `WALLET` or `PROVIDER` (through Paystack: card, bank transfer…). Default `PROVIDER`, so app builds that send no body keep working.
 `holdSessionId` is buy-to-join (screen M06): it holds the player's spot in that session (at this pitch) while the checkout is open. When the payment is confirmed they're added to the session automatically, if it still has room. If it doesn't, they keep the pass, which is for the pitch, not that session.
 
-**Success Response** `201`:
+**Success Response** `201`, wallet — paid at once (buy-to-join: already added to the session):
+```json
+{ "status": "PAID", "reference": "MONTHLY_PASS_…", "quote": { "amount": 2000000, "commission": 300000, "processingFee": 0, "total": 2300000 }, "pass": { …pass object } }
+```
+
+**Success Response** `201`, through Paystack:
 ```json
 {
+  "status": "PENDING",
+  "checkoutUrl": "https://checkout.paystack.com/…",
   "passId": "…",
   "authorizationUrl": "https://checkout.paystack.com/…",
   "accessCode": "…",
@@ -3724,11 +3737,12 @@ Opens a Paystack checkout for a 30-day pass at this pitch. Tapping again returns
   "expiresAt": "2026-12-01T13:30:00.000Z"
 }
 ```
-If an earlier page for this checkout was already paid but the webhook hasn't arrived, the server confirms it and returns `{ "alreadyPaid": true, "status": "confirmed", "pass": { …pass object } }`. Don't open Paystack in that case.
+`authorizationUrl` = `checkoutUrl` (kept for older app builds). If an earlier checkout was already paid but the webhook hasn't arrived, the server confirms it and returns `{ "alreadyPaid": true, "status": "confirmed", "pass": { …pass object } }`. Don't open Paystack in that case.
 
 Payment is confirmed **only** by the Paystack webhook. After Paystack returns, poll `GET /location/:locationId/monthly-pass/me` until `current` (or `queued`) shows the pass.
 
 **Errors**:
+- `402` `details.code: "INSUFFICIENT_BALANCE"`, `details.shortfall` (kobo): wallet too low. Nothing was taken and no spot is held; top up or pay with Paystack.
 - `400` `details.code: "NOT_A_MONTHLY_PITCH"`: the pitch doesn't sell passes.
 - `409` `details.code: "PASS_SALES_PAUSED"`: the owner has paused pass sales.
 - `409` `code: "CHECKOUT_IN_PROGRESS"`: another request is preparing this checkout; try again.
@@ -3754,11 +3768,13 @@ This pitch's pass price, and the signed-in player's pass(es) here.
   "isMonthlyPitch": true,
   "salesPaused": false,
   "price": { "baseAmount": 2000000, "commissionPercentage": 15, "commissionAmount": 300000, "processingFee": 10000, "amount": 2310000 },
+  "walletPrice": { "baseAmount": 2000000, "commissionPercentage": 15, "commissionAmount": 300000, "processingFee": 0, "amount": 2300000 },
+  "provider": "paystack",
   "current": { …pass object, "state": "ACTIVE" } ,
   "queued": [ { …pass object, "state": "QUEUED" } ]
 }
 ```
-`price` is `null` when the pitch isn't selling passes (not monthly, or paused). `current` is `null` when no pass covers now.
+`price` (through Paystack) and `walletPrice` are `null` when the pitch isn't selling passes (not monthly, or paused). The `402 PASS_REQUIRED` from joining a session carries the same `price` and `walletPrice` in `details.pass`. `current` is `null` when no pass covers now.
 
 ---
 
@@ -4520,7 +4536,7 @@ Receive and process events from a payment provider. **Called by the provider, no
 Everything about a payment is stored, with secrets removed. Nothing here needs the logs.
 
 **On the transaction** (`transactions`, payments made through the orchestrator):
-- `paymentType`, `method` (`PROVIDER` / `WALLET`), `provider` (`paystack`): what it was for, how, and who took the money.
+- `paymentType`, `method` (`PROVIDER` / `WALLET`), `provider` (`paystack`), `channel` (`card`, `bank_transfer`, `ussd`…): what it was for, how, who took the money and how the payer paid inside the provider.
 - `apiCalls`: every call we made to the provider for this payment (`initialize`, `verify`, `refund`…), each with `request`, `response`, `error`, `httpStatus`, `at`, `durationMs`. The last 20 are kept. `apiRequest` / `apiResponse` show the latest call.
 - `metadata`: `chargedAmount`, `processingFee`, `commission`, `failureReason`, `refundedAmount`; tournament entries also `tournamentId`, `teamId`, `payerWalletId` (wallet payments), `poolAppliedAt`.
 - `bucket: "HELD"`, `holdKey` (`tournament:<id>`): money credited to an organiser but not released. `HELD_RELEASED_<tournamentId>` is the release; `HELD_RETURNED_<tournamentId>` takes it back to held when a tournament is cancelled after release.
