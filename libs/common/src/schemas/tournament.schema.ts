@@ -4,6 +4,7 @@ import { AbstractDocument } from './abstract.schema';
 import {
   TournamentFeeMode,
   TournamentFormat,
+  TournamentPitchDayStatus,
   TournamentPitchStatus,
   TournamentPrizeType,
   TournamentStatus,
@@ -33,11 +34,51 @@ export class TournamentDay {
 }
 export const TournamentDaySchema = SchemaFactory.createForClass(TournamentDay);
 
-// A booking request for one listed pitch, covering every tournament day.
-// Any listed pitch can be picked, as for sessions. The hire price is
-// display-only — the organiser pays the owner directly — snapshotted at
-// submit so a later price change doesn't move it; null when the owner hasn't
-// set one. A pitch with no owner has nobody to ask and is approved at once.
+// One day of a pitch booking, decided by the owner on its own.
+// startTime/mustFinishBy/startsAt/endsAt are the hours HELD now: what the
+// organiser asked, what the owner suggested instead, or what was agreed.
+// PENDING, APPROVED and SUGGESTED days hold the pitch; DECLINED ones don't.
+@Schema({ _id: false })
+export class TournamentPitchDay {
+  @Prop({ type: String, required: true, match: /^\d{4}-\d{2}-\d{2}$/ })
+  date: string;
+
+  @Prop({ type: String, required: true, match: /^\d{2}:\d{2}$/ })
+  startTime: string;
+
+  @Prop({ type: String, required: true, match: /^\d{2}:\d{2}$/ })
+  mustFinishBy: string;
+
+  @Prop({ type: Date, required: true })
+  startsAt: Date;
+
+  @Prop({ type: Date, required: true })
+  endsAt: Date;
+
+  // What the organiser asked, kept once the owner suggests other hours.
+  @Prop({ type: String, match: /^\d{2}:\d{2}$/ })
+  askedStartTime?: string;
+
+  @Prop({ type: String, match: /^\d{2}:\d{2}$/ })
+  askedMustFinishBy?: string;
+
+  @Prop({ type: String, enum: Object.values(TournamentPitchDayStatus), default: TournamentPitchDayStatus.PENDING })
+  status: TournamentPitchDayStatus;
+
+  @Prop({ type: String, trim: true })
+  declineReason?: string;
+
+  @Prop({ type: Date })
+  decidedAt?: Date;
+}
+export const TournamentPitchDaySchema = SchemaFactory.createForClass(TournamentPitchDay);
+
+// A booking request for one listed pitch, for the days the organiser picked
+// at it (each decided on its own). Any listed pitch can be picked, as for
+// sessions. The hire price is display-only — the organiser pays the owner
+// directly — snapshotted at submit so a later price change doesn't move it;
+// null when the owner hasn't set one. A pitch with no owner has nobody to ask
+// and is approved at once.
 @Schema()
 export class TournamentPitch {
   _id: Types.ObjectId;
@@ -55,10 +96,16 @@ export class TournamentPitch {
   @Prop({ type: Number, min: 0, default: null })
   hirePerHour: number | null;
 
-  // Kobo: Σ over days of window hours × hirePerHour. Shown, never charged.
+  // Kobo: this booking's held hours × hirePerHour. Shown, never charged.
   @Prop({ type: Number, min: 0, default: null })
   hireTotal: number | null;
 
+  @Prop({ type: [TournamentPitchDaySchema], default: [] })
+  days: TournamentPitchDay[];
+
+  // Summary of `days`, kept in step on every write (bookingStatus):
+  // DECLINED when no day is held, PENDING while any day awaits an answer,
+  // otherwise APPROVED.
   @Prop({ type: String, enum: Object.values(TournamentPitchStatus), default: TournamentPitchStatus.PENDING })
   status: TournamentPitchStatus;
 
@@ -159,6 +206,9 @@ export class Tournament extends AbstractDocument {
   @Prop({ type: Boolean, default: false })
   thirdPlaceMatch: boolean;
 
+  // Derived from the pitch bookings (deriveDays): per date, the earliest
+  // start to the latest finish across pitches. Read for listing by date,
+  // labels and result lookups; clash checks read each booking's own days.
   @Prop({ type: [TournamentDaySchema], default: [] })
   days: TournamentDay[];
 

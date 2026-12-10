@@ -10,6 +10,7 @@ import {
   Team,
   Tournament,
   TournamentMatch,
+  TournamentPitchDayStatus,
   TournamentStatus,
   TOURNAMENT_STAGE,
 } from '@app/common';
@@ -294,7 +295,10 @@ export class TournamentResultsService {
     const from = await this.matches.findOne({ _id: oid(matchId), tournament: t._id });
     if (!from) throw notFound('Match');
     if (from.status === MATCH_STATUS.FINISHED) throw bad('That match has finished — pick the next one');
-    const day = t.days.find((d) => new Date(d.startsAt) <= new Date(from.slotStart) && new Date(from.slotStart) < new Date(d.endsAt));
+    // The pitch's own day (its hours can differ from the tournament's day).
+    const within = (d: { startsAt: Date; endsAt: Date }) => new Date(d.startsAt) <= new Date(from.slotStart) && new Date(from.slotStart) < new Date(d.endsAt);
+    const booking = t.pitches.find((p) => p._id.equals(from.bookingId));
+    const day = (booking?.days ?? []).find((d) => d.status === TournamentPitchDayStatus.APPROVED && within(d)) ?? t.days.find(within);
     if (!day) throw bad("That match isn't on a tournament day");
     const all = await this.matches.forTournament(t._id);
     const moving = all.filter(

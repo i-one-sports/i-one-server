@@ -13,7 +13,7 @@ describe('tournament notifications', () => {
   const ownerB = new Types.ObjectId();
   const pitch = (owner: Types.ObjectId, name: string, hireTotal: number | null): TournamentPitch => ({
     _id: new Types.ObjectId(), location: new Types.ObjectId(), owner, name,
-    hirePerHour: hireTotal === null ? null : hireTotal / 3, hireTotal, status: TournamentPitchStatus.PENDING,
+    hirePerHour: hireTotal === null ? null : hireTotal / 3, hireTotal, status: TournamentPitchStatus.PENDING, days: [],
   });
   const lakowe = pitch(ownerA, 'Lakowe Turf', 2_400_000);
   const tiger = pitch(ownerB, 'Tiger Sports', null);

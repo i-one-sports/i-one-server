@@ -10,6 +10,8 @@ import { FormatInput, formatProblem } from './schedule/estimate';
 export const MIN_TEAM_FEE = 10_000;
 // Entries must close at least this long before the first day starts.
 export const CLOSE_BEFORE_START_MS = 2 * 60 * 60 * 1000;
+// Distinct playing dates across all pitches.
+export const MAX_DAYS = 14;
 
 export interface PrizeInput {
   type: TournamentPrizeType;
@@ -22,7 +24,8 @@ export interface SetupInput extends FormatInput {
   playersPerSide: number;
   matchLengthMin: number;
   changeoverMin: number;
-  days: DayInput[];
+  // The days asked at each pitch (one list per pitch).
+  pitchDays: DayInput[][];
   entry: { mode: TournamentFeeMode; amount: number; closesAt: Date };
   prize: PrizeInput;
 }
@@ -58,16 +61,25 @@ export function setupProblem(input: SetupInput): string | null {
   if (format) return format;
   if (input.squadSize < input.playersPerSide) return 'Squad size must be at least the number of players per side';
 
-  const days = windowsOrProblem(input.days);
-  if ('problem' in days) return days.problem;
+  if (!input.pitchDays.length) return 'Pick at least one pitch';
   const slot = input.matchLengthMin + input.changeoverMin;
-  const short = days.windows.find((w) => w.minutes < slot);
-  if (short) return `${short.date} is shorter than one match slot (${slot} min)`;
+  let first: DayWindow | null = null;
+  const dates = new Set<string>();
+  for (const pitchDays of input.pitchDays) {
+    const days = windowsOrProblem(pitchDays);
+    if ('problem' in days) return days.problem;
+    if (!days.windows.length) return 'Pick at least one day at each pitch';
+    const short = days.windows.find((w) => w.minutes < slot);
+    if (short) return `${short.date} is shorter than one match slot (${slot} min)`;
+    for (const w of days.windows) dates.add(w.date);
+    if (!first || days.windows[0].startsAt < first.startsAt) first = days.windows[0];
+  }
+  if (dates.size > MAX_DAYS) return `A tournament can run on at most ${MAX_DAYS} days`;
 
   const { mode, amount, closesAt } = input.entry;
   if (mode === TournamentFeeMode.FREE && amount !== 0) return 'A free tournament has no entry fee';
   if (mode === TournamentFeeMode.PER_TEAM && amount < MIN_TEAM_FEE) return 'The team fee must be at least ₦100';
-  if (closesAt.getTime() > days.windows[0].startsAt.getTime() - CLOSE_BEFORE_START_MS) {
+  if (closesAt.getTime() > first!.startsAt.getTime() - CLOSE_BEFORE_START_MS) {
     return 'Entries must close at least 2 hours before the first day starts';
   }
 
@@ -75,7 +87,7 @@ export function setupProblem(input: SetupInput): string | null {
 }
 
 // Checked at submit: the dates are still ahead.
-export function timingProblem(windows: DayWindow[], closesAt: Date, now: Date): string | null {
+export function timingProblem(windows: Array<Pick<DayWindow, 'startsAt'>>, closesAt: Date, now: Date): string | null {
   if (closesAt.getTime() <= now.getTime()) return 'The entry deadline has passed — pick a later one';
   if (windows[0].startsAt.getTime() <= now.getTime()) return 'The first day has already started';
   return null;

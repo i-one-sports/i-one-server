@@ -1,6 +1,6 @@
 import { Types } from 'mongoose';
 import { Model } from 'mongoose';
-import { Location, SESSION_STATUS, Tournament, TournamentPitchStatus, TournamentStatus } from '@app/common';
+import { Location, SESSION_STATUS, Tournament, TournamentPitchDayStatus as D, TournamentStatus } from '@app/common';
 import { Session } from '@app/common/schemas/session.schema';
 import { CacheService } from 'src/cache/cache.service';
 import { monthRange, PitchAvailabilityService } from './pitch-availability.service';
@@ -25,7 +25,7 @@ describe('PitchAvailabilityService', () => {
   const now = new Date('2026-12-10T12:00:00Z');
   const at = (iso: string) => new Date(iso);
   let sessionRows: Array<{ startTime: Date; stopTime: Date }>;
-  let tournamentRows: Array<{ days: Array<{ startsAt: Date; endsAt: Date }> }>;
+  let tournamentRows: Array<{ pitches: Array<{ location: Types.ObjectId; days: Array<{ startsAt: Date; endsAt: Date; status: D }> }> }>;
   let sessions: { find: jest.Mock };
   let tournaments: { find: jest.Mock };
   let locations: { findById: jest.Mock };
@@ -39,9 +39,17 @@ describe('PitchAvailabilityService', () => {
     ];
     tournamentRows = [
       {
-        days: [
-          { startsAt: at('2026-11-30T09:00:00Z'), endsAt: at('2026-11-30T17:00:00Z') }, // November: left out
-          { startsAt: at('2026-12-25T16:00:00Z'), endsAt: at('2026-12-25T21:00:00Z') },
+        pitches: [
+          {
+            location: pitch,
+            days: [
+              { startsAt: at('2026-11-30T09:00:00Z'), endsAt: at('2026-11-30T17:00:00Z'), status: D.APPROVED }, // November: left out
+              { startsAt: at('2026-12-25T16:00:00Z'), endsAt: at('2026-12-25T21:00:00Z'), status: D.APPROVED },
+              { startsAt: at('2026-12-26T08:00:00Z'), endsAt: at('2026-12-26T17:00:00Z'), status: D.DECLINED }, // declined: free
+            ],
+          },
+          // The same tournament on another pitch: not this pitch's busy time.
+          { location: new Types.ObjectId(), days: [{ startsAt: at('2026-12-28T08:00:00Z'), endsAt: at('2026-12-28T17:00:00Z'), status: D.APPROVED }] },
         ],
       },
     ];
@@ -79,7 +87,11 @@ describe('PitchAvailabilityService', () => {
     const [tournamentFilter] = tournaments.find.mock.calls[0];
     expect(tournamentFilter.status.$in).toEqual(expect.arrayContaining([TournamentStatus.PENDING_PITCH_APPROVAL, TournamentStatus.LIVE]));
     expect(tournamentFilter.status.$in).not.toContain(TournamentStatus.DRAFT);
-    expect(tournamentFilter.pitches.$elemMatch).toEqual({ location: pitch, status: { $in: [TournamentPitchStatus.PENDING, TournamentPitchStatus.APPROVED] } });
+    // A held day of this pitch's own booking overlapping the month.
+    expect(tournamentFilter.pitches.$elemMatch).toEqual({
+      location: pitch,
+      days: { $elemMatch: { status: { $in: [D.PENDING, D.APPROVED, D.SUGGESTED] }, startsAt: { $lt: at('2026-12-31T23:00:00Z') }, endsAt: { $gt: at('2026-11-30T23:00:00Z') } } },
+    });
   });
 
   it('a second read comes from the cache, with no database query', async () => {

@@ -9,6 +9,7 @@ import {
   Team,
   Tournament,
   TournamentMatch,
+  TournamentPitchDayStatus,
   TournamentPitchStatus,
   TournamentReferee,
   TournamentStatus,
@@ -91,8 +92,13 @@ export class FixturesService {
     try {
       placements = schedule({
         fixtures: specs,
-        pitches: pitches.map((p) => ({ bookingId: p._id.toString() })),
-        days: t.days.map((d) => ({ startsAt: new Date(d.startsAt), minutes: (new Date(d.endsAt).getTime() - new Date(d.startsAt).getTime()) / 60_000 })),
+        // Each pitch plays only on the days its owner approved, at the agreed hours.
+        pitches: pitches.map((p) => ({
+          bookingId: p._id.toString(),
+          days: (p.days ?? [])
+            .filter((d) => d.status === TournamentPitchDayStatus.APPROVED)
+            .map((d) => ({ startsAt: new Date(d.startsAt), minutes: (new Date(d.endsAt).getTime() - new Date(d.startsAt).getTime()) / 60_000 })),
+        })),
         matchLengthMin: t.matchLengthMin,
         changeoverMin: t.changeoverMin,
       });

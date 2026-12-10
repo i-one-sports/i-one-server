@@ -2340,7 +2340,9 @@ How many sessions this person has refereed: distinct sessions with a finished ma
 
 ## Tournaments
 
-An organiser (any player) runs a tournament across one or more listed pitches, over **one or more days** (not necessarily consecutive). The organiser picks the format and pitches, each pitch owner approves the booking, then entries open.
+An organiser (any player) runs a tournament across one or more listed pitches, over **one or more days** (not necessarily consecutive). The organiser picks the format and pitches, **each pitch with its own days**; each pitch owner approves the booking, then entries open.
+
+**Deploying per-pitch days:** run `npm run migrate:tournament-pitch-days` **before** the new code goes live. It gives every existing booking its tournament's days, each with the booking's status, so existing tournaments behave as before. It is safe to re-run.
 
 **What money the app handles.** Only the **team entry fee**: each team pays it as a pool (any teammate pays any part, from their wallet or by card). It is credited to the organiser **held** until they confirm teams, then it's theirs to spend or withdraw. See [Team entries](#team-entries). **Pitch hire and prizes are display-only**: each owner sets a tournament price per hour on their pitch, the app shows the total, and the organiser pays the owner directly. Prizes are whatever the organiser promises, handed out offline.
 
@@ -2404,8 +2406,13 @@ any state before LIVE ──organiser cancels──▶ CANCELLED
   "startsAt": "2026-11-21T13:00:00.000Z",
   "endsAt": "2026-11-21T16:00:00.000Z",
   "pitches": [
-    { "bookingId": "…", "locationId": "…", "name": "Lakowe Turf", "hirePerHour": 800000, "hireTotal": 2400000, "status": "APPROVED" },
-    { "bookingId": "…", "locationId": "…", "name": "Tiger Sports", "hirePerHour": 800000, "hireTotal": 2400000, "status": "APPROVED" }
+    { "bookingId": "…", "locationId": "…", "name": "Lakowe Turf", "hirePerHour": 800000, "hireTotal": 2400000, "status": "APPROVED",
+      "days": [
+        { "date": "2026-11-21", "startTime": "14:00", "mustFinishBy": "17:00",
+          "startsAt": "2026-11-21T13:00:00.000Z", "endsAt": "2026-11-21T16:00:00.000Z",
+          "status": "APPROVED", "askedStartTime": null, "askedMustFinishBy": null, "declineReason": null }
+      ] },
+    { "bookingId": "…", "locationId": "…", "name": "Tiger Sports", "hirePerHour": 800000, "hireTotal": 2400000, "status": "APPROVED", "days": [ … ] }
   ],
   "pitchHireTotal": 4800000,
   "pitchHireComplete": true,
@@ -2422,8 +2429,13 @@ any state before LIVE ──organiser cancels──▶ CANCELLED
 }
 ```
 
-- `hireTotal` = Σ over days of (window hours × `hirePerHour`), fixed at submit; `null` when the owner has no price. `pitchHireTotal` adds up the known ones, leaving out declined pitches. `pitchHireComplete` is `false` when any pitch has no price, so T04 can say "plus pitches without a price". All display only; the app never charges them.
-- `pitches[].status`: `PENDING` (waiting for the owner), `APPROVED`, `DECLINED`.
+- **Each pitch has its own days** (`pitches[].days`): the days the organiser asked at that pitch, each decided on its own.
+  - `startTime`/`mustFinishBy`/`startsAt`/`endsAt` are the hours held now.
+  - `status` is `PENDING`, `APPROVED`, `DECLINED` or `SUGGESTED` (the owner offered other hours; `askedStartTime`/`askedMustFinishBy` then hold what was asked).
+  - A pitch is held only on its `PENDING`, `APPROVED` and `SUGGESTED` days, and matches are only scheduled on its `APPROVED` days.
+- The top-level `days` are worked out from the pitches: per date, the earliest start to the latest finish across pitches. Use them for "when" labels; use `pitches[].days` for what each pitch does.
+- `hireTotal` = held hours of that pitch × `hirePerHour` (e.g. Sat 9–6 + Sun 12–6 at ₦8,000/h = 15 h = ₦120,000); `null` when the owner has no price. `pitchHireTotal` adds up the known ones, leaving out declined pitches. `pitchHireComplete` is `false` when any pitch has no price, so T04 can say "plus pitches without a price". All display only; the app never charges them.
+- `pitches[].status` sums up its days: `DECLINED` when no day is held, `PENDING` while any day is waiting for an answer, otherwise `APPROVED`.
 - Signed-in `GET /tournaments/:id` adds `organizer` (public fields, `null` if their account was deleted) and `isOrganiser`.
 - `teams`: the teams still in, in registration order — names, player counts and how much of the fee is paid, no people. On `GET /tournaments/:id` and every stream event; **not** on lists (`GET /tournaments`, `/mine`).
 - `fundsReleased`: the organiser confirmed teams and the entry money was released to them.
@@ -2447,6 +2459,15 @@ How many pitches the settings need to finish on time (T03). Stateless and cheap 
 
 `groups` and `thirdPlaceMatch` as in create. `changeoverMin` defaults to 10. `pitchCount` (optional) is how many pitches are picked so far.
 
+Once pitches are picked with their own days, send `pitches` (same shape as create) instead of, or as well as, `days`. `pickedFits` then says whether every match fits on **exactly those pitches and their own days**, using the same scheduler as submit:
+```json
+{ "format": "KNOCKOUT", "teamCount": 8, "matchLengthMin": 30, "changeoverMin": 10,
+  "pitches": [
+    { "locationId": "<lakowe>", "days": [{ "date": "2026-12-19", "startTime": "14:00", "mustFinishBy": "17:00" }] },
+    { "locationId": "<tiger>",  "days": [{ "date": "2026-12-20", "startTime": "14:00", "mustFinishBy": "17:00" }] }
+  ] }
+```
+
 **Response `201`**
 ```json
 {
@@ -2466,8 +2487,8 @@ How many pitches the settings need to finish on time (T03). Stateless and cheap 
 - A slot is the match plus changeover. Rounds fill the days in order, and a round can carry into the next day.
 - `options` lists 1 to max(8, `pitchCount`) pitches (at most 16). When an option doesn't fit, `finishAt` is when the last day would end if play ran over. T03's "With 1 pitch you'd finish at 6:40 PM" comes from this.
 - `minPitches` is `null` when nothing up to the cap fits.
-- Rest between a team's matches isn't counted, so show the result as "at least".
-- `400`: bad days (impossible date, the same date twice, overlapping days).
+- `options` assume every pitch plays every day, and leave out rest between a team's matches, so show them as "at least". They never say "fits" when submit would refuse.
+- `400`: bad days (impossible date, the same date twice at a pitch, overlapping days) or format settings.
 
 ### Picking pitches
 Pitches are picked exactly as for a session, from the normal pitch list (`GET /location/nearby`, `GET /location/search`, `GET /location/:locationId`). **Any listed pitch** can be picked; nothing extra is needed from the owner. On a pitch, `tournamentHirePerHour` (if the owner set one) is the price to show; `city` (if set) must match the tournament's city.
@@ -2486,37 +2507,44 @@ Create a `DRAFT` (T02–T04). Nothing is held and no owner is asked yet.
   "matchLengthMin": 30,
   "changeoverMin": 10,
   "thirdPlaceMatch": false,
-  "days": [{ "date": "2026-11-21", "startTime": "14:00", "mustFinishBy": "17:00" }],
   "city": "Lagos",
-  "pitchIds": ["<locationId>", "<locationId>"],
+  "pitches": [
+    { "locationId": "<lakowe>", "days": [
+      { "date": "2026-11-21", "startTime": "14:00", "mustFinishBy": "17:00" },
+      { "date": "2026-11-22", "startTime": "14:00", "mustFinishBy": "17:00" } ] },
+    { "locationId": "<tiger>", "days": [
+      { "date": "2026-11-21", "startTime": "14:00", "mustFinishBy": "17:00" } ] }
+  ],
   "entry": { "mode": "PER_TEAM", "amount": 1400000, "closesAt": "2026-11-19T20:00:00.000Z" },
   "prize": { "type": "WINNER_TAKES_ALL", "places": [{ "place": 1, "amount": 150000000 }] }
 }
 ```
-- **Days:** 1–14, in any order (they are sorted). A `mustFinishBy` at or before `startTime` runs past midnight. Each day must fit at least one slot and must sit inside every chosen pitch's opening hours.
+- **Pitches and their days** ("your playing days at Lakowe Turf"): each pitch lists its own days (1–14 each, any order). Pitches can share a date at different hours, or play on different dates. A `mustFinishBy` at or before `startTime` runs past midnight. Each day must fit at least one slot and sit inside **that** pitch's opening hours. At most 14 different dates in all.
+- **Older shape, still accepted for one release:** `pitchIds` + `days` means every pitch on every day. Send one shape or the other, not both (`400`).
 - **Entry:** `mode` is `FREE` (amount `0`) or `PER_TEAM`, where `amount` is per team and at least ₦100. When entries open, i-One's commission and the processing fee are added on top of each contribution, as for sessions. `closesAt` must be at least **2 hours** before the first day starts.
 - **Squad:** `squadSize` ≥ `playersPerSide`.
 - **City:** one of the list below. It's where the tournament is listed (T01's chip). A picked pitch that has a city must be in this one (`400` "Wuse Arena is in Abuja, not Lagos"); pitches without a city are fine. The city can't change after submit.
-- **Pitches:** 1–16 listed pitches, no repeats, picked like a session's. Pitches with no owner, and the organiser's own, are approved straight away (there's nobody else to ask). If the owner hasn't set a tournament price, that pitch's `hirePerHour`/`hireTotal` are `null`. Show "Price not set — agree it with the owner".
+- **Pitches:** 1–16 listed pitches, each listed once with all its days, picked like a session's. Pitches with no owner, and the organiser's own, are approved straight away (there's nobody else to ask). If the owner hasn't set a tournament price, that pitch's `hirePerHour`/`hireTotal` are `null`. Show "Price not set — agree it with the owner".
 
 **Response `201`**: the snapshot plus `organizer` and `isOrganiser`.
-**Errors:** `400` with the first problem as `message` (e.g. "Entries must close at least 2 hours before the first day starts", "Lakowe Turf isn't open 22:00–02:00 (hours 06:00–23:00)", "Some of these pitches are not listed on i-One", "Wuse Arena is in Abuja, not Lagos").
+**Errors:** `400` with the first problem as `message` (e.g. "Entries must close at least 2 hours before the first day starts", "Lakowe Turf isn't open 22:00–02:00 on 2026-11-21 (hours 06:00–23:00)", "A pitch is picked twice — list each pitch once with all its days", "Some of these pitches are not listed on i-One", "Wuse Arena is in Abuja, not Lagos").
 
 ### PATCH /tournaments/:id
 Organiser only. Any field from create.
-- In `DRAFT` everything can change. Approvals already given are kept only if the days stay the same. A pitch declined for the same days stays `DECLINED`, so remove it or swap it.
+- In `DRAFT` everything can change. `pitches` replaces every pitch and its days; `pitchIds` and/or `days` alone (older shape) put every pitch on every day.
+- Decisions already given are kept **per day**: a day stays `APPROVED` (or `DECLINED`) if the same pitch is asked for the same date and hours. Remove or change a declined day before sending again.
 - After submit, until play starts, **only `name`, `description` and `prize` can change**; anything else gives `400`. Subscribers get `details.updated`.
 - `403` not the organiser; `409` the tournament changed meanwhile (e.g. it was just submitted). Refresh and retry.
 
 ### POST /tournaments/:id/submit
 T04 "Send for approval". Organiser only, `DRAFT` only. This step:
 1. Re-checks everything against now: the deadline and the first day are still ahead, and the pitches are still bookable at their current price (prices are fixed from here).
-2. Requires the chosen pitches to fit the schedule (as in the estimate). Prices are re-read from the pitches here and then fixed.
-3. Holds every pitch for every day in one transaction, the same way session booking works, so two bookings of the same pitch at the same moment can't both win.
+2. Requires every match to fit on the pitches and **their own days**: a dry run of the real fixture scheduler. Prices are re-read from the pitches here and then fixed.
+3. Holds each pitch on its own days only, in one transaction, the same way session booking works, so two bookings of the same pitch at the same moment can't both win. Sessions can still book a pitch on a day the tournament doesn't use it.
 4. Moves to `PENDING_PITCH_APPROVAL` (or straight to `OPEN`) and sends each owner a `TOURNAMENT_BOOKING_REQUEST` (in-app, push and email).
 
 **Errors:**
-- `400`: deadline passed / first day started / "This needs at least 2 pitches to finish on time …" / declined pitches still listed.
+- `400`: deadline passed / first day started / "This needs at least 2 pitches to finish on time …" (every pitch on the same days) or "Every match doesn't fit on these pitches and days — add a pitch or a day, …" / declined days still listed.
 - `409`: "Tiger Sports already has a session booked on 2026-11-21 between 14:00 and 17:00", or the pitch is held for another tournament.
 
 ### POST /tournaments/:id/cancel
@@ -2855,18 +2883,23 @@ Owner only. Requests that were actually sent (a draft never sent doesn't show). 
   "bookingId": "…", "status": "PENDING",
   "pitch": { "locationId": "…", "name": "Lakowe Turf" },
   "hirePerHour": 800000, "hireTotal": 2400000, "decidedAt": null,
+  "days": [
+    { "date": "2026-11-21", "startTime": "14:00", "mustFinishBy": "17:00", "startsAt": "…", "endsAt": "…",
+      "status": "PENDING", "askedStartTime": null, "askedMustFinishBy": null, "declineReason": null }
+  ],
   "tournament": { "_id": "…", "name": "Lekki Super Cup", "status": "PENDING_PITCH_APPROVAL", "organizer": "<userId>", "days": [ … ] }
 }]
 ```
+`days` are the days asked **at this pitch** (what the Tournament Request screen lists); `tournament.days` covers every pitch.
 
 #### POST /pitch-owner/tournament-bookings/:bookingId/approve
-**Response `201`:** `{ "bookingId", "status": "APPROVED", "tournamentStatus": "OPEN" | "PENDING_PITCH_APPROVAL" }`. The last approval opens entries. Owners approving at the same moment are safe: the tournament opens exactly once. The organiser gets `TOURNAMENT_BOOKING_DECIDED`, and `TOURNAMENT_OPEN` when it opens.
+**Response `201`:** `{ "bookingId", "status": "APPROVED", "tournamentStatus": "OPEN" | "PENDING_PITCH_APPROVAL" }`. Approves every day still waiting on this booking. The last approval opens entries. Owners approving at the same moment are safe: the tournament opens exactly once. The organiser gets `TOURNAMENT_BOOKING_DECIDED`, and `TOURNAMENT_OPEN` when it opens.
 
 #### POST /pitch-owner/tournament-bookings/:bookingId/decline
 ```json
 { "reason": "optional" }
 ```
-**Response `201`:** `{ "bookingId", "status": "DECLINED", "tournamentStatus": "DRAFT" }`. The tournament goes back to `DRAFT`, which releases all its holds. The organiser swaps the pitch and submits again.
+**Response `201`:** `{ "bookingId", "status": "DECLINED", "tournamentStatus": "DRAFT" }`. Declines every day still waiting on this booking (with the reason on each). The tournament goes back to `DRAFT`, which releases all its holds. The organiser swaps the pitch and submits again. (Deciding each day on its own is coming next.)
 
 Errors for both: `403` not your pitch; `404` unknown booking; `409` already decided, or the tournament is no longer waiting for approval.
 

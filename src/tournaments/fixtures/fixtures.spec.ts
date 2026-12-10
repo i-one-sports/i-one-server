@@ -1,7 +1,8 @@
 import { FEEDER_RESULT, TOURNAMENT_STAGE, TournamentFormat } from '@app/common';
 import { roundsFor } from '../schedule/estimate';
 import { bracketOrder, buildFixtures, FixtureSpec, roundRobin, SeededTeam, serpentine, Side } from './fixtures';
-import { schedule, ScheduleDoesNotFit } from './scheduler';
+import { fitsOn } from './fits';
+import { Placement, schedule, ScheduleDoesNotFit, ScheduleInput } from './scheduler';
 
 const teams = (n: number): SeededTeam[] => Array.from({ length: n }, (_, i) => ({ id: `t${i + 1}`, seed: i + 1 }));
 const seedOf = (side: Side) => (side.kind === 'team' ? side.team.seed : null);
@@ -139,7 +140,12 @@ describe('scheduler', () => {
   it('a team gets a wave of rest between group matches when there is room', () => {
     const specs = buildFixtures({ format: TournamentFormat.LEAGUE, teams: teams(4) });
     const plan = schedule({ fixtures: specs, pitches: [{ bookingId: 'A' }, { bookingId: 'B' }], days: [day('2026-12-12T08:00:00.000Z', 600)], matchLengthMin: 30, changeoverMin: 10 });
-    const wavesOf = (id: string) => specs.filter((s) => [s.teamOne, s.teamTwo].some((x) => x.kind === 'team' && x.team.id === id)).map((s) => plan.get(s.key)!.wave).sort((a, b) => a - b);
+    const slot = 40 * 60_000;
+    const wavesOf = (id: string) =>
+      specs
+        .filter((s) => [s.teamOne, s.teamTwo].some((x) => x.kind === 'team' && x.team.id === id))
+        .map((s) => (plan.get(s.key)!.slotStart.getTime() - new Date('2026-12-12T08:00:00.000Z').getTime()) / slot)
+        .sort((a, b) => a - b);
     for (const id of ['t1', 't2', 't3', 't4']) {
       const w = wavesOf(id);
       for (let i = 1; i < w.length; i++) expect(w[i] - w[i - 1]).toBeGreaterThanOrEqual(2);
@@ -173,13 +179,128 @@ describe('scheduler', () => {
         taken.add(slot);
         expect(days.some((d) => p.slotStart >= d.startsAt && p.slotEnd.getTime() <= d.startsAt.getTime() + d.minutes * 60_000)).toBe(true);
         for (const side of [s.teamOne, s.teamTwo]) {
-          if (side.kind === 'match') expect(plan.get(side.key)!.wave).toBeLessThan(p.wave);
+          if (side.kind === 'match') expect(plan.get(side.key)!.slotStart.getTime()).toBeLessThan(p.slotStart.getTime());
           if (side.kind === 'group') {
-            const groupWaves = specs.filter((g) => g.groupKey === side.groupKey).map((g) => plan.get(g.key)!.wave);
-            expect(Math.max(...groupWaves)).toBeLessThan(p.wave);
+            const groupStarts = specs.filter((g) => g.groupKey === side.groupKey).map((g) => plan.get(g.key)!.slotStart.getTime());
+            expect(Math.max(...groupStarts)).toBeLessThan(p.slotStart.getTime());
           }
         }
       }
     }
   });
+
+  it('same answer as the old shared-wave scheduler when every pitch plays every day', () => {
+    let seed = 11;
+    const rand = (n: number) => ((seed = (seed * 48271) % 2147483647) % n);
+    const formats = [TournamentFormat.KNOCKOUT, TournamentFormat.LEAGUE, TournamentFormat.GROUPS_KNOCKOUT];
+    let compared = 0;
+    for (let run = 0; run < 1500; run++) {
+      const format = formats[rand(3)];
+      const teamCount = format === TournamentFormat.GROUPS_KNOCKOUT ? 6 + rand(19) : 2 + rand(31);
+      const count = Math.max(2, Math.min(Math.floor(teamCount / 3), 2 + rand(4)));
+      const groups = format === TournamentFormat.GROUPS_KNOCKOUT ? { count, advancePerGroup: 1 + rand(2) } : undefined;
+      const input: ScheduleInput = {
+        fixtures: buildFixtures({ format, teams: teams(teamCount), groups, thirdPlaceMatch: rand(2) === 1 }),
+        pitches: Array.from({ length: 1 + rand(5) }, (_, i) => ({ bookingId: `P${i}` })),
+        days: Array.from({ length: 1 + rand(4) }, (_, i) => day(`2026-12-${10 + i * 2}T${rand(2) ? '07' : '19'}:00:00.000Z`, 120 + rand(600))),
+        matchLengthMin: 15 + rand(40),
+        changeoverMin: rand(15),
+      };
+      const expected = legacySchedule(input);
+      if (expected === null) {
+        expect(() => schedule(input)).toThrow(ScheduleDoesNotFit);
+        continue;
+      }
+      const actual = schedule(input);
+      for (const f of input.fixtures) {
+        expect([actual.get(f.key)!.bookingId, actual.get(f.key)!.slotStart.getTime()]).toEqual([expected.get(f.key)!.bookingId, expected.get(f.key)!.slotStart.getTime()]);
+      }
+      compared++;
+    }
+    expect(compared).toBeGreaterThan(500);
+  });
+
+  it('each pitch plays only on its own days and hours', () => {
+    const specs = buildFixtures({ format: TournamentFormat.KNOCKOUT, teams: teams(8) });
+    const sat = day('2026-12-19T08:00:00.000Z', 540); // 9–6
+    const sun = day('2026-12-20T08:00:00.000Z', 540);
+    const sunLate = day('2026-12-20T11:00:00.000Z', 360); // 12–6, the owner's suggestion
+    const plan = schedule({
+      fixtures: specs,
+      pitches: [{ bookingId: 'A', days: [sat] }, { bookingId: 'B', days: [sunLate] }, { bookingId: 'C', days: [sat, sun] }],
+      matchLengthMin: 30,
+      changeoverMin: 10,
+    });
+    const inside = (p: Placement, d: { startsAt: Date; minutes: number }) =>
+      p.slotStart >= d.startsAt && p.slotEnd.getTime() <= d.startsAt.getTime() + d.minutes * 60_000;
+    for (const s of specs) {
+      const p = plan.get(s.key)!;
+      const own = { A: [sat], B: [sunLate], C: [sat, sun] }[p.bookingId as 'A' | 'B' | 'C'];
+      expect(own.some((d) => inside(p, d))).toBe(true);
+    }
+  });
+
+  it('fitsOn: 8-team knockout on two pitches 2–5 PM fits, on one it does not; a second pitch joining late counts', () => {
+    const shape = { format: TournamentFormat.KNOCKOUT, teamCount: 8, matchLengthMin: 30, changeoverMin: 10 };
+    const afternoon = day('2026-12-12T13:00:00.000Z', 180); // 2–5 PM: 4 slots
+    expect(fitsOn(shape, [{ bookingId: 'A', days: [afternoon] }, { bookingId: 'B', days: [afternoon] }])).toBe(true);
+    expect(fitsOn(shape, [{ bookingId: 'A', days: [afternoon] }])).toBe(false);
+    // A 2:00–5:20 (5 slots), B only from 2:40: QFs 2:00 A, 2:40 A+B, 3:20 A;
+    // SF 3:20 B, 4:00; final 4:40 on A.
+    const longer = day('2026-12-12T13:00:00.000Z', 200);
+    expect(fitsOn(shape, [{ bookingId: 'A', days: [longer] }])).toBe(false);
+    expect(fitsOn(shape, [{ bookingId: 'A', days: [longer] }, { bookingId: 'B', days: [day('2026-12-12T13:40:00.000Z', 160)] }])).toBe(true);
+  });
 });
+
+// The scheduler before pitches had their own days: every pitch shares the
+// tournament's days, cut into waves. Kept as the reference for the test
+// above, with the one deliberate change: rest is measured in time, so the
+// night between two days counts as rest.
+function legacySchedule(input: ScheduleInput): Map<string, Placement> | null {
+  const attempt = (rest: boolean): Map<string, Placement> | null => {
+    const slotMin = input.matchLengthMin + input.changeoverMin;
+    const slotMs = slotMin * 60_000;
+    const waves: Date[] = [];
+    for (const d of input.days ?? []) {
+      const count = Math.floor(d.minutes / slotMin);
+      for (let w = 0; w < count; w++) waves.push(new Date(d.startsAt.getTime() + w * slotMs));
+    }
+    const used = waves.map(() => new Set<string>());
+    const ordered = [...input.fixtures].sort((a, b) => a.phase - b.phase || a.round - b.round || a.order - b.order);
+    const placed = new Map<string, Placement & { wave: number }>();
+    const lastWaveOfTeam = new Map<string, number>();
+    const lastWaveOfGroup = new Map<string, number>();
+    const waveOfSide = (side: Side) => {
+      if (side.kind === 'team') return { after: -1, teams: [side.team.id] };
+      if (side.kind === 'match') return { after: placed.get(side.key)!.wave, teams: [`winner:${side.key}`] };
+      return { after: lastWaveOfGroup.get(side.groupKey)!, teams: [] as string[] };
+    };
+    for (const f of ordered) {
+      const one = waveOfSide(f.teamOne);
+      const two = waveOfSide(f.teamTwo);
+      const teamsIn = [...one.teams, ...two.teams];
+      const restedFrom = (w: number) =>
+        teamsIn.every((t) => {
+          const last = lastWaveOfTeam.get(t) ?? (t.startsWith('winner:') ? placed.get(t.slice(7))?.wave : undefined);
+          return last === undefined || waves[w].getTime() >= waves[last].getTime() + 2 * slotMs;
+        });
+      let chosen: { wave: number; bookingId: string } | null = null;
+      for (const needRest of rest ? [true, false] : [false]) {
+        for (let w = Math.max(one.after, two.after) + 1; w < waves.length && !chosen; w++) {
+          if (needRest && !restedFrom(w)) continue;
+          const free = input.pitches.find((p) => !used[w].has(p.bookingId));
+          if (free) chosen = { wave: w, bookingId: free.bookingId };
+        }
+        if (chosen) break;
+      }
+      if (!chosen) return null;
+      used[chosen.wave].add(chosen.bookingId);
+      placed.set(f.key, { bookingId: chosen.bookingId, slotStart: waves[chosen.wave], slotEnd: new Date(waves[chosen.wave].getTime() + input.matchLengthMin * 60_000), wave: chosen.wave });
+      for (const side of [f.teamOne, f.teamTwo]) if (side.kind === 'team') lastWaveOfTeam.set(side.team.id, chosen.wave);
+      if (f.groupKey) lastWaveOfGroup.set(f.groupKey, Math.max(lastWaveOfGroup.get(f.groupKey) ?? -1, chosen.wave));
+    }
+    return placed;
+  };
+  return attempt(true) ?? attempt(false);
+}
