@@ -164,14 +164,22 @@ describe('tournaments (e2e)', () => {
     await ctx.agent.post(`/i-one/pitch-owner/tournament-bookings/${bookingA}/approve`).set('Cookie', organiser.cookie).expect(403);
     step('owner sees own requests; others get 403');
 
-    // Decline → back to DRAFT, holds released, resubmit refused until swapped.
-    await ctx.agent.post(`/i-one/pitch-owner/tournament-bookings/${bookingB}/decline`).set('Cookie', ownerB.cookie).send({ reason: 'Maintenance' }).expect(201);
+    // Decline all → still waiting (Lakowe's hold stays), Tiger freed, and one
+    // pitch isn't enough time; the organiser withdraws to swap the pitch.
+    const declined = (await ctx.agent.post(`/i-one/pitch-owner/tournament-bookings/${bookingB}/decline`).set('Cookie', ownerB.cookie).send({ reason: 'Maintenance' }).expect(201)).body;
+    expect(declined).toMatchObject({ status: 'DECLINED', tournamentStatus: 'PENDING_PITCH_APPROVAL' });
+    expect(declined.days.map((d: { status: string; declineReason: string }) => [d.status, d.declineReason])).toEqual([['DECLINED', 'Maintenance']]);
     const afterDecline = (await ctx.agent.get(`/i-one/tournaments/${created._id}`).set('Cookie', organiser.cookie).expect(200)).body;
-    expect(afterDecline.status).toBe('DRAFT');
+    expect(afterDecline.status).toBe('PENDING_PITCH_APPROVAL');
     expect(afterDecline.pitches.map((p: { status: string }) => p.status)).toEqual(['PENDING', 'DECLINED']);
+    expect(afterDecline.approval).toEqual({ pendingDays: 1, suggestedDays: 0, declinedDays: 1, fits: false });
+    expect((await bookSession(ownerB, tiger, date, '15:00')).status).toBe(201); // Tiger is free again
     await ctx.agent.post(`/i-one/pitch-owner/tournament-bookings/${bookingB}/approve`).set('Cookie', ownerB.cookie).expect(409);
+    await ctx.agent.post(`/i-one/tournaments/${created._id}/withdraw`).set('Cookie', ownerA.cookie).expect(403);
+    const withdrawn = (await ctx.agent.post(`/i-one/tournaments/${created._id}/withdraw`).set('Cookie', organiser.cookie).expect(201)).body;
+    expect(withdrawn).toMatchObject({ status: 'DRAFT', approval: null });
     await ctx.agent.post(`/i-one/tournaments/${created._id}/submit`).set('Cookie', organiser.cookie).expect(400);
-    step('decline → DRAFT, can\'t approve after, resubmit needs the pitch swapped');
+    step('decline → still waiting, Tiger freed, "not enough pitch time"; can\'t approve after; withdraw → DRAFT; resubmit needs the pitch swapped');
 
     // Swap Tiger for a new pitch the organiser… doesn't own; use a third owner.
     const ownerC = await register('Ajah', true);

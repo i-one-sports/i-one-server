@@ -11,6 +11,7 @@ import { UsersService } from 'src/users/users.service';
 import { TournamentsController } from 'src/tournaments/tournaments.controller';
 import { TournamentsService } from 'src/tournaments/tournaments.service';
 import { TournamentEventService } from 'src/tournaments/tournament-event.service';
+import { TournamentApprovalsService } from 'src/tournaments/approvals/tournament-approvals.service';
 import { SessionsController } from 'src/sessions/sessions.controller';
 import { SessionsService } from 'src/sessions/sessions.service';
 import { SessionPaymentService } from 'src/billing/services/session-payment.service';
@@ -55,6 +56,7 @@ describe('guest access over HTTP', () => {
           },
         },
         { provide: TournamentEventService, useValue: {} },
+        { provide: TournamentApprovalsService, useValue: {} },
         {
           provide: SessionsService,
           useValue: {

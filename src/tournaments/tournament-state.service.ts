@@ -18,7 +18,7 @@ const S = TournamentStatus;
 export const TRANSITIONS: Record<TournamentStatus, TournamentStatus[]> = {
   // → OPEN directly when every pitch is the organiser's own (nothing to approve).
   [S.DRAFT]: [S.PENDING_PITCH_APPROVAL, S.OPEN, S.CANCELLED],
-  // → DRAFT when an owner declines: the organiser swaps the pitch and resubmits.
+  // → DRAFT when the organiser withdraws it to change the pitches or days.
   [S.PENDING_PITCH_APPROVAL]: [S.OPEN, S.DRAFT, S.CANCELLED],
   [S.OPEN]: [S.TEAMS_LOCKED, S.AWAITING_DECISION, S.CANCELLED],
   [S.AWAITING_DECISION]: [S.OPEN, S.CANCELLED],

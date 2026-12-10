@@ -31,6 +31,9 @@ export enum NOTIFICATION_TYPE {
   TOURNAMENT_BOOKING_REQUEST = 'TOURNAMENT_BOOKING_REQUEST',
   // An owner approved or declined the organiser's pitch request.
   TOURNAMENT_BOOKING_DECIDED = 'TOURNAMENT_BOOKING_DECIDED',
+  // To a pitch owner: the organiser accepted or turned down their suggested
+  // hours, or withdrew the request.
+  TOURNAMENT_BOOKING_UPDATE = 'TOURNAMENT_BOOKING_UPDATE',
   // All pitches approved — the tournament is open for entries.
   TOURNAMENT_OPEN = 'TOURNAMENT_OPEN',
   // The organiser cancelled; owners' held slots are released.
