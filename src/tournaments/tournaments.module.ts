@@ -1,3 +1,4 @@
+import { ClubsModule } from 'src/clubs/clubs.module';
 import { PitchAvailabilityModule } from 'src/locations/availability/pitch-availability.module';
 import {
   Location,
@@ -58,6 +59,7 @@ import { TournamentEntryJobsService } from './tournament-entry-jobs.service';
 @Module({
   imports: [
     PitchAvailabilityModule,
+    ClubsModule,
     NotificationsModule,
     BillingModule,
     SettingsModule,

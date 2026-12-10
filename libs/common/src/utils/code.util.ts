@@ -1,3 +1,5 @@
+import { randomInt } from 'crypto';
+
 const CODE_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
 
 export function generateCode(length = 6): string {
@@ -17,5 +19,14 @@ export async function generateUniqueCode(
   while (await isTaken(code)) {
     code = generateCode(length);
   }
+  return code;
+}
+
+// Codes people read out and type (team join and invite codes): no 0/O or 1/I.
+const JOIN_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+export function newJoinCode(length = 6): string {
+  let code = '';
+  for (let i = 0; i < length; i++) code += JOIN_CODE_ALPHABET[randomInt(JOIN_CODE_ALPHABET.length)];
   return code;
 }

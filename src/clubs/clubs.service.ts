@@ -1,0 +1,327 @@
+import { HttpStatus, Injectable } from '@nestjs/common';
+import { InjectConnection } from '@nestjs/mongoose';
+import { Connection, Types } from 'mongoose';
+import {
+  Club,
+  CLUB_MAX_PLAYERS,
+  ClubStatus,
+  CustomHttpException,
+  newJoinCode,
+  PITCH_CITY,
+  PUBLIC_USER_FIELDS,
+  Tournament,
+  TournamentStatus,
+  TournamentTeamStatus,
+} from '@app/common';
+import { TeamRepository } from 'src/tournaments/teams.repository';
+import { TournamentRepository } from 'src/tournaments/tournaments.repository';
+import { UserRepository } from 'src/users/users.repository';
+import { ClubRepository } from './clubs.repository';
+import { CreateClubDto, UpdateClubDto } from './dto/club.dto';
+
+const bad = (message: string, code?: string) => new CustomHttpException(message, HttpStatus.BAD_REQUEST, code ? { code } : undefined);
+const conflict = (message: string, code: string) => new CustomHttpException(message, HttpStatus.CONFLICT, { code });
+const forbidden = (message: string, code: string) => new CustomHttpException(message, HttpStatus.FORBIDDEN, { code });
+const notFound = () => new CustomHttpException('Team not found', HttpStatus.NOT_FOUND);
+const oid = (id: string) => {
+  if (!Types.ObjectId.isValid(id)) throw bad('Invalid id');
+  return new Types.ObjectId(id);
+};
+const isDuplicateInviteCode = (error: unknown) => {
+  const e = error as { code?: number; keyPattern?: Record<string, unknown> };
+  return e?.code === 11000 && 'inviteCode' in (e.keyPattern ?? {});
+};
+
+interface PublicPlayer {
+  _id: Types.ObjectId;
+  firstName?: string;
+  lastName?: string;
+  nickname?: string;
+  avatar?: string;
+  position?: string;
+}
+
+export interface ClubPlayerView {
+  _id: string;
+  firstName?: string;
+  lastName?: string;
+  nickname?: string;
+  avatar?: string;
+  position?: string;
+  isCaptain: boolean;
+}
+
+// A tournament the club is entered in right now (active entry).
+export interface ClubTournamentView {
+  tournamentId: string;
+  name: string;
+  status: TournamentStatus;
+  entryId: string;
+  entryStatus: TournamentTeamStatus;
+}
+
+export interface ClubView {
+  _id: string;
+  name: string;
+  logo: string;
+  colour: string;
+  city: PITCH_CITY;
+  description: string;
+  captainId: string;
+  isCaptain: boolean;
+  isPlayer: boolean;
+  playerCount: number;
+  maxPlayers: number;
+  players: ClubPlayerView[];
+  // Players only (the captain shares it as /teams/join/:code).
+  inviteCode?: string;
+  tournaments: ClubTournamentView[];
+}
+
+// What an invite link shows before joining. Signed out: no people.
+export interface ClubInvitePreview {
+  _id: string;
+  name: string;
+  logo: string;
+  colour: string;
+  city: PITCH_CITY;
+  playerCount: number;
+  full: boolean;
+  captain?: { firstName?: string; lastName?: string; nickname?: string; avatar?: string };
+  alreadyIn?: boolean;
+}
+
+// Teams that live on across tournaments (`Club` in code, "team" in the app).
+// The captain creates it, shares the invite code, edits it, hands over the
+// captaincy and archives it. Entering tournaments is in src/tournaments.
+@Injectable()
+export class ClubsService {
+  constructor(
+    private readonly clubs: ClubRepository,
+    private readonly entries: TeamRepository,
+    private readonly tournaments: TournamentRepository,
+    private readonly users: UserRepository,
+    @InjectConnection() private readonly connection: Connection,
+  ) {}
+
+  async create(userId: string, dto: CreateClubDto): Promise<ClubView> {
+    const captain = oid(userId);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const club = await this.clubs.create({
+          name: dto.name.trim(),
+          city: dto.city,
+          logo: dto.logo ?? '',
+          colour: dto.colour ?? '',
+          description: dto.description?.trim() ?? '',
+          captain,
+          players: [captain],
+          inviteCode: newJoinCode(),
+          status: ClubStatus.ACTIVE,
+        });
+        return this.view(club._id.toString(), userId);
+      } catch (error) {
+        if (isDuplicateInviteCode(error) && attempt < 3) continue;
+        throw error;
+      }
+    }
+  }
+
+  async mine(userId: string): Promise<ClubView[]> {
+    const clubs = await this.clubs.findActiveForPlayer(oid(userId));
+    return Promise.all(clubs.map((club) => this.view(club._id.toString(), userId)));
+  }
+
+  // Signed-in users only: it lists players.
+  async view(clubId: string, userId: string): Promise<ClubView> {
+    const id = oid(clubId);
+    const me = oid(userId);
+    const club = await this.clubs
+      .findRaw()
+      .findOne({ _id: id, status: ClubStatus.ACTIVE })
+      .populate('players', PUBLIC_USER_FIELDS)
+      .lean<Omit<Club, 'players'> & { players: PublicPlayer[] }>()
+      .exec();
+    if (!club) throw notFound();
+    const isPlayer = club.players.some((p) => p._id.equals(me));
+    return {
+      _id: club._id.toString(),
+      name: club.name,
+      logo: club.logo,
+      colour: club.colour,
+      city: club.city,
+      description: club.description,
+      captainId: club.captain.toString(),
+      isCaptain: club.captain.equals(me),
+      isPlayer,
+      playerCount: club.players.length,
+      maxPlayers: CLUB_MAX_PLAYERS,
+      players: club.players.map((p) => ({
+        _id: p._id.toString(),
+        firstName: p.firstName,
+        lastName: p.lastName,
+        nickname: p.nickname,
+        avatar: p.avatar,
+        position: p.position,
+        isCaptain: club.captain.equals(p._id),
+      })),
+      ...(isPlayer && { inviteCode: club.inviteCode }),
+      tournaments: await this.currentTournaments(id),
+    };
+  }
+
+  async update(clubId: string, userId: string, dto: UpdateClubDto): Promise<ClubView> {
+    const set: Partial<Pick<Club, 'name' | 'city' | 'logo' | 'colour' | 'description'>> = {
+      ...(dto.name !== undefined && { name: dto.name.trim() }),
+      ...(dto.city !== undefined && { city: dto.city }),
+      ...(dto.logo !== undefined && { logo: dto.logo }),
+      ...(dto.colour !== undefined && { colour: dto.colour }),
+      ...(dto.description !== undefined && { description: dto.description.trim() }),
+    };
+    await this.asCaptain(clubId, userId, (id, captain) => this.clubs.updateByCaptain(id, captain, { $set: set }));
+    return this.view(clubId, userId);
+  }
+
+  // Works signed out (the link opens a preview first).
+  async invitePreview(code: string, userId?: string): Promise<ClubInvitePreview> {
+    const club = await this.clubs.findActiveByCode(code.trim().toUpperCase());
+    if (!club) throw notFound();
+    const preview: ClubInvitePreview = {
+      _id: club._id.toString(),
+      name: club.name,
+      logo: club.logo,
+      colour: club.colour,
+      city: club.city,
+      playerCount: club.players.length,
+      full: club.players.length >= CLUB_MAX_PLAYERS,
+    };
+    if (!userId) return preview;
+    const captain = await this.users.findOne({ _id: club.captain });
+    return {
+      ...preview,
+      captain: captain
+        ? { firstName: captain.firstName, lastName: captain.lastName, nickname: captain.nickname, avatar: captain.avatar }
+        : undefined,
+      alreadyIn: club.players.some((p) => p.equals(oid(userId))),
+    };
+  }
+
+  async join(userId: string, code: string): Promise<ClubView> {
+    const club = await this.clubs.findActiveByCode(code.trim().toUpperCase());
+    if (!club) throw notFound();
+    const me = oid(userId);
+    if (club.players.some((p) => p.equals(me))) return this.view(club._id.toString(), userId);
+    if (!(await this.clubs.addPlayer(club._id, me))) {
+      // Joined meanwhile (another tap) → fine; otherwise it's full.
+      const now = await this.clubs.findById(club._id);
+      if (!now?.players.some((p) => p.equals(me))) {
+        throw conflict(`${club.name} is full (${CLUB_MAX_PLAYERS} players)`, 'TEAM_FULL');
+      }
+    }
+    return this.view(club._id.toString(), userId);
+  }
+
+  // A player leaves, or the captain removes them. Squads already entered in
+  // a tournament are left alone (the captain edits those on the entry).
+  async removePlayer(clubId: string, actorId: string, playerId: string): Promise<{ removed: true }> {
+    const id = oid(clubId);
+    const actor = oid(actorId);
+    const player = oid(playerId);
+    const club = await this.clubs.findById(id);
+    if (!club || club.status !== ClubStatus.ACTIVE) throw notFound();
+    if (!actor.equals(player) && !club.captain.equals(actor)) {
+      throw forbidden('Only the captain can remove other players', 'CAPTAIN_ONLY');
+    }
+    if (club.captain.equals(player)) {
+      throw bad("The captain can't leave: hand the captaincy to another player first", 'CAPTAIN_CANNOT_LEAVE');
+    }
+    if (!(await this.clubs.removePlayer(id, player))) throw new CustomHttpException('Player not found', HttpStatus.NOT_FOUND);
+    return { removed: true };
+  }
+
+  // The new captain also becomes captain of the club's active entries, so
+  // the entry rules (withdraw, remove players) follow the captaincy.
+  async handOver(clubId: string, actorId: string, toId: string): Promise<ClubView> {
+    const id = oid(clubId);
+    const from = oid(actorId);
+    const to = oid(toId);
+    if (from.equals(to)) throw bad("You're already the captain");
+    const club = await this.clubs.findById(id);
+    if (!club || club.status !== ClubStatus.ACTIVE) throw notFound();
+    if (!club.captain.equals(from)) throw forbidden('Only the captain can hand over the captaincy', 'CAPTAIN_ONLY');
+    if (!club.players.some((p) => p.equals(to))) throw bad('The new captain must be one of the players', 'NOT_A_PLAYER');
+
+    await this.connection.transaction(async (tx) => {
+      if (!(await this.clubs.handOver(id, from, to, tx))) {
+        throw conflict('The team changed meanwhile, try again', 'TEAM_CHANGED');
+      }
+      await this.entries.findRaw().updateMany({ club: id, active: true }, { $set: { captain: to } }, { session: tx }).exec();
+    });
+    return this.view(clubId, actorId);
+  }
+
+  async resetInvite(clubId: string, userId: string): Promise<{ inviteCode: string }> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const club = await this.asCaptain(clubId, userId, (id, captain) =>
+          this.clubs.updateByCaptain(id, captain, { $set: { inviteCode: newJoinCode() } }),
+        );
+        return { inviteCode: club.inviteCode };
+      } catch (error) {
+        if (isDuplicateInviteCode(error) && attempt < 3) continue;
+        throw error;
+      }
+    }
+  }
+
+  // Refused while the club is entered in a tournament (withdraw first).
+  async archive(clubId: string, userId: string): Promise<{ archived: true }> {
+    const id = oid(clubId);
+    if (await this.entries.findRaw().exists({ club: id, active: true }).exec()) {
+      throw conflict('This team is entered in a tournament. Withdraw it first.', 'TEAM_IN_TOURNAMENT');
+    }
+    await this.asCaptain(clubId, userId, (cid, captain) =>
+      this.clubs.updateByCaptain(cid, captain, { $set: { status: ClubStatus.ARCHIVED } }),
+    );
+    return { archived: true };
+  }
+
+  // ─── Helpers ─────────────────────────────────────────────────────────────
+  // Runs a captain-only write; tells apart "no such team" from "not captain".
+  private async asCaptain(
+    clubId: string,
+    userId: string,
+    write: (id: Types.ObjectId, captain: Types.ObjectId) => Promise<Club | null>,
+  ): Promise<Club> {
+    const id = oid(clubId);
+    const captain = oid(userId);
+    const updated = await write(id, captain);
+    if (updated) return updated;
+    const club = await this.clubs.findById(id);
+    if (!club || club.status !== ClubStatus.ACTIVE) throw notFound();
+    throw forbidden('Only the captain can do this', 'CAPTAIN_ONLY');
+  }
+
+  private async currentTournaments(clubId: Types.ObjectId): Promise<ClubTournamentView[]> {
+    const entries = await this.entries
+      .findRaw()
+      .find({ club: clubId, active: true })
+      .select('_id tournamentId status')
+      .lean<Array<{ _id: Types.ObjectId; tournamentId: Types.ObjectId; status: TournamentTeamStatus }>>()
+      .exec();
+    if (!entries.length) return [];
+    const tournaments = await this.tournaments
+      .findRaw()
+      .find({ _id: { $in: entries.map((e) => e.tournamentId) } })
+      .select('_id name status')
+      .lean<Array<Pick<Tournament, '_id' | 'name' | 'status'>>>()
+      .exec();
+    const byId = new Map(tournaments.map((t) => [t._id.toString(), t]));
+    return entries.flatMap((e) => {
+      const t = byId.get(e.tournamentId.toString());
+      return t
+        ? [{ tournamentId: t._id.toString(), name: t.name, status: t.status, entryId: e._id.toString(), entryStatus: e.status }]
+        : [];
+    });
+  }
+}

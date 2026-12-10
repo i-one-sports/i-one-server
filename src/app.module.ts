@@ -25,6 +25,7 @@ import { RedisModule } from './redis/redis.module';
 import { BanksModule } from './banks/banks.module';
 import { SettingsModule } from './settings/settings.module';
 import { DeepLinksModule } from './deep-links/deep-links.module';
+import { ClubsModule } from './clubs/clubs.module';
 import { RefereesModule } from './referees/referees.module';
 import { VotesModule } from './votes/votes.module';
 import { BadgesModule } from './badges/badges.module';
@@ -76,6 +77,7 @@ import { randomUUID } from 'node:crypto';
     MatchesModule,
     LocationsModule,
     TournamentsModule,
+    ClubsModule,
     StatsModule,
     CaptainsModule,
     BillingModule,

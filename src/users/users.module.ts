@@ -36,6 +36,7 @@ import { PaystackService } from '@app/common/providers/paystack.service';
 import { NotificationsModule } from 'src/notifications/notifications.module';
 import { AccountDeletionService } from './account-deletion.service';
 import { TeamRepository } from 'src/tournaments/teams.repository';
+import { ClubsModule } from 'src/clubs/clubs.module';
 import { TournamentRepository } from 'src/tournaments/tournaments.repository';
 import { SessionRepository } from 'src/sessions/sessions.repository';
 import { WalletRepository } from 'src/billing/repositories/wallet.repository';
@@ -56,6 +57,7 @@ import { WebhookEventRepository } from 'src/billing/repositories/webhook-event.r
       { name: WebhookEvent.name, schema: WebhookEventSchema },
     ]),
     StatsModule,
+    ClubsModule,
     BillingModule,
     NotificationsModule,
   ],

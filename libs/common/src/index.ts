@@ -10,6 +10,7 @@ export * from './schemas/session.schema';
 export * from './schemas/match.schema';
 export * from './schemas/location.schema';
 export * from './schemas/team.schema';
+export * from './schemas/club.schema';
 export * from './schemas/group.schema';
 export * from './schemas/tournament.schema';
 export * from './schemas/tournament-match.schema';

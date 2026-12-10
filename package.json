@@ -35,6 +35,7 @@
     "cleanup:v1-tournaments": "ts-node -r tsconfig-paths/register src/helpers/cleanup-v1-tournaments",
     "migrate:pitch-cities": "ts-node -r tsconfig-paths/register src/helpers/migrate-pitch-cities",
     "migrate:tournament-pitch-days": "ts-node -r tsconfig-paths/register src/helpers/migrate-tournament-pitch-days",
+    "migrate:clubs": "ts-node -r tsconfig-paths/register src/helpers/migrate-clubs",
     "sanitize:webhook-payloads": "ts-node -r tsconfig-paths/register src/helpers/sanitize-webhook-payloads"
   },
   "dependencies": {

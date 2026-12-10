@@ -1,6 +1,5 @@
 import { HttpStatus, Injectable, Logger } from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
-import { randomInt } from 'crypto';
 import { Connection, Types } from 'mongoose';
 import {
   CustomHttpException,
@@ -12,10 +11,13 @@ import {
   TournamentFeeMode,
   TournamentStatus,
   TournamentTeamStatus,
+  ClubStatus,
+  newJoinCode,
 } from '@app/common';
 import { PaymentOrchestrator } from 'src/billing/payments/payment.orchestrator';
 import { PaymentOutcome } from 'src/billing/payments/payment.types';
 import { TransactionRepository } from 'src/billing/repositories/transaction.repository';
+import { ClubRepository } from 'src/clubs/clubs.repository';
 import { TeamRepository } from './teams.repository';
 import { TournamentRepository } from './tournaments.repository';
 import { TournamentStateService } from './tournament-state.service';
@@ -24,9 +26,6 @@ import { TournamentEntryHandler } from './tournament-entry.handler';
 import { TeamSummary, toTeamSummary } from './tournament-snapshot';
 
 const S = TournamentStatus;
-// No 0/O or 1/I: codes are read out and typed.
-const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-const CODE_LENGTH = 6;
 
 const bad = (message: string, code?: string) => new CustomHttpException(message, HttpStatus.BAD_REQUEST, code ? { code } : undefined);
 const conflict = (message: string, code: string) => new CustomHttpException(message, HttpStatus.CONFLICT, { code });
@@ -64,6 +63,7 @@ export class TournamentTeamsService {
   constructor(
     private readonly tournaments: TournamentRepository,
     private readonly teams: TeamRepository,
+    private readonly clubs: ClubRepository,
     private readonly state: TournamentStateService,
     private readonly entries: TournamentEntriesService,
     private readonly orchestrator: PaymentOrchestrator,
@@ -79,6 +79,22 @@ export class TournamentTeamsService {
     for (let attempt = 0; ; attempt++) {
       try {
         const team = await this.connection.transaction(async (tx) => {
+          // Old apps register a team inside the tournament: it also becomes
+          // a club (a team that lives on), with this entry as its first.
+          const [club] = await this.clubs.findRaw().create(
+            [
+              {
+                _id: new Types.ObjectId(),
+                name: name.trim(),
+                city: t.city,
+                captain,
+                players: [captain],
+                inviteCode: newJoinCode(),
+                status: ClubStatus.ACTIVE,
+              },
+            ],
+            { session: tx },
+          );
           const [created] = await this.teams.findRaw().create(
             [
               {
@@ -86,8 +102,9 @@ export class TournamentTeamsService {
                 name: name.trim(),
                 players: [captain],
                 captain,
-                code: this.newCode(),
+                code: newJoinCode(),
                 tournamentId: t._id,
+                club: club._id,
                 status: TournamentTeamStatus.FORMING,
                 active: true,
                 minPlayers: t.playersPerSide,
@@ -108,7 +125,7 @@ export class TournamentTeamsService {
       } catch (error) {
         const on = duplicateOn(error);
         if (on?.includes('players')) throw alreadyInTeam();
-        if (on === 'code' && attempt < 3) continue; // code collision: new code
+        if ((on === 'code' || on === 'inviteCode') && attempt < 3) continue; // code collision: new code
         throw error;
       }
     }
@@ -129,6 +146,9 @@ export class TournamentTeamsService {
       throw error;
     }
     if (!joined) throw conflict(`${team.name} is full (${team.maxPlayers} players)`, 'TEAM_FULL');
+    // Joining by an entry code (old apps) also joins its club. The club caps
+    // at the same 30 as a squad, so this only no-ops when already in.
+    if (team.club) await this.clubs.addPlayer(team.club, player);
     await this.teams.markReadyIfComplete(joined._id as Types.ObjectId);
     await this.state.publish(t._id, 'registration.updated');
     return this.mine(tournamentId, userId);
@@ -262,9 +282,4 @@ export class TournamentTeamsService {
     return team;
   }
 
-  private newCode(): string {
-    let code = '';
-    for (let i = 0; i < CODE_LENGTH; i++) code += CODE_ALPHABET[randomInt(CODE_ALPHABET.length)];
-    return code;
-  }
 }

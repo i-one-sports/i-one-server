@@ -16,21 +16,22 @@
 13. [Matches](#matches) — rotation, recording safely on a bad network
 14. [Referees](#referees)
 15. [Tournaments](#tournaments)
-16. [Stats](#stats) — includes the player rating
-17. [Voting — Player of the Session](#voting--player-of-the-session)
-18. [Badges](#badges)
-19. [Captains](#captains)
-20. [Wallet & Payments](#wallet--payments) — includes refund flow
-20a. [Monthly Passes](#monthly-passes) — 30-day pass for a monthly pitch
-21. [Banks](#banks)
-22. [Settings](#settings) — platform commission rate, minimum pool contribution
-23. [Location Billing](#location-billing) — owner transaction history & team payment validator
-24. [Notifications](#notifications)
-25. [Admin](#admin) — includes commission summary
-26. [Webhooks](#webhooks) — includes refund.* events
-27. [Universal / App Links](#universal--app-links)
-28. [Error Handling](#error-handling)
-29. [Types & Interfaces](#types--interfaces)
+16. [Teams](#teams) — teams that live on across tournaments
+17. [Stats](#stats) — includes the player rating
+18. [Voting — Player of the Session](#voting--player-of-the-session)
+19. [Badges](#badges)
+20. [Captains](#captains)
+21. [Wallet & Payments](#wallet--payments) — includes refund flow
+21a. [Monthly Passes](#monthly-passes) — 30-day pass for a monthly pitch
+22. [Banks](#banks)
+23. [Settings](#settings) — platform commission rate, minimum pool contribution
+24. [Location Billing](#location-billing) — owner transaction history & team payment validator
+25. [Notifications](#notifications)
+26. [Admin](#admin) — includes commission summary
+27. [Webhooks](#webhooks) — includes refund.* events
+28. [Universal / App Links](#universal--app-links)
+29. [Error Handling](#error-handling)
+30. [Types & Interfaces](#types--interfaces)
 
 ---
 
@@ -586,6 +587,7 @@ Full URL: `DELETE {baseUrl}/user/account` (e.g. `https://…/i-one/user/account`
 - The email is freed: the same address can sign up again as a new account.
 - **A player's wallet balance goes back to their card first**: the most recent top-ups are refunded through Paystack (newest first, up to what each put in; the processing fee isn't returned), the wallet is debited, then deletion continues. Paystack takes a few days to land the refund. If Paystack can't take the refund right now: `503` `WALLET_REFUND_FAILED` — nothing changed, try again later. A player balance that didn't come from card top-ups: `400` asking them to contact support.
 - Saved bank accounts are deleted. The wallet (balance ₦0) is closed. A top-up paid on an old checkout page after deletion is refunded automatically, never credited. An owner's pitches are unlisted (`status: "inactive"`).
+- They leave every [team](#teams) they're in; a team they captain alone is archived.
 - Kept: wallet transactions, payments, match records and stats.
 - Any cookie issued before deletion stops working (`401`).
 - A confirmation email ("Your i-One account has been deleted") goes to the address the account had, saying what's kept. Deletion is immediate: Apple accepts that, and asks the app to tell people what's kept, so the confirm screen should say: "Your account and personal details will be deleted. Records of payments and games you played are kept without your name."
@@ -596,6 +598,7 @@ Full URL: `DELETE {baseUrl}/user/account` (e.g. `https://…/i-one/user/account`
 |---|---|---|
 | `IN_SESSION` | In a session that's still open and hasn't ended (a game that's over no longer counts) | "You must leave your current session before deleting your account" |
 | `IN_TOURNAMENT` | On a team in a tournament from submit until it ends (`PENDING_PITCH_APPROVAL` … `LIVE`) | "You are part of an active tournament ({name}). Leave or finish it before deleting your account" |
+| `CAPTAIN_OF_TEAM` | Captain of a [team](#teams) that has other players | "You're the captain of {team}. Hand the captaincy to another player before deleting your account." |
 | `ORGANISING_TOURNAMENT` | Organiser of a tournament from submit until it ends (`PENDING_PITCH_APPROVAL` … `LIVE`) | "You're running {name}. Finish or cancel it before deleting your account." |
 | `WALLET_BALANCE` | Owner: wallet balance above ₦0 (owners withdraw it; players' balances are refunded automatically, see above) | "You have ₦12,500 in your wallet. Withdraw it before deleting your account." |
 | `WITHDRAWAL_PENDING` | A withdrawal from the last 7 days that Paystack hasn't confirmed yet | "Your withdrawal of ₦5,000 is still being processed. Try again once it has arrived." |
@@ -2610,7 +2613,7 @@ Guest-readable; same visibility as `GET /tournaments/:id`. It sends `{"type":"co
 
 ### Team entries
 
-A captain registers a team (taking one of the `teamCount` spots) and shares its **code**; teammates join with it. Each team pays the entry fee as a **pool**: any teammate pays any part of it, from their **wallet** or by **card**, until it's covered. A team is **ready** when the fee is fully paid **and** it has at least `playersPerSide` players (at most `squadSize`). A player can be in only one team per tournament.
+A captain registers a team (taking one of the `teamCount` spots) and shares its **code**; teammates join with it. Each entry belongs to a [team](#teams) that lives on (`POST …/teams` below creates one; joining by the entry code also joins it). Each team pays the entry fee as a **pool**: any teammate pays any part of it, from their **wallet** or by **card**, until it's covered. A team is **ready** when the fee is fully paid **and** it has at least `playersPerSide` players (at most `squadSize`). A player can be in only one team per tournament.
 
 **What a share costs** (entry ₦6,000 per team, a ₦2,000 share, 15% commission):
 
@@ -2634,12 +2637,13 @@ The ₦2,000 goes to the organiser **held**: shown in their wallet as `heldBalan
 A player who leaves a team doesn't get their share back: it stays in the team's pool.
 
 #### POST /tournaments/:id/teams
-`{ "name": "Lions" }` → **`201`** my team (see `GET …/teams/mine`). The caller is the captain.
+`{ "name": "Lions" }` → **`201`** my team (see `GET …/teams/mine`). The caller is the captain. It also creates a [team](#teams) of the same name (city = the tournament's), with the caller as its captain.
 - `400 ENTRIES_CLOSED` · `409 TOURNAMENT_FULL` (every spot taken — two captains racing for the last spot: one wins) · `409 ALREADY_IN_TEAM`.
 
 #### POST /tournaments/:id/teams/join
 `{ "code": "K7PQ2M" }` (any case) → **`201`** my team.
 - `404` wrong code · `409 TEAM_FULL` (already `squadSize` players) · `409 ALREADY_IN_TEAM` · `400 ENTRIES_CLOSED`. Joining a team you're already in returns it.
+- The player also joins the entry's [team](#teams).
 
 #### GET /tournaments/:id/teams
 Guest-readable. `[{ "_id", "name", "status", "players", "minPlayers", "maxPlayers", "pool": { "target", "paid" } }]` — no people.
@@ -2902,6 +2906,74 @@ Owner only. Requests that were actually sent (a draft never sent doesn't show). 
 **Response `201`:** `{ "bookingId", "status": "DECLINED", "tournamentStatus": "DRAFT" }`. Declines every day still waiting on this booking (with the reason on each). The tournament goes back to `DRAFT`, which releases all its holds. The organiser swaps the pitch and submits again. (Deciding each day on its own is coming next.)
 
 Errors for both: `403` not your pitch; `404` unknown booking; `409` already decided, or the tournament is no longer waiting for approval.
+
+## Teams
+
+A **team** lives on across tournaments: the same friends keep one team (name, badge, city, players, captain) and enter it in any tournament. Each time it enters a tournament, that tournament gets a **team entry** (see [Team entries](#team-entries)) with the squad, status and entry-fee pool for that tournament. A player can be in several teams.
+
+- Players join with the team's **invite code**, shared as `https://<link-domain>/teams/join/:code` (opens the app; see [Universal / App Links](#universal--app-links)). The code works for every tournament.
+- The **captain** edits the team, removes players, resets the code, hands over the captaincy and archives the team. The captain is always one of the players and can't leave (hand over first).
+- At most **30** players. Positions come from each player's profile.
+- Removing a player from the team doesn't take them out of a squad already entered in a tournament.
+
+`404` for an unknown or archived team. Captain-only actions by anyone else: `403` `details.code: "CAPTAIN_ONLY"`.
+
+### The team object
+```json
+{
+  "_id": "…", "name": "Lekki Lions", "logo": "", "colour": "#1E88E5", "city": "Lagos", "description": "Sunday ballers",
+  "captainId": "…", "isCaptain": true, "isPlayer": true,
+  "playerCount": 3, "maxPlayers": 30,
+  "players": [
+    { "_id": "…", "firstName": "Ada", "lastName": "…", "nickname": "…", "avatar": "…", "position": "MF", "isCaptain": true }
+  ],
+  "inviteCode": "K7PQ2M",
+  "tournaments": [
+    { "tournamentId": "…", "name": "Island Christmas Cup", "status": "OPEN", "entryId": "…", "entryStatus": "FORMING" }
+  ]
+}
+```
+- `inviteCode` only for the team's players.
+- `tournaments`: tournaments the team is entered in right now (active entries); `entryId` is the team entry's id under `/tournaments/:id/teams`.
+
+### POST /teams
+`{ "name": "Lekki Lions", "city": "Lagos", "colour": "#1E88E5", "logo": "https://…", "description": "…" }` → **`201`** the team. The caller is the captain and its first player.
+- `name` 2–40 characters; `city` one of the tournament cities (`Lagos`, `Abuja`, `Port Harcourt`, `Ibadan`, `Benin City`, `Kano`); `colour` a hex colour like `#1E88E5`; `description` up to 280 characters; `logo` a URL. Only `name` and `city` are required.
+
+### GET /teams/mine
+Teams I captain or play in, newest first: `[team]`.
+
+### GET /teams/:teamId
+The team. Signed-in users only (it lists players).
+
+### PATCH /teams/:teamId
+Captain: any of `name`, `city`, `logo`, `colour`, `description` → **`200`** the team.
+
+### GET /teams/invite/:code
+**Guest-readable** (the invite link opens this first). Any case.
+```json
+{ "_id": "…", "name": "Lekki Lions", "logo": "", "colour": "#1E88E5", "city": "Lagos", "playerCount": 3, "full": false }
+```
+Signed in, also `"captain": { "firstName", "lastName", "nickname", "avatar" }` and `"alreadyIn": false`. `404` if the code is wrong, was reset, or the team was archived.
+
+### POST /teams/join
+`{ "code": "K7PQ2M" }` (any case) → **`201`** the team. Joining a team you're already in returns it.
+- `404` wrong/reset code · `409 TEAM_FULL` (30 players).
+
+### DELETE /teams/:teamId/players/:userId
+A player leaves (their own id), or the captain removes someone → `{ "removed": true }`.
+- `400 CAPTAIN_CANNOT_LEAVE` · `403 CAPTAIN_ONLY` (removing someone else) · `404` not a player.
+
+### POST /teams/:teamId/captain
+Captain: `{ "userId": "…" }` → **`201`** the team. The new captain must be one of the players (`400 NOT_A_PLAYER`). They also become captain of the team's current tournament entries (so they can withdraw or manage them).
+
+### POST /teams/:teamId/invite/reset
+Captain → **`201`** `{ "inviteCode": "Q3MZ8T" }`. The old code and link stop working.
+
+### DELETE /teams/:teamId
+Captain: archive the team → `{ "archived": true }`. `409 TEAM_IN_TOURNAMENT` while it's entered in a tournament (withdraw first).
+
+---
 
 ## Stats
 
@@ -4539,7 +4611,9 @@ Everything about a payment is stored, with secrets removed. Nothing here needs t
 
 ## Universal / App Links
 
-Serves the platform link-verification files that let iOS/Android open the app directly (instead of a browser) when a user taps a shared session link (`https://<link-domain>/sessions/:sessionId`) or tournament link (`https://<link-domain>/tournaments/:tournamentId`). The organiser shares the tournament link; the app opens the tournament (guest-readable), and after sign-in the player creates a team (`POST /tournaments/:id/teams`) or joins one with its code.
+Serves the platform link-verification files that let iOS/Android open the app directly (instead of a browser) when a user taps a shared session link (`https://<link-domain>/sessions/:sessionId`) a tournament link (`https://<link-domain>/tournaments/:tournamentId`) or a team invite link (`https://<link-domain>/teams/join/:code`).
+- **Tournament link:** the organiser shares it; the app opens the tournament (`GET /tournaments/:id`, guest-readable). Signed in, a player registers a team or joins one with its code ([Team entries](#team-entries)).
+- **Team invite link:** the app shows `GET /teams/invite/:code` (guest-readable), then `POST /teams/join` after sign-in.
 
 **Not under the `/i-one` prefix** — these are fetched directly by the OS (Apple's CDN / Android's Digital Asset Links verifier) at the domain root, so `app.setGlobalPrefix('i-one', { exclude: [...] })` excludes both paths in `main.ts`.
 
@@ -4554,7 +4628,7 @@ Apple App Site Association (AASA) file. Built from `APPLE_TEAM_ID` + `APPLE_BUND
   "applinks": {
     "apps": [],
     "details": [
-      { "appID": "<APPLE_TEAM_ID>.<APPLE_BUNDLE_ID>", "paths": ["/sessions/*", "/tournaments/*"] }
+      { "appID": "<APPLE_TEAM_ID>.<APPLE_BUNDLE_ID>", "paths": ["/sessions/*", "/tournaments/*", "/teams/join/*"] }
     ]
   }
 }
