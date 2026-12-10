@@ -8,6 +8,7 @@ import { CustomHttpException, UploadType } from '@app/common';
 import { AwsService } from '@app/common/providers/aws.service';
 import { UserRepository } from './users.repository';
 import { TeamRepository } from 'src/tournaments/teams.repository';
+import { ClubRepository } from 'src/clubs/clubs.repository';
 import { TournamentRepository } from 'src/tournaments/tournaments.repository';
 import { LocationRepository } from 'src/locations/locations.repository';
 import { SessionRepository } from 'src/sessions/sessions.repository';
@@ -23,6 +24,7 @@ import { NOTIFICATION_TYPE } from 'src/notifications/notification.types';
 export type AccountDeletionBlock =
   | 'IN_SESSION'
   | 'IN_TOURNAMENT'
+  | 'CAPTAIN_OF_TEAM'
   | 'ORGANISING_TOURNAMENT'
   | 'WALLET_BALANCE'
   | 'WITHDRAWAL_PENDING'
@@ -53,6 +55,7 @@ export class AccountDeletionService {
   constructor(
     private readonly users: UserRepository,
     private readonly teams: TeamRepository,
+    private readonly clubs: ClubRepository,
     private readonly tournaments: TournamentRepository,
     private readonly locations: LocationRepository,
     private readonly sessions: SessionRepository,
@@ -92,6 +95,9 @@ export class AccountDeletionService {
       }
 
       if (ownedPitches.length) await this.locations.unlistOwnedBy(id, tx);
+
+      // Leaves every team; a team they captain alone is archived.
+      await this.clubs.removeUserEverywhere(id, tx);
 
       const anonymised = await this.users.anonymise(id, await this.anonymisedFields(id), tx);
       if (!anonymised) throw new CustomHttpException('User not found', HttpStatus.NOT_FOUND); // deleted just now by another request
@@ -135,6 +141,14 @@ export class AccountDeletionService {
       throw this.blocked(
         'IN_TOURNAMENT',
         `You are part of an active tournament (${playing.name}). Leave or finish it before deleting your account`,
+      );
+    }
+
+    const captaining = await this.clubs.findCaptainedWithOthers(userId);
+    if (captaining) {
+      throw this.blocked(
+        'CAPTAIN_OF_TEAM',
+        `You're the captain of ${captaining.name}. Hand the captaincy to another player before deleting your account.`,
       );
     }
 

@@ -8,6 +8,7 @@ import { UserRepository } from './users.repository';
 import { UsersService } from './users.service';
 import { UsersJwtStrategy } from 'src/auth/strategy/jwt.strategy';
 import { TeamRepository } from 'src/tournaments/teams.repository';
+import { ClubRepository } from 'src/clubs/clubs.repository';
 import { TournamentRepository } from 'src/tournaments/tournaments.repository';
 import { LocationRepository } from 'src/locations/locations.repository';
 import { SessionRepository } from 'src/sessions/sessions.repository';
@@ -31,6 +32,7 @@ describe('AccountDeletionService', () => {
 
   const users = { findOne: jest.fn(), anonymise: jest.fn() };
   const teams = { findIdsWithPlayer: jest.fn() };
+  const clubs = { findCaptainedWithOthers: jest.fn(), removeUserEverywhere: jest.fn() };
   const tournaments = { findLiveForTeams: jest.fn(), findLiveOrganisedBy: jest.fn(), findLiveAtLocations: jest.fn() };
   const locations = { findOwnedBy: jest.fn(), unlistOwnedBy: jest.fn() };
   const sessions = { findActiveAtLocations: jest.fn(), findCurrentForUser: jest.fn() };
@@ -46,6 +48,7 @@ describe('AccountDeletionService', () => {
   const service = new AccountDeletionService(
     users as unknown as UserRepository,
     teams as unknown as TeamRepository,
+    clubs as unknown as ClubRepository,
     tournaments as unknown as TournamentRepository,
     locations as unknown as LocationRepository,
     sessions as unknown as SessionRepository,
@@ -67,6 +70,7 @@ describe('AccountDeletionService', () => {
     notifications.sendEmailBatch.mockResolvedValue({ sent: 1, failed: 0 });
     users.anonymise.mockResolvedValue(true);
     teams.findIdsWithPlayer.mockResolvedValue([]);
+    clubs.findCaptainedWithOthers.mockResolvedValue(null);
     tournaments.findLiveForTeams.mockResolvedValue(null);
     tournaments.findLiveOrganisedBy.mockResolvedValue(null);
     tournaments.findLiveAtLocations.mockResolvedValue(null);
@@ -111,6 +115,14 @@ describe('AccountDeletionService', () => {
       teams.findIdsWithPlayer.mockResolvedValue([new Types.ObjectId()]);
       tournaments.findLiveForTeams.mockResolvedValue({ name: 'Weekend Cup' });
       expect(await refusal('IN_TOURNAMENT')).toContain('Weekend Cup');
+    });
+
+    it('captain of a team with other players', async () => {
+      clubs.findCaptainedWithOthers.mockResolvedValue({ name: 'Lekki Lions' });
+      expect(await refusal('CAPTAIN_OF_TEAM')).toBe(
+        "You're the captain of Lekki Lions. Hand the captaincy to another player before deleting your account.",
+      );
+      expect(clubs.removeUserEverywhere).not.toHaveBeenCalled();
     });
 
     it('organising a live tournament', async () => {
@@ -211,6 +223,11 @@ describe('AccountDeletionService', () => {
     expect(wallets.closeIfEmpty).not.toHaveBeenCalled();
     expect(locations.unlistOwnedBy).not.toHaveBeenCalled();
     expect(users.anonymise).toHaveBeenCalled();
+  });
+
+  it('leaves every team inside the write', async () => {
+    await service.deleteAccount(userId.toString());
+    expect(clubs.removeUserEverywhere).toHaveBeenCalledWith(userId, tx);
   });
 
   describe('re-checked inside the write (rolled back if they changed)', () => {
