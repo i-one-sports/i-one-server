@@ -2825,7 +2825,8 @@ Before every match each captain picks their **team sheet** from the squad: exact
 - **At the deadline** the sheets lock (SSE `lineups.locked`). A missing sheet is **filled in**: the team's last sheet in this tournament (`source: "AUTO_LAST"`, keeping only players still in the squad and topping up the starters from its subs, then squad order), or for its first match the squad in order — captain first, then the order players were added (`"AUTO_SQUAD"`: the first `playersPerSide` start, the rest are subs). The captain and the organiser are told when a sheet was filled in. Every player on a locked sheet hears "You're starting vs Ajah Juniors" or "You're on the bench vs Ajah Juniors" (`TOURNAMENT_LINEUP`).
 - **Kicking off early** (`POST /tournament-matches/start/:matchId`) locks both sheets first, the same way.
 - **Rescheduled** (`reschedule-from`) to a deadline that's still ahead: locked sheets open again (`lineupStatus: "IN"`), and lock again at the new deadline.
-- **What the sheet decides:** only players on the locked sheet (starters and subs) can be recorded as scorer or assist (`400` otherwise), and only they get the match in their stats (appearance, result, clean sheet). Until referees record substitutions, everyone on the sheet counts as having played. Team awards (champions, runners-up) still go to **everyone in the squad**. Matches played before team sheets existed keep counting the whole squad.
+- **After the deadline only the referee changes who plays** (see [Substitutions](#substitutions-and-no-show-swaps)): a no-show swap before kick-off, and rolling subs during the match.
+- **What the sheet decides:** a player **appears** if they started or came on. Only they can be recorded as scorer or assist (`400` otherwise), and only they get the match in their stats (appearance, result, clean sheet). A sub who never came on gets nothing. Team awards (champions, runners-up) still go to **everyone in the squad**. Matches played before team sheets existed keep counting the whole squad.
 - A player on a locked sheet stays in the squad until that match is over (`409 ON_A_TEAM_SHEET`).
 
 A player in a sheet (`starters[]`, `subs[]`, `squad[]`): `{ "_id", "firstName", "lastName", "nickname", "avatar", "position" }`.
@@ -2888,9 +2889,32 @@ Matches are recorded **exactly like session matches**: the same paths after `/to
 - Every score change sends `eventId` (one per tap, reused on retries) and `expectedScoreVersion`; a retry returns the current match, a phone that missed a change gets **`409`** with `{ scoreVersion, teamOneScore, teamTwoScore }` — see "Recording safely on a bad network". Undo takes back the latest goal and its scorer.
 - Answers are the match with `teamOne` / `teamTwo` (name, captain, players' public fields), `goalScorers` (named), scores, `scoreVersion`, `status`, `resultStatus`.
 - **Start:** both teams known (`400 TEAMS_NOT_DECIDED`), and no result feeding it disputed (`409 FEEDER_DISPUTED`). Starting locks both [team sheets](#team-sheets) (filling in a missing one). The first match started makes the tournament `LIVE`.
-- **Scorers:** only players on the side's locked team sheet (starters and subs) can be the scorer or the assist; for a match with no sheet (played before team sheets), anyone in the squad.
+- **Scorers:** only players who have appeared for that side so far (started, or came on — even if since subbed off) can be the scorer or the assist; for a match with no sheet (played before team sheets), anyone in the squad.
 - **Full time:** a **knockout** draw needs `penaltyWinner` (`400 PENALTY_WINNER_REQUIRED`; penalty goals never touch the score); a group or league draw stands; `penaltyWinner` on a non-draw → `400 PENALTIES_NOT_NEEDED`.
-- Match stream events (same shapes as sessions, with `tournamentId`): `score`, `match_started`, `match_finished`, `referee_changed`.
+- Match stream events (same shapes as sessions, with `tournamentId`): `score`, `match_started`, `match_finished`, `referee_changed`, and (tournaments only) `substitution` — see below.
+- Answers also carry `onPitch: { "teamOne": [userId], "teamTwo": [userId] }` (who's on the pitch now, from the team sheet and substitutions) and `substitutions` (see below).
+
+#### Substitutions and no-show swaps
+Recorded by the match's referee (or the organiser taking over) — the same people who record goals. One change is always **one player off and one on, same team**, so a side keeps `playersPerSide` on the pitch. Players come from the side's **locked** [team sheet](#team-sheets); the squad's other players can't come on.
+
+- **Rolling subs (during the match):** a player who went off can come back on, any number of times.
+- **No-show swap (before kick-off, after the 30-minute deadline):** a starter who hasn't turned up goes to the bench and one of the sheet's subs starts instead. The sheet itself changes, so it shows who actually started.
+- Example, 5-a-side: Ada, Bola, Chi, Dayo, Ese start; Femi, Gbenga on the bench. Ese doesn't come → swap Ese for Femi. 12': Bola off, Gbenga on. 20': Chi off, Bola back on. **Appearances:** Ada, Bola, Chi, Dayo, Femi, Gbenga (not Ese).
+- Every change sends a new `eventId` (one per tap, reused on retries): a retry returns the match unchanged. Two phones changing the same match at once: one wins, the other gets `409 SUBS_CHANGED` with `{ onPitch }`.
+- Each change → match stream `{ "type": "substitution", "matchId", "tournamentId", "kind": "SUB" | "SWAP", "team", "off", "on", "undone": false, "onPitch": { "teamOne": [...], "teamTwo": [...] } }` and tournament SSE `match.updated`.
+- The match's `substitutions`: `[{ "eventId", "kind", "team", "off", "on", "undoneBy"?: "<eventId>", "recordedByUser", "referee", "at" }]`, in order (player ids; names are in `teamOne.players` / `teamTwo.players`).
+
+##### POST /tournament-matches/:matchId/substitutions
+Match `LIVE`: `{ "eventId": "sub-7f3a9c2e", "team": "teamOne", "off": "<userId>", "on": "<userId>" }` → **`201`** the match.
+- `400 MATCH_NOT_LIVE` · `400 NO_TEAM_SHEET` · `400 NOT_ON_PITCH` (`off` isn't on now) · `400 NOT_ON_BENCH` (`on` isn't on this sheet, or is already on) · `400 SAME_PLAYER` · `403` not the referee/organiser · `409 SUBS_CHANGED`.
+
+##### PUT /tournament-matches/:matchId/substitutions/undo
+Match `LIVE`: `{ "eventId": "undo-1b2c3d4e", "team": "teamOne" }` → **`200`** the match. Takes back that team's latest substitution (it stays in the list with `undoneBy`; the player who came on doesn't count as having appeared through it). `400 NOTHING_TO_UNDO` · `400 MATCH_NOT_LIVE`.
+
+##### POST /tournament-matches/:matchId/swaps
+Match `SCHEDULED`, sheet locked: `{ "eventId": "swap-9e8d7c6b", "team": "teamOne", "off": "<starter>", "on": "<sub on the sheet>" }` → **`201`** the match. `409 LINEUP_NOT_LOCKED` (before the deadline the captain changes the sheet) · `400 MATCH_STARTED` (record a substitution instead) · `400 NOT_ON_PITCH` (`off` isn't a starter) · `400 NOT_ON_BENCH` (`on` isn't one of the sheet's subs) · `400 SAME_PLAYER` · `403`.
+
+**For the app (referee screen):** show each side's `onPitch` and its bench (the sheet's other players). Before kick-off, a "Didn't turn up?" swap on each starter; while live, tap a player on the pitch then one on the bench to sub; "Undo last sub" per team. Refresh on the `substitution` stream event.
 
 **Moving on.** A knockout winner (the loser, for third place) is written into the next match as soon as the result is in. A group's places fill the knockout once every match of the group is finished and none is disputed. Every match finished and none disputed → `COMPLETED`.
 
@@ -3259,7 +3283,7 @@ The profile rating (out of 10) and how it's made. Public like stats.
 
 Not counted: matches with no referee (`UNOFFICIAL`) and matches from before referees existed. The old stored stats counters are no longer read.
 
-**Tournament matches** are counted the same way, in their own records: when a result is recorded (referee or organiser: counts at once; a captain's phone: counts at once, as sessions, while it waits for the other captain), one record per player on each team's locked [team sheet](#team-sheets) (starters and subs; the whole squad for matches played before team sheets). Goals and assists from `goalScorers` (shootout goals never count), conceded = the other team's score, won/drawn/lost from the winner (a knockout won on penalties is a win). A dispute voids them until the organiser settles it; a correction updates them; a walkover writes none (nobody played). They count in totals and rating as above, but not in session awards, badges or Player of the Session votes. The same every-minute job catches any result whose records weren't written.
+**Tournament matches** are counted the same way, in their own records: when a result is recorded (referee or organiser: counts at once; a captain's phone: counts at once, as sessions, while it waits for the other captain), one record per player who **appeared** — started or came on, from each team's locked [team sheet](#team-sheets) and the referee's substitutions (subs who never came on get none; the whole squad for matches played before team sheets). Goals and assists from `goalScorers` (shootout goals never count), conceded = the other team's score, won/drawn/lost from the winner (a knockout won on penalties is a win). A dispute voids them until the organiser settles it; a correction updates them; a walkover writes none (nobody played). They count in totals and rating as above, but not in session awards, badges or Player of the Session votes. The same every-minute job catches any result whose records weren't written.
 
 ---
 

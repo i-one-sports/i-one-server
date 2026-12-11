@@ -101,6 +101,8 @@ describe('tournament results (e2e)', () => {
   const fixtures = async (id: string): Promise<Fixture[]> => (await ctx.agent.get(`/i-one/tournaments/${id}/fixtures`).expect(200)).body.fixtures;
   const byLabel = async (id: string, prefix: string) => (await fixtures(id)).find((f) => f.label.startsWith(prefix))!;
   const tournament = (id: string) => ctx.connection.collection('tournaments').findOne({ _id: new Types.ObjectId(id) });
+  const sub = (p: Player, m: string, off: Player, on: Player) =>
+    ctx.agent.post(`/i-one/tournament-matches/${m}/substitutions`).set('Cookie', p.cookie).send({ eventId: `sub-${Date.now()}-${off.id.slice(-6)}`, team: 'teamOne', off: off.id, on: on.id }).expect(201);
   const start = (p: Player, m: string) => ctx.agent.post(`/i-one/tournament-matches/start/${m}`).set('Cookie', p.cookie);
   const inc = (p: Player, m: string, team: string, v: number, id = eventId()) =>
     ctx.agent.put(`/i-one/tournament-matches/increment-score/${m}?team=${team}`).set('Cookie', p.cookie).send({ eventId: id, expectedScoreVersion: v });
@@ -126,6 +128,10 @@ describe('tournament results (e2e)', () => {
     expect(started.status).toBe('LIVE');
     expect((await tournament(t.id))?.status).toBe('LIVE'); // first match started
     expect(started.teamOne.players.map((p: { _id: string }) => String(p._id))).toEqual(expect.arrayContaining([t.captains[0].id, t.teammate!.id]));
+
+    // One a side: the teammate starts on the bench; the referee brings them on (and the captain back).
+    await sub(t.referee, sf1._id, t.captains[0], t.teammate!);
+    await sub(t.referee, sf1._id, t.teammate!, t.captains[0]);
 
     // Goal with scorer + assist, as the session goal-scorer request.
     const goal = await ctx.agent.post(`/i-one/tournament-matches/goal-scorer/${sf1._id}`).set('Cookie', t.referee.cookie)

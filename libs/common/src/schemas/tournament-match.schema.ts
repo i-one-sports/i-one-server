@@ -150,6 +150,46 @@ export class MatchLineups {
 }
 export const MatchLineupsSchema = SchemaFactory.createForClass(MatchLineups);
 
+export enum SubstitutionKind {
+  SUB = 'SUB', // during the match: rolling, a player who went off can come back on
+  SWAP = 'SWAP', // before kick-off, after the deadline: a no-show starter for a sub
+}
+
+// One change recorded by the referee: one player off, one on, same side, so
+// a side always has playersPerSide on the pitch. A SWAP also rewrites the
+// locked sheet (who actually started).
+@Schema({ _id: false })
+export class TournamentSubstitution {
+  @Prop({ type: String, required: true })
+  eventId: string;
+
+  @Prop({ type: String, enum: Object.values(SubstitutionKind), required: true })
+  kind: SubstitutionKind;
+
+  @Prop({ type: String, enum: ['teamOne', 'teamTwo'], required: true })
+  team: 'teamOne' | 'teamTwo';
+
+  @Prop({ type: SchemaTypes.ObjectId, ref: 'User', required: true })
+  off: Types.ObjectId;
+
+  @Prop({ type: SchemaTypes.ObjectId, ref: 'User', required: true })
+  on: Types.ObjectId;
+
+  // The undo's eventId (SUB only); the change is kept for the record.
+  @Prop({ type: String })
+  undoneBy?: string;
+
+  @Prop({ type: SchemaTypes.ObjectId, ref: 'User', required: true })
+  recordedByUser: Types.ObjectId;
+
+  @Prop({ type: SchemaTypes.ObjectId, ref: 'TournamentReferee', default: null })
+  referee: Types.ObjectId | null;
+
+  @Prop({ type: Date, required: true })
+  at: Date;
+}
+export const TournamentSubstitutionSchema = SchemaFactory.createForClass(TournamentSubstitution);
+
 // One match of a tournament. Its own collection (session matches stay in
 // `matches`), but field names follow the session Match so the referee
 // screen and the recording contract are the same.
@@ -266,6 +306,10 @@ export class TournamentMatch extends AbstractDocument {
   // Team sheets (see Lineup). Unset until a captain submits one.
   @Prop({ type: MatchLineupsSchema })
   lineups?: MatchLineups;
+
+  // Referee-recorded substitutions and no-show swaps, in order.
+  @Prop({ type: [TournamentSubstitutionSchema], default: [] })
+  substitutions: TournamentSubstitution[];
 
   // When this match's player stats were last brought in line with its result
   // (TournamentStatsService.sync); unset = not yet.
