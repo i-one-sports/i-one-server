@@ -24,6 +24,7 @@ import { TournamentStatsService } from '../stats/tournament-stats.service';
 import { TournamentAwardsService } from '../awards/tournament-awards.service';
 import { TournamentRefereeRepository } from '../referees/tournament-referee.repository';
 import { isCounted, StandingTable, tableFor, tablesFor } from './standings';
+import { lineupDueAt } from '../lineups/lineups';
 
 const S = TournamentStatus;
 // Captains have this long after full time to confirm or dispute.
@@ -330,7 +331,14 @@ export class TournamentResultsService {
 
     await this.matches.findRaw().bulkWrite(
       moving.map((m) => ({
-        updateOne: { filter: { _id: m._id, status: MATCH_STATUS.SCHEDULED }, update: { $set: { slotStart: timeOf(m).start, slotEnd: timeOf(m).end } } },
+        updateOne: {
+          filter: { _id: m._id, status: MATCH_STATUS.SCHEDULED },
+          update: {
+            $set: { slotStart: timeOf(m).start, slotEnd: timeOf(m).end },
+            // Sheets locked at the old deadline open again if the new one is still ahead.
+            ...(lineupDueAt(timeOf(m).start) > new Date() && { $unset: { 'lineups.teamOne.lockedAt': '', 'lineups.teamTwo.lockedAt': '' } }),
+          },
+        },
       })),
     );
     await this.state.publish(t._id, 'schedule.shifted');

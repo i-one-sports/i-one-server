@@ -9,6 +9,7 @@ import {
   MATCH_STATUS,
   PLAYER_POSITION,
   PUBLIC_USER_FIELDS,
+  Team,
   Tournament,
   TournamentMatch,
   TournamentPlayerStat,
@@ -91,7 +92,13 @@ export class TournamentStatsService {
       goals.set(g.player.toString(), (goals.get(g.player.toString()) ?? 0) + 1);
       if (g.assistedBy) assists.set(g.assistedBy.toString(), (assists.get(g.assistedBy.toString()) ?? 0) + 1);
     }
-    const squads: Record<Side, string[]> = { teamOne: (one?.players ?? []).map(String), teamTwo: (two?.players ?? []).map(String) };
+    // Everyone on the locked team sheet appears (starters and named subs);
+    // a match without a sheet (played before sheets) falls back to the squad.
+    const appeared = (side: Side, team: Team | null) => {
+      const sheet = match.lineups?.[side];
+      return (sheet?.lockedAt ? [...sheet.starters, ...sheet.subs] : (team?.players ?? [])).map(String);
+    };
+    const squads: Record<Side, string[]> = { teamOne: appeared('teamOne', one), teamTwo: appeared('teamTwo', two) };
     const positionOf = await this.users.positionsOf([...squads.teamOne, ...squads.teamTwo].map((id) => new Types.ObjectId(id)));
     const playedAt = new Date(match.endedAt ?? match.slotEnd);
     const season = lagosParts(playedAt).year;

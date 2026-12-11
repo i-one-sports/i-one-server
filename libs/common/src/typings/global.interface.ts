@@ -187,7 +187,9 @@ export type TournamentEventType =
   | 'standings.updated'
   | 'bracket.updated'
   | 'schedule.shifted'
-  | 'awards.updated';
+  | 'awards.updated'
+  | 'lineup.updated'
+  | 'lineups.locked';
 
 // Broadcast over Redis pub/sub → SSE on the tournament channel. Every event
 // carries the full public snapshot (not a diff), so a viewer that missed

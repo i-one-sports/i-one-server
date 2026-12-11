@@ -1,3 +1,4 @@
+import { lineupDueAt, lineupStatus, LineupStatus } from '../lineups/lineups';
 import { MATCH_STATUS, Team, Tournament, TournamentMatch, TOURNAMENT_STAGE } from '@app/common';
 
 // A match as anyone may see it (guests included): teams by name, no people.
@@ -20,6 +21,9 @@ export interface FixtureView {
   score: { teamOne: number; teamTwo: number };
   winner: string | null;
   hasReferee: boolean;
+  // Team sheets: due 30 minutes before kick-off.
+  lineupDueAt: string;
+  lineupStatus: { teamOne: LineupStatus; teamTwo: LineupStatus };
 }
 
 type Source = TournamentMatch['teamOneFrom'];
@@ -49,5 +53,7 @@ export function toFixtureView(m: TournamentMatch, teams: Map<string, Team>, t: P
     score: { teamOne: m.teamOneScore ?? 0, teamTwo: m.teamTwoScore ?? 0 },
     winner: m.winner ? m.winner.toString() : null,
     hasReferee: !!m.referee,
+    lineupDueAt: lineupDueAt(m.slotStart).toISOString(),
+    lineupStatus: { teamOne: lineupStatus(m.lineups?.teamOne), teamTwo: lineupStatus(m.lineups?.teamTwo) },
   };
 }

@@ -16,6 +16,7 @@ export interface Announcement {
   pitch?: TournamentPitch; // fills the email's pitch and hire rows
   payload?: Record<string, string>;
   email?: Partial<Record<'decision' | 'reasonLine' | 'nextLine', string>>; // per-person email wording
+  noEmail?: boolean; // push + in-app only
 }
 
 const dayLabel = new Intl.DateTimeFormat('en-GB', { timeZone: 'Africa/Lagos', weekday: 'short', day: 'numeric', month: 'short' });
@@ -71,7 +72,7 @@ export class TournamentAnnouncer {
 
       const contacts = await this.users.contactsOf(items.map((item) => item.to));
       const byType = new Map<NOTIFICATION_TYPE, EmailBatchParams['recipients']>();
-      for (const item of items.filter((i) => queued.has(i.key))) {
+      for (const item of items.filter((i) => queued.has(i.key) && !i.noEmail)) {
         const contact = contacts.get(item.to.toString());
         if (!contact?.email) continue;
         const recipients = byType.get(item.type) ?? [];

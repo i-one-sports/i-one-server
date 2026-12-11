@@ -20,6 +20,7 @@ import { TournamentMatchRepository } from '../fixtures/tournament-match.reposito
 import { TournamentRefereeRepository } from '../referees/tournament-referee.repository';
 import { actsAs } from '../referees/tournament-referees.service';
 import { TournamentMatchEventService } from './tournament-match-event.service';
+import { TournamentLineupsService } from '../lineups/tournament-lineups.service';
 import { outcome, REVIEW_WINDOW_MS, TournamentResultsService } from './tournament-results.service';
 
 const S = TournamentStatus;
@@ -61,6 +62,7 @@ export class TournamentRecordingService {
     private readonly state: TournamentStateService,
     private readonly events: TournamentMatchEventService,
     private readonly results: TournamentResultsService,
+    private readonly lineups: TournamentLineupsService,
   ) {}
 
   // Safe to repeat: a match already live is returned as it is.
@@ -72,6 +74,8 @@ export class TournamentRecordingService {
       if (!match.teamOne || !match.teamTwo) throw bad("Both teams aren't known yet", 'TEAMS_NOT_DECIDED');
       await this.assertFeedersSettled(match);
       if (referee && asReferee) await this.assertEligible(referee, match);
+      // Kicking off early locks both team sheets (filling a missing one).
+      await this.lineups.lockMatch(t, match);
 
       const started = await this.matches.findOneAndUpdate(
         { _id: match._id, status: MATCH_STATUS.SCHEDULED },
@@ -306,13 +310,20 @@ export class TournamentRecordingService {
     return { eventId, type, team, ...clean, recordedByUser: oid(userId), referee: referee?._id ?? null, at: new Date() };
   }
 
+  // Who may be recorded for each side: the locked team sheet (starters and
+  // subs), or the squad for a match that has no sheet (played before sheets).
   private async playersOf(match: TournamentMatch): Promise<Record<TeamSide, Set<string>>> {
+    const fresh = (await this.matches.findRaw().findById(match._id).select('lineups').lean<TournamentMatch>().exec()) ?? match;
     const [one, two] = await Promise.all([
       match.teamOne ? this.teams.findById(match.teamOne) : null,
       match.teamTwo ? this.teams.findById(match.teamTwo) : null,
     ]);
-    const ids = (team: Team | null) => new Set((team?.players ?? []).map(String));
-    return { teamOne: ids(one), teamTwo: ids(two) };
+    const ids = (side: TeamSide, team: Team | null) => {
+      const sheet = fresh.lineups?.[side];
+      const players = sheet?.lockedAt ? [...sheet.starters, ...sheet.subs] : (team?.players ?? []);
+      return new Set(players.map(String));
+    };
+    return { teamOne: ids('teamOne', one), teamTwo: ids('teamTwo', two) };
   }
 
   private async teamNames(match: TournamentMatch) {

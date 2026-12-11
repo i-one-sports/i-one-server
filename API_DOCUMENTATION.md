@@ -2609,6 +2609,8 @@ Guest-readable; same visibility as `GET /tournaments/:id`. It sends `{"type":"co
 | `bracket.updated` | a team moved on in the knockout |
 | `standings.updated` | a group or league result counted (or was disputed) |
 | `schedule.shifted` | the organiser pushed a pitch's matches back |
+| `lineup.updated` | a captain submitted or changed a [team sheet](#team-sheets) |
+| `lineups.locked` | team sheets locked at their deadline (or at an early kick-off), missing ones filled in |
 | `status.changed` | also: `LIVE` (first match started), `COMPLETED` |
 | `awards.updated` | award voting opened (champions, runners-up, Golden Boot decided) or closed (results in) |
 
@@ -2665,6 +2667,7 @@ Captain, from entry until the last match (`OPEN`, `AWAITING_DECISION`, `TEAMS_LO
 - `remove`: anyone but the captain (`400 CAPTAIN_CANNOT_LEAVE`). What they paid stays in the pool.
 - **While entries are open:** removes first, then adds. Short of `playersPerSide` → back to `FORMING`; enough again (and paid) → `READY`.
 - **After entries close:** adds first, then removes; the squad can never drop below `playersPerSide` (`400 SQUAD_TOO_SMALL`, nothing changes) and the entry's status doesn't change.
+- A player on a **locked** [team sheet](#team-sheets) of a match that hasn't finished can't be removed (`409 ON_A_TEAM_SHEET`); once that match is over they can.
 - `403 CAPTAIN_ONLY` for anyone else. Adding players never changes the fee (it's per team).
 - When someone joins a team that's in a running tournament, its captain gets "Seun joined Lekki Lions — add them to your Island Christmas Cup squad?" (`TOURNAMENT_ENTRY_UPDATE`, payload `{ tournamentId, entryId, teamId, userId }`), once per player per tournament. Joining a team never puts anyone in a squad by itself.
 
@@ -2690,7 +2693,7 @@ Guest-readable. `[{ "_id", "teamId", "name", "status", "players", "minPlayers", 
 `left` = still to pay; `inProgress` = in card checkouts right now (others can't pay that part until it's paid or expires after 15 min). `code` is only for older apps. `404` if you're not in a squad in this tournament.
 
 #### DELETE /tournaments/:id/entries/:entryId/players/:userId
-Leave the squad (your own id) or, as captain, remove a player. Same times and rules as `PATCH …/squad` (after entries close, never below `playersPerSide`: `400 SQUAD_TOO_SMALL`). The captain can't leave (`400 CAPTAIN_CANNOT_LEAVE`) — they withdraw the team.
+Leave the squad (your own id) or, as captain, remove a player. Same times and rules as `PATCH …/squad` (after entries close, never below `playersPerSide`: `400 SQUAD_TOO_SMALL`; not while on a locked team sheet: `409 ON_A_TEAM_SHEET`). The captain can't leave (`400 CAPTAIN_CANNOT_LEAVE`) — they withdraw the team.
 
 #### DELETE /tournaments/:id/entries/:entryId
 Captain only (`403` otherwise), before entries close. The team itself stays. The team's spot frees up; every payment gets its **entry** back (commission kept). → `200 { "withdrawn": true }`.
@@ -2764,10 +2767,11 @@ Once teams are confirmed (`TEAMS_LOCKED`, `fundsReleased: true`) the organiser *
   "teamOneFrom": null, "teamTwoFrom": null,
   "pitch": { "bookingId": "…", "name": "Lakowe Turf" },
   "slotStart": "2026-12-12T13:00:00.000Z", "slotEnd": "2026-12-12T13:30:00.000Z",
-  "status": "SCHEDULED", "score": { "teamOne": 0, "teamTwo": 0 }, "winner": null, "hasReferee": true
+  "status": "SCHEDULED", "score": { "teamOne": 0, "teamTwo": 0 }, "winner": null, "hasReferee": true,
+  "lineupDueAt": "2026-12-12T12:30:00.000Z", "lineupStatus": { "teamOne": "IN", "teamTwo": "MISSING" }
 }
 ```
-`stage`: `GROUP`, `LEAGUE`, `R32`, `R16`, `QF`, `SF`, `THIRD`, `FINAL`. A side not known yet is `null` with `…From` saying where it comes from: `{ "matchId", "result": "WINNER" | "LOSER" }` or `{ "groupKey": "A", "place": 1 }`.
+`stage`: `GROUP`, `LEAGUE`, `R32`, `R16`, `QF`, `SF`, `THIRD`, `FINAL`. A side not known yet is `null` with `…From` saying where it comes from: `{ "matchId", "result": "WINNER" | "LOSER" }` or `{ "groupKey": "A", "place": 1 }`. `lineupDueAt` is kick-off − 30 minutes; `lineupStatus` per side is `MISSING` (no sheet yet), `IN` (submitted, still changeable) or `FINAL` (locked) — see [Team sheets](#team-sheets).
 
 #### POST /tournaments/:id/fixtures/generate
 Organiser, `TEAMS_LOCKED`. → **`201`** `{ "seeds": [{ "teamId", "name", "seed", "avgRating" }], "fixtures": [fixture] }`. Again = replaced. `400 TEAMS_NOT_CONFIRMED` (confirm teams first) · `409 SCHEDULE_DOES_NOT_FIT` (add a pitch, a day or more time).
@@ -2812,6 +2816,61 @@ Everything you referee (own phone, or guests on your phone), with the tournament
 
 ---
 
+### Team sheets
+
+Before every match each captain picks their **team sheet** from the squad: exactly `playersPerSide` **starters** and any number of **subs** (zero is fine). The sheet is due **30 minutes before kick-off** (`lineupDueAt`); until then the captain can change it as often as they like. Moving a match moves its deadline.
+
+- **Reminders** to a captain whose sheet isn't in (`TOURNAMENT_LINEUP_REMINDER`, payload `{ matchId, entryId }`): when the schedule is published (or when a knockout team becomes known), 24 hours before (also by email), 2 hours before, and 45 minutes before ("15 minutes left"). Each is sent once; only the latest one due is sent.
+- **When a sheet is in or changes:** SSE `lineup.updated`, and every player of **both** squads gets "Lekki Lions' team sheet is in" / "…changed their team sheet" (`TOURNAMENT_LINEUP`, payload `{ matchId }`, push + in-app), at most once per team per 10 minutes. Sheets aren't hidden from the other team.
+- **At the deadline** the sheets lock (SSE `lineups.locked`). A missing sheet is **filled in**: the team's last sheet in this tournament (`source: "AUTO_LAST"`, keeping only players still in the squad and topping up the starters from its subs, then squad order), or for its first match the squad in order — captain first, then the order players were added (`"AUTO_SQUAD"`: the first `playersPerSide` start, the rest are subs). The captain and the organiser are told when a sheet was filled in. Every player on a locked sheet hears "You're starting vs Ajah Juniors" or "You're on the bench vs Ajah Juniors" (`TOURNAMENT_LINEUP`).
+- **Kicking off early** (`POST /tournament-matches/start/:matchId`) locks both sheets first, the same way.
+- **Rescheduled** (`reschedule-from`) to a deadline that's still ahead: locked sheets open again (`lineupStatus: "IN"`), and lock again at the new deadline.
+- **What the sheet decides:** only players on the locked sheet (starters and subs) can be recorded as scorer or assist (`400` otherwise), and only they get the match in their stats (appearance, result, clean sheet). Until referees record substitutions, everyone on the sheet counts as having played. Team awards (champions, runners-up) still go to **everyone in the squad**. Matches played before team sheets existed keep counting the whole squad.
+- A player on a locked sheet stays in the squad until that match is over (`409 ON_A_TEAM_SHEET`).
+
+A player in a sheet (`starters[]`, `subs[]`, `squad[]`): `{ "_id", "firstName", "lastName", "nickname", "avatar", "position" }`.
+
+#### GET /tournaments/:id/matches/:matchId/lineup
+Captain of a team in the match (`403 CAPTAIN_ONLY` otherwise). Their own sheet and the squad to pick from:
+```json
+{
+  "matchId": "…", "label": "Semi-final 1 · 1 v 4", "side": "teamOne", "entryId": "…",
+  "slotStart": "2026-12-12T13:00:00.000Z", "dueAt": "2026-12-12T12:30:00.000Z",
+  "status": "IN", "playersPerSide": 5,
+  "lineup": { "starters": [player], "subs": [player], "source": "CAPTAIN", "submittedAt": "…", "locked": false },
+  "squad": [player]
+}
+```
+`lineup` is `null` until a sheet is in. `squad` is in squad order (captain first).
+
+#### PUT /tournaments/:id/matches/:matchId/lineup
+Captain: `{ "starters": ["<userId>", …], "subs": ["<userId>", …] }` (`subs` optional) → **`200`** the same body as `GET …/lineup`.
+- `400 SCHEDULE_NOT_PUBLISHED` (tournament not `SCHEDULED`/`LIVE`) · `400 TEAMS_NOT_DECIDED` (both teams not known yet) · `403 CAPTAIN_ONLY`
+- `400 WRONG_STARTER_COUNT` (not exactly `playersPerSide`) · `400 NOT_IN_SQUAD` · `400 DUPLICATE_PLAYER` (listed twice, or as starter and sub)
+- `409 LINEUP_LOCKED` — less than 30 minutes to kick-off, the match has started, or the sheet is locked.
+
+#### GET /tournaments/:id/matches/:matchId/lineups
+Signed in. Both sheets as soon as each is in:
+```json
+{
+  "matchId": "…", "label": "…", "slotStart": "…", "dueAt": "…",
+  "teamOne": { "entryId": "…", "name": "Lekki Lions", "status": "FINAL", "starters": [player], "subs": [player], "source": "CAPTAIN", "submittedAt": "…", "locked": true },
+  "teamTwo": { "entryId": "…", "name": "Ajah Juniors", "status": "MISSING" }
+}
+```
+A side whose team isn't known yet is `null`; a side with no sheet has only `entryId`, `name`, `status`.
+
+#### GET /tournaments/:id/lineups/pending
+Organiser (`403 ORGANISER_ONLY` otherwise). Upcoming matches still missing a sheet: `[{ "matchId", "label", "slotStart", "dueAt", "missing": [{ "entryId", "name" }] }]`, by kick-off.
+
+**For the app:**
+- Match page (captain, before `dueAt`): "Pick your team" → `GET …/lineup`, tick exactly `playersPerSide` starters, the rest optional as subs, `PUT …/lineup`. Show a countdown to `dueAt`; after it (or `status: "FINAL"`), read-only.
+- Match page (everyone signed in): both sheets from `GET …/lineups`; refresh on `lineup.updated` / `lineups.locked`.
+- Fixture lists: a "sheet in / missing" badge from `lineupStatus`.
+- Organiser: "Team sheets missing" from `GET …/lineups/pending`.
+
+---
+
 ### Live results
 
 Matches are recorded **exactly like session matches**: the same paths after `/tournament-matches`, the same request bodies and the same answers as `/matches/...`, so the session referee screen works for both. Who may record: the match's referee (on their own login, or the phone owner's login for a guest on someone's phone) — or the organiser taking over, if they aren't playing.
@@ -2828,7 +2887,8 @@ Matches are recorded **exactly like session matches**: the same paths after `/to
 
 - Every score change sends `eventId` (one per tap, reused on retries) and `expectedScoreVersion`; a retry returns the current match, a phone that missed a change gets **`409`** with `{ scoreVersion, teamOneScore, teamTwoScore }` — see "Recording safely on a bad network". Undo takes back the latest goal and its scorer.
 - Answers are the match with `teamOne` / `teamTwo` (name, captain, players' public fields), `goalScorers` (named), scores, `scoreVersion`, `status`, `resultStatus`.
-- **Start:** both teams known (`400 TEAMS_NOT_DECIDED`), and no result feeding it disputed (`409 FEEDER_DISPUTED`). The first match started makes the tournament `LIVE`.
+- **Start:** both teams known (`400 TEAMS_NOT_DECIDED`), and no result feeding it disputed (`409 FEEDER_DISPUTED`). Starting locks both [team sheets](#team-sheets) (filling in a missing one). The first match started makes the tournament `LIVE`.
+- **Scorers:** only players on the side's locked team sheet (starters and subs) can be the scorer or the assist; for a match with no sheet (played before team sheets), anyone in the squad.
 - **Full time:** a **knockout** draw needs `penaltyWinner` (`400 PENALTY_WINNER_REQUIRED`; penalty goals never touch the score); a group or league draw stands; `penaltyWinner` on a non-draw → `400 PENALTIES_NOT_NEEDED`.
 - Match stream events (same shapes as sessions, with `tournamentId`): `score`, `match_started`, `match_finished`, `referee_changed`.
 
@@ -2845,7 +2905,7 @@ Organiser. `{ "confirm": true }` or a correction `{ "teamOneScore": 2, "teamTwoS
 Organiser, 10 minutes after kick-off time, match not started: `{ "winner": "teamOne" }` → finished 3–0 (`walkover: true`, confirmed, not disputable). `400 TOO_EARLY`.
 
 #### POST /tournaments/:id/reschedule-from/:matchId
-Organiser, when a match overruns: `{ "delayMin": 15 }` (1–240) pushes that match (if not started) and every later match on that pitch that day back. → `{ "moved": [{ "matchId", "label", "slotStart", "slotEnd" }] }`; their teams get a push. `409 RESCHEDULE_TOO_LATE` (would end more than an hour after the day's finish) · `409 RESCHEDULE_CLASH` (a match would start before one feeding it ends — move that pitch too).
+Organiser, when a match overruns: `{ "delayMin": 15 }` (1–240) pushes that match (if not started) and every later match on that pitch that day back. → `{ "moved": [{ "matchId", "label", "slotStart", "slotEnd" }] }`; their teams get a push. Team sheets locked at the old deadline open again if the new deadline is still ahead. `409 RESCHEDULE_TOO_LATE` (would end more than an hour after the day's finish) · `409 RESCHEDULE_CLASH` (a match would start before one feeding it ends — move that pitch too).
 
 #### GET /tournaments/:id/standings
 Guest-readable once published. `{ "tables": [{ "groupKey": "A" | null, "rows": [{ "teamId", "name", "position", "played", "won", "drawn", "lost", "goalsFor", "goalsAgainst", "goalDifference", "points", "seed" }] }] }` — the league table (`groupKey: null`) or one per group; empty for a straight knockout. Win 3, draw 1; order: points → goal difference → goals scored → head-to-head among the teams still level → seed. Disputed results wait until settled.
@@ -3199,7 +3259,7 @@ The profile rating (out of 10) and how it's made. Public like stats.
 
 Not counted: matches with no referee (`UNOFFICIAL`) and matches from before referees existed. The old stored stats counters are no longer read.
 
-**Tournament matches** are counted the same way, in their own records: when a result is recorded (referee or organiser: counts at once; a captain's phone: counts at once, as sessions, while it waits for the other captain), one record per squad player of both teams. Goals and assists from `goalScorers` (shootout goals never count), conceded = the other team's score, won/drawn/lost from the winner (a knockout won on penalties is a win). A dispute voids them until the organiser settles it; a correction updates them; a walkover writes none (nobody played). They count in totals and rating as above, but not in session awards, badges or Player of the Session votes. The same every-minute job catches any result whose records weren't written.
+**Tournament matches** are counted the same way, in their own records: when a result is recorded (referee or organiser: counts at once; a captain's phone: counts at once, as sessions, while it waits for the other captain), one record per player on each team's locked [team sheet](#team-sheets) (starters and subs; the whole squad for matches played before team sheets). Goals and assists from `goalScorers` (shootout goals never count), conceded = the other team's score, won/drawn/lost from the winner (a knockout won on penalties is a win). A dispute voids them until the organiser settles it; a correction updates them; a walkover writes none (nobody played). They count in totals and rating as above, but not in session awards, badges or Player of the Session votes. The same every-minute job catches any result whose records weren't written.
 
 ---
 

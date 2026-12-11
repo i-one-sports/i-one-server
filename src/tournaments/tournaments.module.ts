@@ -61,6 +61,9 @@ import { TournamentEntryHandler } from './tournament-entry.handler';
 import { TournamentEntriesService } from './tournament-entries.service';
 import { TournamentTeamsService } from './tournament-teams.service';
 import { TournamentEntryJobsService } from './tournament-entry-jobs.service';
+import { TournamentLineupsService } from './lineups/tournament-lineups.service';
+import { TournamentLineupJobsService } from './lineups/tournament-lineup-jobs.service';
+import { TournamentLineupsController } from './lineups/tournament-lineups.controller';
 
 @Module({
   imports: [
@@ -94,6 +97,7 @@ import { TournamentEntryJobsService } from './tournament-entry-jobs.service';
     TournamentRecordingController,
     TournamentResultsController,
     TournamentAwardsController,
+    TournamentLineupsController,
   ],
   providers: [
     TournamentRepository,
@@ -124,6 +128,8 @@ import { TournamentEntryJobsService } from './tournament-entry-jobs.service';
     TournamentAwardsService,
     TournamentAwardPollRepository,
     TournamentAwardVoteRepository,
+    TournamentLineupsService,
+    TournamentLineupJobsService,
   ],
   exports: [TournamentsService, TournamentStateService],
 })
