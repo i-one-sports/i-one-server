@@ -45,6 +45,10 @@ export enum NOTIFICATION_TYPE {
   // captain says "not this time" (to the players who asked).
   TOURNAMENT_ENTRY_REQUEST = 'TOURNAMENT_ENTRY_REQUEST',
   TOURNAMENT_ENTRY_REQUEST_DECLINED = 'TOURNAMENT_ENTRY_REQUEST_DECLINED',
+  // Team sheets: reminders to the captain; a sheet is in / changed / final;
+  // "you're starting / on the bench"; auto-filled at the deadline.
+  TOURNAMENT_LINEUP_REMINDER = 'TOURNAMENT_LINEUP_REMINDER',
+  TOURNAMENT_LINEUP = 'TOURNAMENT_LINEUP',
   // The schedule is out: a player's first match (team, opponent, time, pitch).
   TOURNAMENT_SCHEDULE = 'TOURNAMENT_SCHEDULE',
   // Award voting opened / closes in 4 hours / results are in (players + referees).

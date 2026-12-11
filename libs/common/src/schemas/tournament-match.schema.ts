@@ -109,6 +109,47 @@ export class TournamentGoalScorer {
 }
 export const TournamentGoalScorerSchema = SchemaFactory.createForClass(TournamentGoalScorer);
 
+export enum LineupSource {
+  CAPTAIN = 'CAPTAIN', // submitted by the captain
+  AUTO_LAST = 'AUTO_LAST', // missed the deadline: the team's last team sheet
+  AUTO_SQUAD = 'AUTO_SQUAD', // missed the deadline, no earlier sheet: squad order
+}
+
+// One team's team sheet for one match: exactly playersPerSide starters and
+// zero or more subs, all from the entry's squad. Due 30 minutes before
+// kick-off (slotStart); locked then (filled in if missing).
+@Schema({ _id: false })
+export class Lineup {
+  @Prop({ type: [{ type: SchemaTypes.ObjectId, ref: 'User' }], default: [] })
+  starters: Types.ObjectId[];
+
+  @Prop({ type: [{ type: SchemaTypes.ObjectId, ref: 'User' }], default: [] })
+  subs: Types.ObjectId[];
+
+  @Prop({ type: SchemaTypes.ObjectId, ref: 'User' })
+  submittedBy?: Types.ObjectId;
+
+  @Prop({ type: Date, required: true })
+  submittedAt: Date;
+
+  @Prop({ type: String, enum: Object.values(LineupSource), required: true })
+  source: LineupSource;
+
+  @Prop({ type: Date })
+  lockedAt?: Date;
+}
+export const LineupSchema = SchemaFactory.createForClass(Lineup);
+
+@Schema({ _id: false })
+export class MatchLineups {
+  @Prop({ type: LineupSchema })
+  teamOne?: Lineup;
+
+  @Prop({ type: LineupSchema })
+  teamTwo?: Lineup;
+}
+export const MatchLineupsSchema = SchemaFactory.createForClass(MatchLineups);
+
 // One match of a tournament. Its own collection (session matches stay in
 // `matches`), but field names follow the session Match so the referee
 // screen and the recording contract are the same.
@@ -222,6 +263,10 @@ export class TournamentMatch extends AbstractDocument {
   @Prop({ type: Boolean })
   walkover?: boolean;
 
+  // Team sheets (see Lineup). Unset until a captain submits one.
+  @Prop({ type: MatchLineupsSchema })
+  lineups?: MatchLineups;
+
   // When this match's player stats were last brought in line with its result
   // (TournamentStatsService.sync); unset = not yet.
   @Prop({ type: Date })
@@ -236,5 +281,7 @@ TournamentMatchSchema.index({ tournament: 1, slotStart: 1 });
 TournamentMatchSchema.index({ tournament: 1, stage: 1, round: 1, order: 1 });
 TournamentMatchSchema.index({ bookingId: 1, slotStart: 1 });
 TournamentMatchSchema.index({ referee: 1, status: 1 });
+// Team sheets due (lock + reminder job).
+TournamentMatchSchema.index({ status: 1, slotStart: 1 });
 // Results still open for review (auto-confirm job).
 TournamentMatchSchema.index({ resultStatus: 1, reviewUntil: 1 }, { partialFilterExpression: { reviewUntil: { $exists: true } } });

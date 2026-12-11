@@ -29,6 +29,7 @@ import { TournamentStateService } from './tournament-state.service';
 import { TournamentEntriesService } from './tournament-entries.service';
 import { TournamentEntryHandler } from './tournament-entry.handler';
 import { TeamSummary, toTeamSummary } from './tournament-snapshot';
+import { TournamentLineupsService } from './lineups/tournament-lineups.service';
 
 const S = TournamentStatus;
 
@@ -88,6 +89,7 @@ export class TournamentTeamsService {
     private readonly orchestrator: PaymentOrchestrator,
     private readonly entryHandler: TournamentEntryHandler,
     private readonly transactions: TransactionRepository,
+    private readonly lineups: TournamentLineupsService,
     @InjectConnection() private readonly connection: Connection,
   ) {}
 
@@ -262,6 +264,7 @@ export class TournamentTeamsService {
       await this.assertFreeForTournament(t._id, adding);
     }
     if (!entriesOpen && team.players.length + adding.length - removing.length < t.playersPerSide) throw this.squadTooSmall(t);
+    await this.assertNotOnSheet(t, team, removing);
 
     const id = team._id as Types.ObjectId;
     const added: Types.ObjectId[] = [];
@@ -338,6 +341,7 @@ export class TournamentTeamsService {
     }
     if (team.captain.equals(player)) throw bad("The captain can't leave — withdraw the team instead", 'CAPTAIN_CANNOT_LEAVE');
     if (!team.players.some((p) => p.equals(player))) throw notFound('Player');
+    await this.assertNotOnSheet(t, team, [player]);
     if (!(await this.teams.removePlayer(team._id as Types.ObjectId, player, entriesOpen ? undefined : t.playersPerSide))) {
       if (!entriesOpen) throw this.squadTooSmall(t);
       throw notFound('Player');
@@ -353,6 +357,13 @@ export class TournamentTeamsService {
     if (!t || t.status === S.DRAFT || t.status === S.PENDING_PITCH_APPROVAL) throw notFound('Tournament');
     if (!SQUAD_EDIT_STATUSES.includes(t.status)) throw bad('This tournament is over: squads can no longer change', 'TOURNAMENT_OVER');
     return { t, entriesOpen: t.status === S.OPEN && new Date(t.entry.closesAt) > new Date() };
+  }
+
+  // A player on a locked team sheet stays in the squad until that match is over.
+  private async assertNotOnSheet(t: Tournament, team: Team, players: Types.ObjectId[]): Promise<void> {
+    if (await this.lineups.onLockedSheet(t._id, team._id as Types.ObjectId, players)) {
+      throw conflict("That player is on a locked team sheet: they can leave the squad once that match is over", 'ON_A_TEAM_SHEET');
+    }
   }
 
   private squadTooSmall(t: Tournament) {
