@@ -238,8 +238,9 @@ What to do with each notification type:
 | `SESSION_VOTE_OPEN` | Open the vote screen: `GET /votes/:sessionId` |
 | `SESSION_VOTE_RESULT` | Reload `GET /votes/:sessionId` — `result` is now filled in |
 | `BADGE_UNLOCKED` | Show the badge pop-up, then `POST /badges/:badgeId/seen` with `payload.badgeId` |
-| `TOURNAMENT_BOOKING_REQUEST` | Pitch owner: open the request (`payload.tournamentId`, `payload.bookingId`) and approve or decline (`POST /pitch-owner/tournament-bookings/:bookingId/approve` / `decline`). Also sent by email |
-| `TOURNAMENT_BOOKING_DECIDED` | Organiser: reload `GET /tournaments/:tournamentId`; if a pitch was declined the tournament is back in `DRAFT` (swap it and submit again). Also sent by email |
+| `TOURNAMENT_BOOKING_REQUEST` | Pitch owner: open the request (`payload.tournamentId`, `payload.bookingId`) and answer each day (`POST /pitch-owner/tournament-bookings/:bookingId/decide`, or `/approve` / `/decline` for all). Also sent by email |
+| `TOURNAMENT_BOOKING_DECIDED` | Organiser: an owner answered. Reload `GET /tournaments/:tournamentId` and check `approval`: answer suggested hours (`POST /tournaments/:id/suggestions`), ask another pitch for declined days (`POST /tournaments/:id/pitches`), or withdraw. Also sent by email |
+| `TOURNAMENT_BOOKING_UPDATE` | Pitch owner: the organiser accepted or turned down their suggested hours, or withdrew the request; reload their tournament bookings. Also sent by email |
 | `TOURNAMENT_OPEN` | Organiser: entries are open; reload `GET /tournaments/:tournamentId`. Also sent by email |
 | `TOURNAMENT_CANCELLED` | Pitch owner: the slot is free again; reload their tournament bookings. Also sent by email |
 | `SESSION_REMINDER`, `SESSION_BROADCAST`, `SESSION_CREATED`, `SESSION_CONFIGURED`, `SESSION_RESCHEDULED`, `ADMIN_BROADCAST`, verification types | Show as a banner / in the notification list; refresh the related screen if it's open |
@@ -1118,7 +1119,9 @@ A month of the pitch's **busy times**, for booking calendars (e.g. Create Tourna
   3. The calendar is a preview: submitting still checks in the database and returns `409` naming any clash.
 - Up to date within seconds of any change (a session booked, rescheduled, cancelled or deleted; a tournament submitted, declined, cancelled or finished; new opening hours). Cached for speed, so call it freely — e.g. on every month swipe.
 
-**Error Responses**: `400` invalid pitch id or `month` · `404` unknown pitch.
+**Organiser's own holds:** `&excludeTournament=<tournamentId>` leaves that tournament's holds out, so its approved days don't show as clashes while the organiser picks a replacement pitch. Only that tournament's organiser can use it (signed in; `403` otherwise). This call isn't cached.
+
+**Error Responses**: `400` invalid pitch id, `month` or tournament id · `403` `excludeTournament` by someone other than its organiser · `404` unknown pitch.
 
 ---
 
@@ -2354,15 +2357,16 @@ All amounts are kobo. All times in requests are **Lagos wall clock**; responses 
 ### Status flow
 
 ```
-DRAFT ──submit──▶ PENDING_PITCH_APPROVAL ──every owner approves──▶ OPEN
-  ▲                        │ any owner declines
-  └────────────────────────┘ (back to DRAFT: swap the pitch, submit again)
+DRAFT ──submit──▶ PENDING_PITCH_APPROVAL ──nothing waiting + every match fits──▶ OPEN
+  ▲                        │ organiser withdraws (POST /tournaments/:id/withdraw)
+  └────────────────────────┘ (back to DRAFT: every hold released)
 OPEN ──entries close──▶ TEAMS_LOCKED | AWAITING_DECISION ─▶ SCHEDULED ─▶ LIVE ─▶ COMPLETED
 any state before LIVE ──organiser cancels──▶ CANCELLED
 ```
 
 - A submit where every pitch is the organiser's own goes straight to `OPEN` (nothing to approve).
-- From submit until the tournament ends, its pitches are **held** for every tournament day: sessions can't be booked into those windows (`409`) and vice versa. A `DRAFT` or `CANCELLED` tournament holds nothing.
+- **While waiting for approval**, owners answer each day of their booking: approve, decline, or suggest other hours. A decline or a suggestion **doesn't** send the tournament back to draft. The organiser accepts or turns down suggested hours, asks another pitch for uncovered days, or withdraws to draft. Entries open by themselves once no day is waiting and every match fits on the approved days. See [Per-day approvals](#per-day-approvals).
+- From submit until the tournament ends, each pitch is **held** on its own `PENDING`, `APPROVED` and `SUGGESTED` days (a suggestion holds only the suggested hours). Sessions can't be booked into those windows (`409`) and vice versa. A `DRAFT` or `CANCELLED` tournament holds nothing.
 - Entries close at `entry.closesAt` (or earlier with `POST /tournaments/:id/close-entries` once every spot has a ready team). Teams that aren't ready are dropped and refunded. Every spot ready → `TEAMS_LOCKED`; fewer → `AWAITING_DECISION`: the organiser has 24 h to extend (`POST /tournaments/:id/extend`, back to `OPEN`) or cancel; no answer → cancelled and refunded automatically.
 - `TEAMS_LOCKED` → `SCHEDULED`: the organiser generates the fixtures and publishes the schedule once every pitch has a referee (see [Fixtures and referees](#fixtures-and-referees)). The first match started → `LIVE`; every match finished and none disputed → `COMPLETED` (see [Live results](#live-results)).
 - Who can see it: a `DRAFT` only its organiser; `PENDING_PITCH_APPROVAL` the organiser and the owners asked; everything else everyone, guests included.
@@ -2426,6 +2430,7 @@ any state before LIVE ──organiser cancels──▶ CANCELLED
   "decisionDeadline": null,
   "cancelledReason": null,
   "fundsReleased": false,
+  "approval": null,
   "teams": [
     { "_id": "…", "teamId": "…", "name": "Lions", "status": "READY", "players": 3, "minPlayers": 2, "maxPlayers": 3, "pool": { "target": 600000, "paid": 600000 } }
   ]
@@ -2442,6 +2447,10 @@ any state before LIVE ──organiser cancels──▶ CANCELLED
 - Signed-in `GET /tournaments/:id` adds `organizer` (public fields, `null` if their account was deleted) and `isOrganiser`.
 - `teams`: the teams still in, in registration order — names, player counts and how much of the fee is paid, no people. `_id` is the entry (use it under `…/entries/:entryId`); `teamId` is the [team](#teams) that lives on (`null` only for entries not yet migrated). On `GET /tournaments/:id` and every stream event; **not** on lists (`GET /tournaments`, `/mine`).
 - `fundsReleased`: the organiser confirmed teams and the entry money was released to them.
+- `approval` (only while `PENDING_PITCH_APPROVAL`, otherwise `null`): `{ "pendingDays", "suggestedDays", "declinedDays", "fits" }`.
+  - `pendingDays`: days still waiting for an owner.
+  - `suggestedDays`: other hours waiting for the organiser's answer.
+  - `fits`: every match fits on the days not declined. Once nothing is waiting, that means the approved days. With `fits: false` and nothing waiting, show "Not enough pitch time: ask another pitch or day, or move back to draft".
 - `fixturesPublished`: the schedule is out (`SCHEDULED` or later). Then `fixtures` (on the detail page and every stream event) lists every match in play order, in the fixture shape below — no people — and `standings` the league table or group tables (see `GET /tournaments/:id/standings`; empty for a straight knockout).
 
 ---
@@ -2931,16 +2940,90 @@ Owner only. Requests that were actually sent (a draft never sent doesn't show). 
 ```
 `days` are the days asked **at this pitch** (what the Tournament Request screen lists); `tournament.days` covers every pitch.
 
-#### POST /pitch-owner/tournament-bookings/:bookingId/approve
-**Response `201`:** `{ "bookingId", "status": "APPROVED", "tournamentStatus": "OPEN" | "PENDING_PITCH_APPROVAL" }`. Approves every day still waiting on this booking. The last approval opens entries. Owners approving at the same moment are safe: the tournament opens exactly once. The organiser gets `TOURNAMENT_BOOKING_DECIDED`, and `TOURNAMENT_OPEN` when it opens.
-
-#### POST /pitch-owner/tournament-bookings/:bookingId/decline
+<a id="per-day-approvals"></a>
+#### POST /pitch-owner/tournament-bookings/:bookingId/decide
+The Tournament Request screen: answer **every day still waiting** on the booking in one call ("5 ✓ · 1 ✕ · 1 ⟲").
 ```json
-{ "reason": "optional" }
+{ "days": [
+  { "date": "2026-12-19", "decision": "APPROVE" },
+  { "date": "2026-12-20", "decision": "SUGGEST", "startTime": "12:00", "mustFinishBy": "18:00" },
+  { "date": "2026-12-25", "decision": "DECLINE", "reason": "Christmas Day" }
+] }
 ```
-**Response `201`:** `{ "bookingId", "status": "DECLINED", "tournamentStatus": "DRAFT" }`. Declines every day still waiting on this booking (with the reason on each). The tournament goes back to `DRAFT`, which releases all its holds. The organiser swaps the pitch and submits again. (Deciding each day on its own is coming next.)
+- `APPROVE`: the day is agreed at the asked hours.
+- `DECLINE`: the day is freed; `reason` (optional, ≤ 300 chars) is shown to the organiser.
+- `SUGGEST`: other hours for that day (Lagos time). Only those hours stay held, and the rest of the day is free for sessions straight away. The organiser then accepts or turns them down. Suggested hours must:
+  - differ from what was asked;
+  - be inside the pitch's opening hours;
+  - fit at least one match slot;
+  - start at least 2 hours after entries close;
+  - not clash with a session or another tournament (`409` naming it).
 
-Errors for both: `403` not your pitch; `404` unknown booking; `409` already decided, or the tournament is no longer waiting for approval.
+**Response `201`:**
+```json
+{ "bookingId": "…", "status": "PENDING", "tournamentStatus": "PENDING_PITCH_APPROVAL",
+  "days": [
+    { "date": "2026-12-19", "startTime": "09:00", "mustFinishBy": "18:00", "status": "APPROVED", "askedStartTime": null, … },
+    { "date": "2026-12-20", "startTime": "12:00", "mustFinishBy": "18:00", "status": "SUGGESTED", "askedStartTime": "09:00", "askedMustFinishBy": "18:00", … }
+  ] }
+```
+- `status` is the booking's summary, so it stays `PENDING` while a suggestion waits.
+- `hireTotal` follows the held hours. In the example, 9 h + 6 h at ₦8,000/h is ₦120,000 instead of ₦144,000.
+- The organiser gets one `TOURNAMENT_BOOKING_DECIDED`, e.g. "Lakowe Turf: 1 day approved, new hours suggested for 1".
+- When this answer leaves nothing waiting and every match fits, entries open (`tournamentStatus: "OPEN"`, plus `TOURNAMENT_OPEN` to the organiser).
+- Two owners answering at the same moment are safe: neither overwrites the other, and the tournament opens exactly once.
+
+**Errors:**
+- `400`: a waiting day is missing ("Answer every day still waiting: 2026-12-20"), a day isn't waiting, or the suggested hours break a rule above.
+- `403`: not your pitch.
+- `404`: unknown booking.
+- `409`: already answered, the tournament isn't waiting for approval, or the suggested hours clash.
+
+#### POST /pitch-owner/tournament-bookings/:bookingId/approve · /decline
+"Approve all" and "Decline all": the same as `decide` with every waiting day approved, or declined with one optional `{ "reason" }`. The response is the same as `decide`. **A decline no longer sends the tournament back to draft**: the declined days are freed and the organiser decides what to do.
+
+#### POST /tournaments/:id/suggestions
+Organiser only, while `PENDING_PITCH_APPROVAL`. Answers owners' suggested hours.
+```json
+{ "responses": [{ "bookingId": "…", "date": "2026-12-20", "accept": true }] }
+```
+- `accept: true`: the day is agreed at the owner's hours. It stays `APPROVED` with `askedStartTime`/`askedMustFinishBy` showing what was asked.
+- `accept: false`: the day becomes `DECLINED` and is freed.
+- The owner gets `TOURNAMENT_BOOKING_UPDATE`. Entries open if nothing is left waiting and every match fits.
+
+**Response `201`:** the tournament (detail).
+
+**Errors:**
+- `400`: no suggestion waiting for that booking and date, or the same day answered twice.
+- `403`: not the organiser.
+
+#### POST /tournaments/:id/pitches
+Organiser only, while `PENDING_PITCH_APPROVAL`. Asks a pitch for more days, e.g. to cover a day another owner declined.
+```json
+{ "locationId": "<ajah>", "days": [{ "date": "2026-12-20", "startTime": "14:00", "mustFinishBy": "17:00" }] }
+```
+- A new pitch becomes a new booking.
+- A pitch already in the tournament gets the days added. A day it declined can be asked again.
+- It uses the same checks as submit:
+  - listed pitch, same city;
+  - inside opening hours;
+  - at least one slot long;
+  - at least 2 hours after entries close;
+  - no clash (`409`);
+  - at most 16 pitches and 14 dates.
+- The owner gets a `TOURNAMENT_BOOKING_REQUEST` for just those days. The organiser's own pitches are approved at once.
+- Use `GET /location/:id/availability?…&excludeTournament=<id>` to pick free days.
+
+**Response `201`:** the tournament (detail).
+
+**Errors:** `400` (e.g. "Lakowe Turf is already asked for 2026-12-19"), `403` not the organiser.
+
+#### POST /tournaments/:id/withdraw
+Organiser only, while `PENDING_PITCH_APPROVAL`. Back to `DRAFT`: every hold is released, and owners with held days get `TOURNAMENT_BOOKING_UPDATE` ("request withdrawn"). Edit and submit again; each day's approval or decline is kept if the same pitch, date and hours are sent again.
+
+**Response `201`:** the tournament (detail).
+
+**Errors:** `400` not waiting for approval; `403` not the organiser.
 
 ## Teams
 

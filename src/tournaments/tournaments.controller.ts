@@ -7,11 +7,14 @@ import { GuestReadable } from 'src/auth/decorators/guest-readable.decorator';
 import { GUEST_CONNECTION_PREFIX } from 'src/matches/match-event.service';
 import { TournamentsService } from './tournaments.service';
 import { TournamentEventService } from './tournament-event.service';
+import { TournamentApprovalsService } from './approvals/tournament-approvals.service';
 import {
+  AnswerSuggestionsDto,
   CancelTournamentDto,
   CreateTournamentDto,
   EstimateTournamentDto,
   ListTournamentsQueryDto,
+  TournamentPitchRequestDto,
   UpdateTournamentDto,
 } from './dto/tournament.dto';
 
@@ -26,6 +29,7 @@ export class TournamentsController {
   constructor(
     private readonly tournamentsService: TournamentsService,
     private readonly tournamentEventService: TournamentEventService,
+    private readonly approvals: TournamentApprovalsService,
   ) {}
 
   // Fixed paths first so they win over ':id'. Pitches are picked from the
@@ -70,6 +74,27 @@ export class TournamentsController {
   @Post(':id/submit')
   submit(@Param('id') id: string, @CurrentUser() user: User) {
     return this.tournamentsService.submit(id, user._id.toString());
+  }
+
+  // While waiting for pitch approval: accept or turn down owners' suggested hours.
+  @Post(':id/suggestions')
+  async answerSuggestions(@Param('id') id: string, @Body() dto: AnswerSuggestionsDto, @CurrentUser() user: User) {
+    await this.approvals.answerSuggestions(id, user._id.toString(), dto.responses);
+    return this.tournamentsService.detail(id, user._id.toString());
+  }
+
+  // While waiting for pitch approval: ask a pitch for more days (e.g. one another owner declined).
+  @Post(':id/pitches')
+  async addPitch(@Param('id') id: string, @Body() dto: TournamentPitchRequestDto, @CurrentUser() user: User) {
+    await this.approvals.addPitch(id, user._id.toString(), dto);
+    return this.tournamentsService.detail(id, user._id.toString());
+  }
+
+  // Back to draft: every hold is released.
+  @Post(':id/withdraw')
+  async withdraw(@Param('id') id: string, @CurrentUser() user: User) {
+    await this.approvals.withdraw(id, user._id.toString());
+    return this.tournamentsService.detail(id, user._id.toString());
   }
 
   @Post(':id/cancel')

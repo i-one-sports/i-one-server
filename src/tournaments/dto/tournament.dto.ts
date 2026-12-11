@@ -275,3 +275,61 @@ export class OwnerBookingsQueryDto {
   @IsEnum(TournamentPitchStatus)
   status?: TournamentPitchStatus;
 }
+
+export enum DayDecision {
+  APPROVE = 'APPROVE',
+  DECLINE = 'DECLINE',
+  SUGGEST = 'SUGGEST', // other hours that day
+}
+
+// One day of a booking, as the owner answers it on the Tournament Request screen.
+export class DayDecisionDto {
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'date must be YYYY-MM-DD' })
+  date: string;
+
+  @IsEnum(DayDecision)
+  decision: DayDecision;
+
+  // DECLINE: optional reason shown to the organiser ("Christmas Day").
+  @IsOptional()
+  @IsString()
+  @MaxLength(300)
+  reason?: string;
+
+  // SUGGEST: the hours the owner can offer instead (Lagos time).
+  @ValidateIf((o: DayDecisionDto) => o.decision === DayDecision.SUGGEST)
+  @Matches(CLOCK, { message: 'startTime must be HH:mm' })
+  startTime?: string;
+
+  @ValidateIf((o: DayDecisionDto) => o.decision === DayDecision.SUGGEST)
+  @Matches(CLOCK, { message: 'mustFinishBy must be HH:mm' })
+  mustFinishBy?: string;
+}
+
+export class DecideBookingDto {
+  @ValidateNested({ each: true })
+  @Type(() => DayDecisionDto)
+  @ArrayMinSize(1)
+  @ArrayMaxSize(14)
+  days: DayDecisionDto[];
+}
+
+// The organiser's answer to an owner's suggested hours for one day.
+export class SuggestionResponseDto {
+  @IsMongoId()
+  bookingId: string;
+
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'date must be YYYY-MM-DD' })
+  date: string;
+
+  @IsBoolean()
+  accept: boolean;
+}
+
+export class AnswerSuggestionsDto {
+  @ValidateNested({ each: true })
+  @Type(() => SuggestionResponseDto)
+  @ArrayMinSize(1)
+  @ArrayMaxSize(224)
+  responses: SuggestionResponseDto[];
+}

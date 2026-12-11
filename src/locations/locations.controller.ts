@@ -255,7 +255,14 @@ export class LocationsController {
     // clash. Cached; see PitchAvailabilityService.
     @GuestReadable()
     @Get(':locationId/availability')
-    async availabilityFor(@Param('locationId') locationId: string, @Query('month') month: string) {
+    async availabilityFor(
+      @Param('locationId') locationId: string,
+      @Query('month') month: string,
+      @Query('excludeTournament') excludeTournament: string | undefined,
+      @CurrentUser() user: User | undefined,
+    ) {
+      // The organiser picking a replacement pitch leaves out their own holds.
+      if (excludeTournament) return this.availability.forMonthExcluding(locationId, month, excludeTournament, user?._id.toString());
       return this.availability.forMonth(locationId, month);
     }
 
