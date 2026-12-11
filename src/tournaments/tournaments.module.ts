@@ -9,6 +9,8 @@ import {
   TeamSchema,
   Tournament,
   TournamentAwardPoll,
+  TournamentEntryRequest,
+  TournamentEntryRequestSchema,
   TournamentAwardPollSchema,
   TournamentAwardVote,
   TournamentAwardVoteSchema,
@@ -49,7 +51,9 @@ import { TournamentStateService } from './tournament-state.service';
 import { TournamentEventService } from './tournament-event.service';
 import { TournamentsController } from './tournaments.controller';
 import { PitchOwnerBookingsController } from './pitch-owner-bookings.controller';
-import { TeamsController } from './teams.controller';
+import { TeamEntryRequestsController, TeamsController } from './teams.controller';
+import { TournamentEntryRequestRepository } from './entry-requests/tournament-entry-request.repository';
+import { TournamentEntryRequestsService } from './entry-requests/tournament-entry-requests.service';
 import { TournamentAnnouncer } from './tournament-announcer';
 import { TournamentEntryHandler } from './tournament-entry.handler';
 import { TournamentEntriesService } from './tournament-entries.service';
@@ -67,6 +71,7 @@ import { TournamentEntryJobsService } from './tournament-entry-jobs.service';
     MongooseModule.forFeature([
       { name: Tournament.name, schema: TournamentSchema },
       { name: Team.name, schema: TeamSchema },
+      { name: TournamentEntryRequest.name, schema: TournamentEntryRequestSchema },
       { name: TournamentMatch.name, schema: TournamentMatchSchema },
       { name: TournamentReferee.name, schema: TournamentRefereeSchema },
       { name: TournamentAwardPoll.name, schema: TournamentAwardPollSchema },
@@ -80,6 +85,7 @@ import { TournamentEntryJobsService } from './tournament-entry-jobs.service';
     TournamentsController,
     PitchOwnerBookingsController,
     TeamsController,
+    TeamEntryRequestsController,
     TournamentFixturesController,
     TournamentRefereeInvitesController,
     TournamentMatchesController,
@@ -90,6 +96,8 @@ import { TournamentEntryJobsService } from './tournament-entry-jobs.service';
   providers: [
     TournamentRepository,
     TeamRepository,
+    TournamentEntryRequestRepository,
+    TournamentEntryRequestsService,
     LocationRepository,
     SessionRepository,
     UserRepository,

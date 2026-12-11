@@ -38,6 +38,10 @@ export enum NOTIFICATION_TYPE {
   // Team entries and money: team ready / removed and refunded, entries
   // closed, money released to the organiser, cancelled with refunds (players).
   TOURNAMENT_ENTRY_UPDATE = 'TOURNAMENT_ENTRY_UPDATE',
+  // A player asks their captain to enter the team (to the captain), and the
+  // captain says "not this time" (to the players who asked).
+  TOURNAMENT_ENTRY_REQUEST = 'TOURNAMENT_ENTRY_REQUEST',
+  TOURNAMENT_ENTRY_REQUEST_DECLINED = 'TOURNAMENT_ENTRY_REQUEST_DECLINED',
   // The schedule is out: a player's first match (team, opponent, time, pitch).
   TOURNAMENT_SCHEDULE = 'TOURNAMENT_SCHEDULE',
   // Award voting opened / closes in 4 hours / results are in (players + referees).

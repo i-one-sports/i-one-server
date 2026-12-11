@@ -2427,7 +2427,7 @@ any state before LIVE ──organiser cancels──▶ CANCELLED
   "cancelledReason": null,
   "fundsReleased": false,
   "teams": [
-    { "_id": "…", "name": "Lions", "status": "READY", "players": 3, "minPlayers": 2, "maxPlayers": 3, "pool": { "target": 600000, "paid": 600000 } }
+    { "_id": "…", "teamId": "…", "name": "Lions", "status": "READY", "players": 3, "minPlayers": 2, "maxPlayers": 3, "pool": { "target": 600000, "paid": 600000 } }
   ]
 }
 ```
@@ -2440,7 +2440,7 @@ any state before LIVE ──organiser cancels──▶ CANCELLED
 - `hireTotal` = held hours of that pitch × `hirePerHour` (e.g. Sat 9–6 + Sun 12–6 at ₦8,000/h = 15 h = ₦120,000); `null` when the owner has no price. `pitchHireTotal` adds up the known ones, leaving out declined pitches. `pitchHireComplete` is `false` when any pitch has no price, so T04 can say "plus pitches without a price". All display only; the app never charges them.
 - `pitches[].status` sums up its days: `DECLINED` when no day is held, `PENDING` while any day is waiting for an answer, otherwise `APPROVED`.
 - Signed-in `GET /tournaments/:id` adds `organizer` (public fields, `null` if their account was deleted) and `isOrganiser`.
-- `teams`: the teams still in, in registration order — names, player counts and how much of the fee is paid, no people. On `GET /tournaments/:id` and every stream event; **not** on lists (`GET /tournaments`, `/mine`).
+- `teams`: the teams still in, in registration order — names, player counts and how much of the fee is paid, no people. `_id` is the entry (use it under `…/entries/:entryId`); `teamId` is the [team](#teams) that lives on (`null` only for entries not yet migrated). On `GET /tournaments/:id` and every stream event; **not** on lists (`GET /tournaments`, `/mine`).
 - `fundsReleased`: the organiser confirmed teams and the entry money was released to them.
 - `fixturesPublished`: the schedule is out (`SCHEDULED` or later). Then `fixtures` (on the detail page and every stream event) lists every match in play order, in the fixture shape below — no people — and `standings` the league table or group tables (see `GET /tournaments/:id/standings`; empty for a straight knockout).
 
@@ -2613,7 +2613,7 @@ Guest-readable; same visibility as `GET /tournaments/:id`. It sends `{"type":"co
 
 ### Team entries
 
-A captain registers a team (taking one of the `teamCount` spots) and shares its **code**; teammates join with it. Each entry belongs to a [team](#teams) that lives on (`POST …/teams` below creates one; joining by the entry code also joins it). Each team pays the entry fee as a **pool**: any teammate pays any part of it, from their **wallet** or by **card**, until it's covered. A team is **ready** when the fee is fully paid **and** it has at least `playersPerSide` players (at most `squadSize`). A player can be in only one team per tournament.
+Only a [team](#teams)'s **captain** can enter it: they pick the squad from the team's players (themselves included, at most `squadSize`), and the entry takes one of the `teamCount` spots. Other players who open the tournament **ask their captain** ([Asking the captain](#asking-the-captain)); a player with no team creates one and becomes its captain. Each team pays the entry fee as a **pool**: any teammate pays any part of it, from their **wallet** or by **card**, until it's covered. A team is **ready** when the fee is fully paid **and** it has at least `playersPerSide` players (at most `squadSize`). A player can be in only one team per tournament.
 
 **What a share costs** (entry ₦6,000 per team, a ₦2,000 share, 15% commission):
 
@@ -2636,22 +2636,37 @@ The ₦2,000 goes to the organiser **held**: shown in their wallet as `heldBalan
 
 A player who leaves a team doesn't get their share back: it stays in the team's pool.
 
-#### POST /tournaments/:id/teams
-`{ "name": "Lions" }` → **`201`** my team (see `GET …/teams/mine`). The caller is the captain. It also creates a [team](#teams) of the same name (city = the tournament's), with the caller as its captain.
-- `400 ENTRIES_CLOSED` · `409 TOURNAMENT_FULL` (every spot taken — two captains racing for the last spot: one wins) · `409 ALREADY_IN_TEAM`.
+**For the app (tournament page, signed in):**
+- No team yet → "Create a team" (`POST /teams`), then enter it as its captain.
+- Captain of a team not entered → "Enter with my team": pick the team, tick the squad (min `playersPerSide`, max `squadSize` shown), `POST …/entries`, then pay.
+- Player (not captain) of a team not entered → "Only captains can enter" + "Ask {captain} to enter {team}" (`POST …/entry-requests`).
+- The captain sees requests in their notifications and on `GET /teams/:teamId/entry-requests`: "Enter team" (the enter flow) or "Not this time" (`…/decline`).
 
-#### POST /tournaments/:id/teams/join
-`{ "code": "K7PQ2M" }` (any case) → **`201`** my team.
-- `404` wrong code · `409 TEAM_FULL` (already `squadSize` players) · `409 ALREADY_IN_TEAM` · `400 ENTRIES_CLOSED`. Joining a team you're already in returns it.
-- The player also joins the entry's [team](#teams).
+**Paths:** the entry endpoints are under `/tournaments/:id/entries`. The old `/tournaments/:id/teams/…` paths still work for one release (same behaviour, `:teamId` = the entry id) and will be removed.
 
-#### GET /tournaments/:id/teams
-Guest-readable. `[{ "_id", "name", "status", "players", "minPlayers", "maxPlayers", "pool": { "target", "paid" } }]` — no people.
+#### POST /tournaments/:id/entries
+Captain of the team: `{ "teamId": "…", "playerIds": ["…", "…"] }` → **`201`** my entry (see `GET …/entries/mine`). Closes the team's open [request](#asking-the-captain).
+- `403 CAPTAIN_ONLY` · `400 CAPTAIN_NOT_IN_SQUAD` · `400 NOT_A_PLAYER` (someone isn't in the team) · `400 SQUAD_TOO_BIG` (over `squadSize`)
+- `409 TEAM_ALREADY_ENTERED` · `409 PLAYER_IN_OTHER_ENTRY` `{ players: [ids] }` — someone picked is already in another team in this tournament; the message names them
+- `409 TOURNAMENT_FULL` (two captains racing for the last spot: one wins) · `400 ENTRIES_CLOSED` · `404` unknown or archived team.
+- The squad can be smaller than `playersPerSide`: the entry is `FORMING` until it has enough players **and** the fee is paid.
 
-#### GET /tournaments/:id/teams/mine
+#### PATCH /tournaments/:id/entries/:entryId/squad
+Captain, before entries close: `{ "add": ["…"], "remove": ["…"] }` → **`200`** my entry. Removes first, then adds.
+- `add`: players of the team (`400 NOT_A_PLAYER`), never over `squadSize` (`400 SQUAD_TOO_BIG`), not in another team in this tournament (`409 PLAYER_IN_OTHER_ENTRY`).
+- `remove`: anyone but the captain (`400 CAPTAIN_CANNOT_LEAVE`). What they paid stays in the pool.
+- Short of `playersPerSide` → back to `FORMING`; enough again (and paid) → `READY`. `403 CAPTAIN_ONLY` for anyone else.
+
+#### POST /tournaments/:id/teams · POST /tournaments/:id/teams/join (deprecated)
+For older apps only. `POST …/teams` `{ "name": "Lions" }` registers a new team inside the tournament: it creates a [team](#teams) (city = the tournament's) with the caller as captain and enters it with just them. `POST …/teams/join` `{ "code": "K7PQ2M" }` joins an entry's squad (and its team) with the entry's code. Errors as before: `409 TOURNAMENT_FULL` · `409 ALREADY_IN_TEAM` · `409 TEAM_FULL` · `404` wrong code · `400 ENTRIES_CLOSED`.
+
+#### GET /tournaments/:id/entries
+Guest-readable. `[{ "_id", "teamId", "name", "status", "players", "minPlayers", "maxPlayers", "pool": { "target", "paid" } }]` — no people.
+
+#### GET /tournaments/:id/entries/mine
 ```json
 {
-  "_id": "…", "name": "Lions", "status": "FORMING", "players": 3, "minPlayers": 2, "maxPlayers": 3,
+  "_id": "…", "teamId": "…", "name": "Lions", "status": "FORMING", "players": 3, "minPlayers": 2, "maxPlayers": 3,
   "pool": { "target": 600000, "paid": 400000 },
   "code": "K7PQ2M", "isCaptain": true,
   "left": 200000,
@@ -2661,16 +2676,16 @@ Guest-readable. `[{ "_id", "name", "status", "players", "minPlayers", "maxPlayer
   ]
 }
 ```
-`left` = still to pay; `inProgress` = in card checkouts right now (others can't pay that part until it's paid or expires after 15 min). `404` if you're not in a team.
+`left` = still to pay; `inProgress` = in card checkouts right now (others can't pay that part until it's paid or expires after 15 min). `code` is only for older apps. `404` if you're not in a squad in this tournament.
 
-#### DELETE /tournaments/:id/teams/:teamId/players/:userId
-Leave (your own id) or, as captain, remove a player. Before entries close. The captain can't leave (`400 CAPTAIN_CANNOT_LEAVE`) — they withdraw the team.
+#### DELETE /tournaments/:id/entries/:entryId/players/:userId
+Leave the squad (your own id) or, as captain, remove a player. Before entries close. The captain can't leave (`400 CAPTAIN_CANNOT_LEAVE`) — they withdraw the team.
 
-#### DELETE /tournaments/:id/teams/:teamId
-Captain only, before entries close. The team's spot frees up; every payment gets its **entry** back (commission kept). → `200 { "withdrawn": true }`.
+#### DELETE /tournaments/:id/entries/:entryId
+Captain only (`403` otherwise), before entries close. The team itself stays. The team's spot frees up; every payment gets its **entry** back (commission kept). → `200 { "withdrawn": true }`.
 
-#### GET /tournaments/:id/teams/:teamId/pay/quote?amount=200000
-Team members only. `amount` defaults to what's left (and is capped at it).
+#### GET /tournaments/:id/entries/:entryId/pay/quote?amount=200000
+Squad members only. `amount` defaults to what's left (and is capped at it).
 ```json
 {
   "left": 200000,
@@ -2680,7 +2695,7 @@ Team members only. `amount` defaults to what's left (and is capped at it).
 ```
 `wallet`/`card` are `null` when nothing is left.
 
-#### POST /tournaments/:id/teams/:teamId/pay
+#### POST /tournaments/:id/entries/:entryId/pay
 `{ "method": "WALLET" | "PROVIDER", "amount": 200000 }` — `amount` (kobo toward the fee) defaults to what's left.
 
 - **Wallet** → **`201`** `{ "status": "PAID", "reference", "quote": { … } }`, done at once.
@@ -2688,13 +2703,33 @@ Team members only. `amount` defaults to what's left (and is capped at it).
 
 Errors: `402 INSUFFICIENT_BALANCE` `{ shortfall }` (wallet short — top up or pay by card; nothing is taken) · `409 MORE_THAN_LEFT` `{ left }` · `409 POOL_COVERED` (paid, or the rest is in a teammate's checkout) · `409 CHECKOUT_IN_PROGRESS` · `400 CONTRIBUTION_TOO_SMALL` (under ₦100 unless that's all that's left) · `400 ENTRIES_CLOSED` · `400 NOTHING_TO_PAY` (free tournament) · `403` not in the team.
 
+#### Asking the captain
+A player of a team asks its captain to enter it. One open request per team per tournament: anyone else who asks is added to it. The captain is notified (`TOURNAMENT_ENTRY_REQUEST`, push + in-app + email; at most once an hour per request). Entering the team (`POST …/entries`) closes the request.
+
+##### POST /tournaments/:id/entry-requests
+Player of the team: `{ "teamId": "…", "note": "We go win this one" }` (note optional, up to 200 characters; the first asker's is kept) → **`201`** the request:
+```json
+{
+  "_id": "…", "tournamentId": "…", "tournamentName": "Island Christmas Cup", "teamId": "…", "teamName": "Lekki Lions",
+  "askedBy": [ { "_id": "…", "firstName": "Seun", "lastName": "…", "nickname": "…", "avatar": "…" } ],
+  "note": "We go win this one", "status": "OPEN", "createdAt": "…"
+}
+```
+- `400 CAPTAIN_CAN_ENTER` (you're the captain) · `403 NOT_A_PLAYER` · `409 TEAM_ALREADY_ENTERED` · `400 ENTRIES_CLOSED` · `404` unknown or archived team.
+
+##### GET /teams/:teamId/entry-requests
+Captain (`403 CAPTAIN_ONLY` otherwise): open requests, for tournaments still taking entries → `[request]`.
+
+##### POST /tournaments/:id/entry-requests/:requestId/decline
+Captain: "Not this time" → **`201`** the request with `status: "DECLINED"`. Everyone who asked is told (`TOURNAMENT_ENTRY_REQUEST_DECLINED`). `409 REQUEST_CLOSED` if it was already answered; `403 CAPTAIN_ONLY`. Asking again later opens a new request.
+
 #### POST /tournaments/:id/close-entries
 Organiser. Every spot has a ready team → `TEAMS_LOCKED` now instead of waiting for `closesAt`. `400 TEAMS_NOT_READY` otherwise.
 
 #### POST /tournaments/:id/extend
 Organiser, `AWAITING_DECISION` only. `{ "closesAt": "2026-11-20T09:00:00.000Z" }` — in the future and at least 2 hours before the first match → back to `OPEN`.
 
-#### POST /tournaments/:id/teams/confirm
+#### POST /tournaments/:id/entries/confirm
 Organiser, `TEAMS_LOCKED`, once. Releases the held entry money to them → **`201`** `{ "released": 4800000 }`. Their wallet: `heldBalance` → `balance`, and it becomes `withdrawable`. `409` if already confirmed.
 
 ---
@@ -2934,7 +2969,7 @@ A **team** lives on across tournaments: the same friends keep one team (name, ba
 }
 ```
 - `inviteCode` only for the team's players.
-- `tournaments`: tournaments the team is entered in right now (active entries); `entryId` is the team entry's id under `/tournaments/:id/teams`.
+- `tournaments`: tournaments the team is entered in right now (active entries); `entryId` is the team entry's id under `/tournaments/:id/entries`.
 
 ### POST /teams
 `{ "name": "Lekki Lions", "city": "Lagos", "colour": "#1E88E5", "logo": "https://…", "description": "…" }` → **`201`** the team. The caller is the captain and its first player.
@@ -4612,7 +4647,7 @@ Everything about a payment is stored, with secrets removed. Nothing here needs t
 ## Universal / App Links
 
 Serves the platform link-verification files that let iOS/Android open the app directly (instead of a browser) when a user taps a shared session link (`https://<link-domain>/sessions/:sessionId`) a tournament link (`https://<link-domain>/tournaments/:tournamentId`) or a team invite link (`https://<link-domain>/teams/join/:code`).
-- **Tournament link:** the organiser shares it; the app opens the tournament (`GET /tournaments/:id`, guest-readable). Signed in, a player registers a team or joins one with its code ([Team entries](#team-entries)).
+- **Tournament link:** the organiser shares it; the app opens the tournament (`GET /tournaments/:id`, guest-readable). Signed in, a team captain enters their team (`POST /tournaments/:id/entries`); other players ask their captain (`POST /tournaments/:id/entry-requests`) or create a team ([Team entries](#team-entries)).
 - **Team invite link:** the app shows `GET /teams/invite/:code` (guest-readable), then `POST /teams/join` after sign-in.
 
 **Not under the `/i-one` prefix** — these are fetched directly by the OS (Apple's CDN / Android's Digital Asset Links verifier) at the domain root, so `app.setGlobalPrefix('i-one', { exclude: [...] })` excludes both paths in `main.ts`.
