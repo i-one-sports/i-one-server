@@ -20,8 +20,12 @@ describe('setupProblem', () => {
     expect(setupProblem(base())).toBeNull();
   });
 
-  it('squad must cover the players per side', () => {
+  it('squad must cover the players per side (older apps that still send squadSize)', () => {
     expect(setupProblem({ ...base(), squadSize: 4 })).toMatch(/Squad size/);
+  });
+
+  it('squadSize is optional: squads have no fixed size', () => {
+    expect(setupProblem({ ...base(), squadSize: undefined })).toBeNull();
   });
 
   it('a day must fit at least one slot', () => {

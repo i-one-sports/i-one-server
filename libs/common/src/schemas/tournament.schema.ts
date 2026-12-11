@@ -185,9 +185,10 @@ export class Tournament extends AbstractDocument {
   @Prop({ type: Number, required: true, min: 2, max: 32 })
   teamCount: number;
 
-  // Players per team including subs, e.g. 7 for 5-a-side.
-  @Prop({ type: Number, required: true, min: 1 })
-  squadSize: number;
+  // Deprecated: squads have no fixed size (up to a team's 30 players). Kept
+  // for older tournaments and apps; never enforced.
+  @Prop({ type: Number, min: 1 })
+  squadSize?: number;
 
   @Prop({ type: Number, required: true, min: 1 })
   playersPerSide: number;

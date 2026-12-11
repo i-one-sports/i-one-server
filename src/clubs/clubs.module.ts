@@ -7,9 +7,11 @@ import { UserRepository } from 'src/users/users.repository';
 import { ClubRepository } from './clubs.repository';
 import { ClubsService } from './clubs.service';
 import { ClubsController } from './clubs.controller';
+import { NotificationsModule } from 'src/notifications/notifications.module';
 
 @Module({
   imports: [
+    NotificationsModule,
     MongooseModule.forFeature([
       { name: Club.name, schema: ClubSchema },
       { name: Team.name, schema: TeamSchema },

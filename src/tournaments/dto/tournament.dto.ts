@@ -170,11 +170,13 @@ export class CreateTournamentDto extends TournamentFormatDto {
   @MaxLength(1000)
   description?: string;
 
-  // Players per team including subs.
+  // Deprecated: squads have no fixed size (up to a team's 30 players).
+  // Still accepted from older apps and stored if sent; never enforced.
+  @IsOptional()
   @IsInt()
   @Min(1)
   @Max(30)
-  squadSize: number;
+  squadSize?: number;
 
   @IsInt()
   @Min(1)

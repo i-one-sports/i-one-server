@@ -1,4 +1,4 @@
-import { HttpStatus, Injectable } from '@nestjs/common';
+import { HttpStatus, Injectable, Logger } from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
 import { Connection, Types } from 'mongoose';
 import {
@@ -16,6 +16,8 @@ import {
 import { TeamRepository } from 'src/tournaments/teams.repository';
 import { TournamentRepository } from 'src/tournaments/tournaments.repository';
 import { UserRepository } from 'src/users/users.repository';
+import { NotificationOutboxService } from 'src/notifications/notification-outbox.service';
+import { NOTIFICATION_TYPE } from 'src/notifications/notification.types';
 import { ClubRepository } from './clubs.repository';
 import { CreateClubDto, UpdateClubDto } from './dto/club.dto';
 
@@ -94,13 +96,25 @@ export interface ClubInvitePreview {
 // Teams that live on across tournaments (`Club` in code, "team" in the app).
 // The captain creates it, shares the invite code, edits it, hands over the
 // captaincy and archives it. Entering tournaments is in src/tournaments.
+// Tournaments whose squads can still change (entry until the last match).
+const RUNNING: TournamentStatus[] = [
+  TournamentStatus.OPEN,
+  TournamentStatus.AWAITING_DECISION,
+  TournamentStatus.TEAMS_LOCKED,
+  TournamentStatus.SCHEDULED,
+  TournamentStatus.LIVE,
+];
+
 @Injectable()
 export class ClubsService {
+  private readonly logger = new Logger(ClubsService.name);
+
   constructor(
     private readonly clubs: ClubRepository,
     private readonly entries: TeamRepository,
     private readonly tournaments: TournamentRepository,
     private readonly users: UserRepository,
+    private readonly outbox: NotificationOutboxService,
     @InjectConnection() private readonly connection: Connection,
   ) {}
 
@@ -217,6 +231,8 @@ export class ClubsService {
       if (!now?.players.some((p) => p.equals(me))) {
         throw conflict(`${club.name} is full (${CLUB_MAX_PLAYERS} players)`, 'TEAM_FULL');
       }
+    } else {
+      await this.suggestForSquads(club, me);
     }
     return this.view(club._id.toString(), userId);
   }
@@ -287,6 +303,51 @@ export class ClubsService {
   }
 
   // ─── Helpers ─────────────────────────────────────────────────────────────
+  // Someone joined a team that's in a running tournament: its captain is
+  // asked once per tournament whether to add them to the squad (the captain
+  // decides; joining a team never puts anyone in a squad). Never fails the join.
+  private async suggestForSquads(club: Club, player: Types.ObjectId): Promise<void> {
+    try {
+      const entries = await this.entries
+        .findRaw()
+        .find({ club: club._id, active: true, players: { $ne: player } })
+        .select('_id tournamentId captain')
+        .lean<Array<{ _id: Types.ObjectId; tournamentId: Types.ObjectId; captain: Types.ObjectId }>>()
+        .exec();
+      if (!entries.length) return;
+      const tournaments = await this.tournaments
+        .findRaw()
+        .find({ _id: { $in: entries.map((e) => e.tournamentId) }, status: { $in: RUNNING } })
+        .select('_id name')
+        .lean<Array<Pick<Tournament, '_id' | 'name'>>>()
+        .exec();
+      if (!tournaments.length) return;
+      const joiner = await this.users.findOne({ _id: player });
+      const name = joiner?.nickname || [joiner?.firstName, joiner?.lastName].filter(Boolean).join(' ') || 'A new player';
+      const byId = new Map(tournaments.map((t) => [t._id.toString(), t]));
+      await this.outbox.enqueueMany(
+        entries.flatMap((e) => {
+          const t = byId.get(e.tournamentId.toString());
+          if (!t) return [];
+          return [
+            {
+              params: {
+                type: NOTIFICATION_TYPE.TOURNAMENT_ENTRY_UPDATE,
+                targetUserId: e.captain.toString(),
+                title: `${name} joined ${club.name}`,
+                body: `Add them to your ${t.name} squad?`,
+                payload: { tournamentId: t._id.toString(), entryId: e._id.toString(), teamId: club._id.toString(), userId: player.toString() },
+              },
+              options: { dedupeKey: `squad-suggest:${e._id}:${player}` },
+            },
+          ];
+        }),
+      );
+    } catch (error) {
+      this.logger.error(`Squad suggestion for ${club._id} failed: ${(error as Error).message}`);
+    }
+  }
+
   // Runs a captain-only write; tells apart "no such team" from "not captain".
   private async asCaptain(
     clubId: string,

@@ -2400,7 +2400,7 @@ any state before LIVE ──organiser cancels──▶ CANCELLED
   "city": "Lagos",
   "format": "KNOCKOUT",
   "teamCount": 8,
-  "squadSize": 7,
+  "squadSize": null,
   "playersPerSide": 5,
   "matchLengthMin": 30,
   "changeoverMin": 10,
@@ -2514,7 +2514,6 @@ Create a `DRAFT` (T02–T04). Nothing is held and no owner is asked yet.
   "description": "optional",
   "format": "KNOCKOUT",
   "teamCount": 8,
-  "squadSize": 7,
   "playersPerSide": 5,
   "matchLengthMin": 30,
   "changeoverMin": 10,
@@ -2534,7 +2533,7 @@ Create a `DRAFT` (T02–T04). Nothing is held and no owner is asked yet.
 - **Pitches and their days** ("your playing days at Lakowe Turf"): each pitch lists its own days (1–14 each, any order). Pitches can share a date at different hours, or play on different dates. A `mustFinishBy` at or before `startTime` runs past midnight. Each day must fit at least one slot and sit inside **that** pitch's opening hours. At most 14 different dates in all.
 - **Older shape, still accepted for one release:** `pitchIds` + `days` means every pitch on every day. Send one shape or the other, not both (`400`).
 - **Entry:** `mode` is `FREE` (amount `0`) or `PER_TEAM`, where `amount` is per team and at least ₦100. When entries open, i-One's commission and the processing fee are added on top of each contribution, as for sessions. `closesAt` must be at least **2 hours** before the first day starts.
-- **Squad:** `squadSize` ≥ `playersPerSide`.
+- **Squad size:** there's none. Squads have no fixed size: at least `playersPerSide` to enter, up to a team's 30 players, and the captain can add players during the tournament ([Team entries](#team-entries)). Ask only for **players on the pitch** (`playersPerSide`). `squadSize` is deprecated: older apps may still send it (it must be ≥ `playersPerSide`); it's stored, never enforced, and the snapshot shows `null` when it wasn't sent.
 - **City:** one of the list below. It's where the tournament is listed (T01's chip). A picked pitch that has a city must be in this one (`400` "Wuse Arena is in Abuja, not Lagos"); pitches without a city are fine. The city can't change after submit.
 - **Pitches:** 1–16 listed pitches, each listed once with all its days, picked like a session's. Pitches with no owner, and the organiser's own, are approved straight away (there's nobody else to ask). If the owner hasn't set a tournament price, that pitch's `hirePerHour`/`hireTotal` are `null`. Show "Price not set — agree it with the owner".
 
@@ -2622,7 +2621,7 @@ Guest-readable; same visibility as `GET /tournaments/:id`. It sends `{"type":"co
 
 ### Team entries
 
-Only a [team](#teams)'s **captain** can enter it: they pick the squad from the team's players (themselves included, at most `squadSize`), and the entry takes one of the `teamCount` spots. Other players who open the tournament **ask their captain** ([Asking the captain](#asking-the-captain)); a player with no team creates one and becomes its captain. Each team pays the entry fee as a **pool**: any teammate pays any part of it, from their **wallet** or by **card**, until it's covered. A team is **ready** when the fee is fully paid **and** it has at least `playersPerSide` players (at most `squadSize`). A player can be in only one team per tournament.
+Only a [team](#teams)'s **captain** can enter it: they pick the squad from the team's players (themselves included, at least `playersPerSide`, up to 30), and the entry takes one of the `teamCount` spots. Other players who open the tournament **ask their captain** ([Asking the captain](#asking-the-captain)); a player with no team creates one and becomes its captain. Each team pays the entry fee as a **pool**: any teammate pays any part of it, from their **wallet** or by **card**, until it's covered. A team is **ready** when the fee is fully paid **and** it has at least `playersPerSide` players. **Squads grow:** there's no fixed squad size (a team holds 30 players at most), and the captain can add the team's players to the squad until the last match. A player can be in only one team per tournament.
 
 **What a share costs** (entry ₦6,000 per team, a ₦2,000 share, 15% commission):
 
@@ -2647,7 +2646,7 @@ A player who leaves a team doesn't get their share back: it stays in the team's 
 
 **For the app (tournament page, signed in):**
 - No team yet → "Create a team" (`POST /teams`), then enter it as its captain.
-- Captain of a team not entered → "Enter with my team": pick the team, tick the squad (min `playersPerSide`, max `squadSize` shown), `POST …/entries`, then pay.
+- Captain of a team not entered → "Enter with my team": pick the team, tick the squad ("Pick at least 5 · add subs any time": min `playersPerSide`), `POST …/entries`, then pay.
 - Player (not captain) of a team not entered → "Only captains can enter" + "Ask {captain} to enter {team}" (`POST …/entry-requests`).
 - The captain sees requests in their notifications and on `GET /teams/:teamId/entry-requests`: "Enter team" (the enter flow) or "Not this time" (`…/decline`).
 
@@ -2655,16 +2654,19 @@ A player who leaves a team doesn't get their share back: it stays in the team's 
 
 #### POST /tournaments/:id/entries
 Captain of the team: `{ "teamId": "…", "playerIds": ["…", "…"] }` → **`201`** my entry (see `GET …/entries/mine`). Closes the team's open [request](#asking-the-captain).
-- `403 CAPTAIN_ONLY` · `400 CAPTAIN_NOT_IN_SQUAD` · `400 NOT_A_PLAYER` (someone isn't in the team) · `400 SQUAD_TOO_BIG` (over `squadSize`)
+- `403 CAPTAIN_ONLY` · `400 CAPTAIN_NOT_IN_SQUAD` · `400 NOT_A_PLAYER` (someone isn't in the team) · `400 SQUAD_TOO_SMALL` (fewer than `playersPerSide`)
 - `409 TEAM_ALREADY_ENTERED` · `409 PLAYER_IN_OTHER_ENTRY` `{ players: [ids] }` — someone picked is already in another team in this tournament; the message names them
 - `409 TOURNAMENT_FULL` (two captains racing for the last spot: one wins) · `400 ENTRIES_CLOSED` · `404` unknown or archived team.
-- The squad can be smaller than `playersPerSide`: the entry is `FORMING` until it has enough players **and** the fee is paid.
+- The entry is `FORMING` until the fee is paid (free tournaments: `READY` straight away). A squad holds at most 30 (`409 TEAM_FULL` when adding past that).
 
 #### PATCH /tournaments/:id/entries/:entryId/squad
-Captain, before entries close: `{ "add": ["…"], "remove": ["…"] }` → **`200`** my entry. Removes first, then adds.
-- `add`: players of the team (`400 NOT_A_PLAYER`), never over `squadSize` (`400 SQUAD_TOO_BIG`), not in another team in this tournament (`409 PLAYER_IN_OTHER_ENTRY`).
+Captain, from entry until the last match (`OPEN`, `AWAITING_DECISION`, `TEAMS_LOCKED`, `SCHEDULED`, `LIVE`): `{ "add": ["…"], "remove": ["…"] }` → **`200`** my entry. Afterwards: `400 TOURNAMENT_OVER`.
+- `add`: players of the team (`400 NOT_A_PLAYER`), not in another team in this tournament (`409 PLAYER_IN_OTHER_ENTRY`), up to 30 in the squad (`409 TEAM_FULL`). New people join the team first (invite link); the captain then adds them here. Each added player is told ("You're in the Lekki Lions squad").
 - `remove`: anyone but the captain (`400 CAPTAIN_CANNOT_LEAVE`). What they paid stays in the pool.
-- Short of `playersPerSide` → back to `FORMING`; enough again (and paid) → `READY`. `403 CAPTAIN_ONLY` for anyone else.
+- **While entries are open:** removes first, then adds. Short of `playersPerSide` → back to `FORMING`; enough again (and paid) → `READY`.
+- **After entries close:** adds first, then removes; the squad can never drop below `playersPerSide` (`400 SQUAD_TOO_SMALL`, nothing changes) and the entry's status doesn't change.
+- `403 CAPTAIN_ONLY` for anyone else. Adding players never changes the fee (it's per team).
+- When someone joins a team that's in a running tournament, its captain gets "Seun joined Lekki Lions — add them to your Island Christmas Cup squad?" (`TOURNAMENT_ENTRY_UPDATE`, payload `{ tournamentId, entryId, teamId, userId }`), once per player per tournament. Joining a team never puts anyone in a squad by itself.
 
 #### POST /tournaments/:id/teams · POST /tournaments/:id/teams/join (deprecated)
 For older apps only. `POST …/teams` `{ "name": "Lions" }` registers a new team inside the tournament: it creates a [team](#teams) (city = the tournament's) with the caller as captain and enters it with just them. `POST …/teams/join` `{ "code": "K7PQ2M" }` joins an entry's squad (and its team) with the entry's code. Errors as before: `409 TOURNAMENT_FULL` · `409 ALREADY_IN_TEAM` · `409 TEAM_FULL` · `404` wrong code · `400 ENTRIES_CLOSED`.
@@ -2688,7 +2690,7 @@ Guest-readable. `[{ "_id", "teamId", "name", "status", "players", "minPlayers", 
 `left` = still to pay; `inProgress` = in card checkouts right now (others can't pay that part until it's paid or expires after 15 min). `code` is only for older apps. `404` if you're not in a squad in this tournament.
 
 #### DELETE /tournaments/:id/entries/:entryId/players/:userId
-Leave the squad (your own id) or, as captain, remove a player. Before entries close. The captain can't leave (`400 CAPTAIN_CANNOT_LEAVE`) — they withdraw the team.
+Leave the squad (your own id) or, as captain, remove a player. Same times and rules as `PATCH …/squad` (after entries close, never below `playersPerSide`: `400 SQUAD_TOO_SMALL`). The captain can't leave (`400 CAPTAIN_CANNOT_LEAVE`) — they withdraw the team.
 
 #### DELETE /tournaments/:id/entries/:entryId
 Captain only (`403` otherwise), before entries close. The team itself stays. The team's spot frees up; every payment gets its **entry** back (commission kept). → `200 { "withdrawn": true }`.

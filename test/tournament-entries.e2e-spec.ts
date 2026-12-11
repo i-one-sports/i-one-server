@@ -145,7 +145,11 @@ describe('tournament entries (e2e)', () => {
     expect(lions.code).toMatch(/^[A-Z2-9]{6}$/);
     await join(t, bola, lions.code).expect(201);
     await join(t, chi, lions.code.toLowerCase()).expect(201);
+    // Squads have no fixed size (squadSize is ignored): full only at a team's 30 players.
+    const filler = Array.from({ length: 27 }, () => new Types.ObjectId());
+    await ctx.connection.collection('teams').updateOne({ _id: new Types.ObjectId(lions._id) }, { $push: { players: { $each: filler } } } as object);
     await join(t, dayo, lions.code).expect(409).expect((r) => expect(r.body.details.code).toBe('TEAM_FULL'));
+    await ctx.connection.collection('teams').updateOne({ _id: new Types.ObjectId(lions._id) }, { $pull: { players: { $in: filler } } } as object);
     await ctx.agent.post(`/i-one/tournaments/${t}/teams`).set('Cookie', ada.cookie).send({ name: 'Lions B' }).expect(409)
       .expect((r) => expect(r.body.details.code).toBe('ALREADY_IN_TEAM'));
 

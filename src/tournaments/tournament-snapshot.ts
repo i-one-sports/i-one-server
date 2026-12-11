@@ -55,7 +55,7 @@ export interface TournamentSnapshot {
   city: PITCH_CITY;
   format: TournamentFormat;
   teamCount: number;
-  squadSize: number;
+  squadSize: number | null; // deprecated: squads have no fixed size
   playersPerSide: number;
   matchLengthMin: number;
   changeoverMin: number;
@@ -201,7 +201,7 @@ export function toTournamentSnapshot(t: Tournament, teams?: Team[], matches?: To
     city: t.city,
     format: t.format,
     teamCount: t.teamCount,
-    squadSize: t.squadSize,
+    squadSize: t.squadSize ?? null,
     playersPerSide: t.playersPerSide,
     matchLengthMin: t.matchLengthMin,
     changeoverMin: t.changeoverMin,
