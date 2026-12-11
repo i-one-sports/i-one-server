@@ -101,6 +101,8 @@ describe('tournament awards (e2e)', () => {
   const fixtures = async (id: string): Promise<Fixture[]> => (await ctx.agent.get(`/i-one/tournaments/${id}/fixtures`).expect(200)).body.fixtures;
   const byLabel = async (id: string, prefix: string) => (await fixtures(id)).find((f) => f.label.startsWith(prefix))!;
   const tournament = (id: string) => ctx.connection.collection('tournaments').findOne({ _id: new Types.ObjectId(id) });
+  const sub = (p: Player, m: string, off: Player, on: Player) =>
+    ctx.agent.post(`/i-one/tournament-matches/${m}/substitutions`).set('Cookie', p.cookie).send({ eventId: eventId(), team: 'teamOne', off: off.id, on: on.id }).expect(201);
   const start = (p: Player, m: string) => ctx.agent.post(`/i-one/tournament-matches/start/${m}`).set('Cookie', p.cookie);
   const inc = (p: Player, m: string, team: string, v: number, id = eventId()) =>
     ctx.agent.put(`/i-one/tournament-matches/increment-score/${m}?team=${team}`).set('Cookie', p.cookie).send({ eventId: id, expectedScoreVersion: v });
@@ -130,6 +132,9 @@ describe('tournament awards (e2e)', () => {
 
     // Final: Team 1 win 1–0, cap0 scoring from mate's assist.
     await start(t.referee, finalMatch._id).expect(201);
+    // One a side: mate starts on the bench, so the referee brings them on (and cap0 back) — both have played.
+    await sub(t.referee, finalMatch._id, cap0, mate);
+    await sub(t.referee, finalMatch._id, mate, cap0);
     await ctx.agent.post(`/i-one/tournament-matches/goal-scorer/${finalMatch._id}`).set('Cookie', t.referee.cookie)
       .send({ eventId: eventId(), expectedScoreVersion: 0, playerId: cap0.id, team: 'teamOne', assistedBy: mate.id }).expect(201);
     await end(t.referee, finalMatch._id, 1).expect(201);

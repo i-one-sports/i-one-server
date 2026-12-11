@@ -204,9 +204,9 @@ describe('team sheets (e2e)', () => {
       .send({ eventId: eventId(), expectedScoreVersion: 0, playerId: a1.id, team: 'teamOne', assistedBy: capA.id }).expect(201);
     await ctx.agent.post(`/i-one/tournament-matches/end/${sf1._id}`).set('Cookie', t.referee.cookie).send({ expectedScoreVersion: 1 }).expect(201);
 
-    // Stats rows only for sheet players (Team A: 2; Team B: all 3).
+    // Stats rows only for players who appeared: the starters (b2 sat on the bench, a2 wasn't on the sheet).
     const rows = await ctx.connection.collection('tournamentplayerstats').find({ match: new Types.ObjectId(sf1._id) }).toArray();
-    expect(rows.map((r) => r.user.toString()).sort()).toEqual([capA.id, a1.id, capB.id, b1.id, b2.id].sort());
+    expect(rows.map((r) => r.user.toString()).sort()).toEqual([capA.id, a1.id, capB.id, b1.id].sort());
     // SF1 is over: a2 (never on a sheet) can leave and come back; b2 is free too.
     await ctx.agent.patch(`/i-one/tournaments/${t.id}/entries/${one.entryId}/squad`).set('Cookie', capA.cookie).send({ remove: [a2.id] }).expect(200);
     await ctx.agent.patch(`/i-one/tournaments/${t.id}/entries/${one.entryId}/squad`).set('Cookie', capA.cookie).send({ add: [a2.id] }).expect(200);

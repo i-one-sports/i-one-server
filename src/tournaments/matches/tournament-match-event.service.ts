@@ -49,7 +49,19 @@ export type TournamentMatchStreamEvent =
       penaltyWinner?: 'teamOne' | 'teamTwo';
       resultStatus: string;
     }
-  | { type: 'referee_changed'; matchId: string; tournamentId: string; referee: string | null };
+  | { type: 'referee_changed'; matchId: string; tournamentId: string; referee: string | null }
+  | {
+      // A referee substitution (SUB), no-show swap (SWAP), or an undone SUB.
+      type: 'substitution';
+      matchId: string;
+      tournamentId: string;
+      kind: 'SUB' | 'SWAP';
+      team: 'teamOne' | 'teamTwo';
+      off: string;
+      on: string;
+      undone: boolean;
+      onPitch: { teamOne: string[]; teamTwo: string[] };
+    };
 
 export interface SerializedMatchEvent {
   matchId: string;

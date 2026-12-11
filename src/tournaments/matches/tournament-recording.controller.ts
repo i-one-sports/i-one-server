@@ -7,7 +7,7 @@ import { GuestReadable } from 'src/auth/decorators/guest-readable.decorator';
 import { GUEST_CONNECTION_PREFIX } from 'src/matches/match-event.service';
 import { EndMatchDto, RecordGoalScorerDto, ScoreChangeDto } from 'src/matches/dto/match.dto';
 import { FixturesService } from '../fixtures/fixtures.service';
-import { RescheduleDto, ResolveResultDto, WalkoverDto } from '../dto/results.dto';
+import { RescheduleDto, ResolveResultDto, SubstitutionDto, UndoSubstitutionDto, WalkoverDto } from '../dto/results.dto';
 import { TournamentRecordingService } from './tournament-recording.service';
 import { TournamentResultsService } from './tournament-results.service';
 import { TournamentMatchEventService } from './tournament-match-event.service';
@@ -60,6 +60,22 @@ export class TournamentRecordingController {
     return this.recording.end(matchId, user._id.toString(), dto.expectedScoreVersion, dto.penaltyWinner);
   }
 
+  // Referee: rolling substitutions while live; a no-show swap before kick-off.
+  @Post(':matchId/substitutions')
+  substitute(@Param('matchId') matchId: string, @Body() dto: SubstitutionDto, @CurrentUser() user: User) {
+    return this.recording.substitute(matchId, user._id.toString(), dto);
+  }
+
+  @Put(':matchId/substitutions/undo')
+  undoSubstitution(@Param('matchId') matchId: string, @Body() dto: UndoSubstitutionDto, @CurrentUser() user: User) {
+    return this.recording.undoSubstitution(matchId, user._id.toString(), dto);
+  }
+
+  @Post(':matchId/swaps')
+  swap(@Param('matchId') matchId: string, @Body() dto: SubstitutionDto, @CurrentUser() user: User) {
+    return this.recording.swap(matchId, user._id.toString(), dto);
+  }
+
   @Post(':matchId/confirm')
   confirm(@Param('matchId') matchId: string, @CurrentUser() user: User) {
     return this.results.confirm(matchId, user._id.toString());
@@ -71,7 +87,7 @@ export class TournamentRecordingController {
   }
 
   // Live events for one match (score, match_started, match_finished,
-  // referee_changed) — as GET /matches/stream/:matchId.
+  // referee_changed, substitution) — as GET /matches/stream/:matchId.
   @GuestReadable()
   @Sse('stream/:matchId')
   stream(@Param('matchId') matchId: string, @CurrentUser() user: User | undefined): Observable<SseMessage> {

@@ -7,11 +7,13 @@ import {
   MATCH_STATUS,
   REFEREE_MODE,
   REFEREE_STATUS,
+  SubstitutionKind,
   Team,
   Tournament,
   TournamentMatch,
   TournamentReferee,
   TournamentStatus,
+  TournamentSubstitution,
 } from '@app/common';
 import { TeamRepository } from '../teams.repository';
 import { TournamentRepository } from '../tournaments.repository';
@@ -21,6 +23,7 @@ import { TournamentRefereeRepository } from '../referees/tournament-referee.repo
 import { actsAs } from '../referees/tournament-referees.service';
 import { TournamentMatchEventService } from './tournament-match-event.service';
 import { TournamentLineupsService } from '../lineups/tournament-lineups.service';
+import { appeared, onPitch, subProblem, swapped, swapProblem } from '../lineups/substitutions';
 import { outcome, REVIEW_WINDOW_MS, TournamentResultsService } from './tournament-results.service';
 
 const S = TournamentStatus;
@@ -217,6 +220,86 @@ export class TournamentRecordingService {
     return this.detail(finished._id as Types.ObjectId);
   }
 
+  // ─── Substitutions (rolling) and no-show swaps ───────────────────────────
+  // During the match: one player off, one on (from this sheet), any number of
+  // times; a player who went off can come back on.
+  async substitute(matchId: string, userId: string, data: { eventId: string; team: TeamSide; off: string; on: string }) {
+    const { match, referee } = await this.officiate(matchId, userId);
+    if (this.hasSub(match, data.eventId)) return this.detail(match._id as Types.ObjectId);
+    if (match.status !== MATCH_STATUS.LIVE) throw bad('Substitutions are recorded while the match is live', 'MATCH_NOT_LIVE');
+    const sheet = this.lockedSheet(match, data.team);
+    const [off, on] = [oid(data.off), oid(data.on)];
+    const problem = subProblem(sheet, data.team, match.substitutions ?? [], off, on);
+    if (problem) throw bad(problem.message, problem.code);
+    const change = this.substitution(data.eventId, SubstitutionKind.SUB, data.team, off, on, userId, referee);
+    const n = (match.substitutions ?? []).length;
+    const updated = await this.matches.findOneAndUpdate(
+      { _id: match._id, status: MATCH_STATUS.LIVE, 'substitutions.eventId': { $ne: data.eventId }, [`substitutions.${n}`]: { $exists: false } },
+      { $push: { substitutions: change } },
+    );
+    return this.afterSubChange(match, data.eventId, updated, change, MATCH_STATUS.LIVE);
+  }
+
+  // Before kick-off, once the sheet is locked: a starter who hasn't turned up
+  // goes to the bench and one of the sheet's subs starts instead.
+  async swap(matchId: string, userId: string, data: { eventId: string; team: TeamSide; off: string; on: string }) {
+    const { match, referee } = await this.officiate(matchId, userId);
+    if (this.hasSub(match, data.eventId)) return this.detail(match._id as Types.ObjectId);
+    if (match.status !== MATCH_STATUS.SCHEDULED) throw bad('Swaps are only before kick-off — record a substitution instead', 'MATCH_STARTED');
+    const sheet = match.lineups?.[data.team];
+    if (!sheet?.lockedAt) {
+      throw new CustomHttpException('The team sheet locks 30 minutes before kick-off; until then the captain changes it', HttpStatus.CONFLICT, { code: 'LINEUP_NOT_LOCKED' });
+    }
+    const [off, on] = [oid(data.off), oid(data.on)];
+    const problem = swapProblem(sheet, off, on);
+    if (problem) throw bad(problem.message, problem.code);
+    const next = swapped(sheet, off, on);
+    const change = this.substitution(data.eventId, SubstitutionKind.SWAP, data.team, off, on, userId, referee);
+    const n = (match.substitutions ?? []).length;
+    const updated = await this.matches.findOneAndUpdate(
+      {
+        _id: match._id,
+        status: MATCH_STATUS.SCHEDULED,
+        'substitutions.eventId': { $ne: data.eventId },
+        [`substitutions.${n}`]: { $exists: false },
+        [`lineups.${data.team}.starters`]: sheet.starters,
+      },
+      {
+        $set: { [`lineups.${data.team}.starters`]: next.starters, [`lineups.${data.team}.subs`]: next.subs },
+        $push: { substitutions: change },
+      },
+    );
+    return this.afterSubChange(match, data.eventId, updated, change, MATCH_STATUS.SCHEDULED);
+  }
+
+  // Takes back the team's latest substitution (a mis-tap).
+  async undoSubstitution(matchId: string, userId: string, data: { eventId: string; team: TeamSide }) {
+    const { match } = await this.officiate(matchId, userId);
+    const changes = match.substitutions ?? [];
+    if (changes.some((c) => c.undoneBy === data.eventId)) return this.detail(match._id as Types.ObjectId);
+    if (match.status !== MATCH_STATUS.LIVE) throw bad('Substitutions are recorded while the match is live', 'MATCH_NOT_LIVE');
+    const at = changes.map((c, i) => ({ c, i })).reverse().find(({ c }) => c.team === data.team && c.kind === SubstitutionKind.SUB && !c.undoneBy)?.i;
+    if (at === undefined) throw bad('There is no substitution to undo for that team', 'NOTHING_TO_UNDO');
+    const target = changes[at];
+    const updated = await this.matches.findOneAndUpdate(
+      {
+        _id: match._id,
+        status: MATCH_STATUS.LIVE,
+        [`substitutions.${changes.length}`]: { $exists: false },
+        [`substitutions.${at}.eventId`]: target.eventId,
+        [`substitutions.${at}.undoneBy`]: { $exists: false },
+      },
+      { $set: { [`substitutions.${at}.undoneBy`]: data.eventId } },
+    );
+    if (!updated) {
+      const now = await this.matches.findOne({ _id: match._id });
+      if ((now?.substitutions ?? []).some((c) => c.undoneBy === data.eventId)) return this.detail(match._id as Types.ObjectId);
+      throw this.subsChanged(now ?? match);
+    }
+    await this.emitSub(updated, { ...target, undoneBy: data.eventId });
+    return this.detail(updated._id as Types.ObjectId);
+  }
+
   // ─── Rules ───────────────────────────────────────────────────────────────
   private async officiate(matchId: string, userId: string): Promise<Officiating> {
     const match = await this.matches.findOne({ _id: oid(matchId) });
@@ -238,9 +321,9 @@ export class TournamentRecordingService {
   // this match and isn't on another live match.
   private async assertEligible(referee: TournamentReferee, match: TournamentMatch) {
     if (referee.user) {
-      const players = await this.playersOf(match);
-      const id = referee.user.toString();
-      if (players.teamOne.has(id) || players.teamTwo.has(id)) throw bad("A player in this match can't referee it");
+      const [one, two] = await Promise.all([this.teams.findById(match.teamOne!), this.teams.findById(match.teamTwo!)]);
+      const inSquad = (team: Team | null) => (team?.players ?? []).some((p) => p.equals(referee.user!));
+      if (inSquad(one) || inSquad(two)) throw bad("A player in this match can't referee it");
     }
     if (await this.matches.refereeIsLiveElsewhere(referee._id as Types.ObjectId, match._id as Types.ObjectId)) {
       throw new CustomHttpException('This referee is on another match that is still live', HttpStatus.CONFLICT);
@@ -277,6 +360,64 @@ export class TournamentRecordingService {
     return this.detail(match._id as Types.ObjectId);
   }
 
+  private hasSub(match: TournamentMatch | null, eventId: string): boolean {
+    return (match?.substitutions ?? []).some((c) => c.eventId === eventId);
+  }
+
+  private lockedSheet(match: TournamentMatch, team: TeamSide) {
+    const sheet = match.lineups?.[team];
+    if (!sheet?.lockedAt) throw bad('This team has no locked team sheet', 'NO_TEAM_SHEET');
+    return sheet;
+  }
+
+  private substitution(eventId: string, kind: SubstitutionKind, team: TeamSide, off: Types.ObjectId, on: Types.ObjectId, userId: string, referee: TournamentReferee | null): TournamentSubstitution {
+    return { eventId, kind, team, off, on, recordedByUser: oid(userId), referee: (referee?._id as Types.ObjectId | undefined) ?? null, at: new Date() };
+  }
+
+  private subsChanged(match: TournamentMatch) {
+    return new CustomHttpException('The team changed since your screen loaded — showing who is on now', HttpStatus.CONFLICT, {
+      code: 'SUBS_CHANGED',
+      onPitch: this.pitchOf(match),
+    });
+  }
+
+  private pitchOf(match: TournamentMatch): Record<TeamSide, string[]> {
+    const side = (s: TeamSide) => {
+      const sheet = match.lineups?.[s];
+      return sheet ? onPitch(sheet, s, match.substitutions ?? []).map(String) : [];
+    };
+    return { teamOne: side('teamOne'), teamTwo: side('teamTwo') };
+  }
+
+  // The conditional update matched nothing: a racing retry, a status change, or another change first.
+  private async afterSubChange(match: TournamentMatch, eventId: string, updated: TournamentMatch | null, change: TournamentSubstitution, status: MATCH_STATUS) {
+    if (!updated) {
+      const now = await this.matches.findOne({ _id: match._id });
+      if (this.hasSub(now, eventId)) return this.detail(match._id as Types.ObjectId);
+      if (now && now.status !== status) {
+        throw status === MATCH_STATUS.LIVE ? bad('Substitutions are recorded while the match is live', 'MATCH_NOT_LIVE') : bad('Swaps are only before kick-off — record a substitution instead', 'MATCH_STARTED');
+      }
+      throw this.subsChanged(now ?? match);
+    }
+    await this.emitSub(updated, change);
+    return this.detail(updated._id as Types.ObjectId);
+  }
+
+  private async emitSub(match: TournamentMatch, change: TournamentSubstitution) {
+    await this.events.emit({
+      type: 'substitution',
+      matchId: match._id.toString(),
+      tournamentId: match.tournament.toString(),
+      kind: change.kind,
+      team: change.team,
+      off: change.off.toString(),
+      on: change.on.toString(),
+      undone: !!change.undoneBy,
+      onPitch: this.pitchOf(match),
+    });
+    await this.state.publish(match.tournament, 'match.updated');
+  }
+
   private hasEvent(match: TournamentMatch | null, eventId: string): boolean {
     return (match?.events ?? []).some((e) => e.eventId === eventId);
   }
@@ -310,17 +451,18 @@ export class TournamentRecordingService {
     return { eventId, type, team, ...clean, recordedByUser: oid(userId), referee: referee?._id ?? null, at: new Date() };
   }
 
-  // Who may be recorded for each side: the locked team sheet (starters and
-  // subs), or the squad for a match that has no sheet (played before sheets).
+  // Who may be recorded as scorer or assist for each side: everyone who has
+  // appeared so far on the locked team sheet (started, or came on — even if
+  // since subbed off), or the squad for a match that has no sheet.
   private async playersOf(match: TournamentMatch): Promise<Record<TeamSide, Set<string>>> {
-    const fresh = (await this.matches.findRaw().findById(match._id).select('lineups').lean<TournamentMatch>().exec()) ?? match;
+    const fresh = (await this.matches.findRaw().findById(match._id).select('lineups substitutions').lean<TournamentMatch>().exec()) ?? match;
     const [one, two] = await Promise.all([
       match.teamOne ? this.teams.findById(match.teamOne) : null,
       match.teamTwo ? this.teams.findById(match.teamTwo) : null,
     ]);
     const ids = (side: TeamSide, team: Team | null) => {
       const sheet = fresh.lineups?.[side];
-      const players = sheet?.lockedAt ? [...sheet.starters, ...sheet.subs] : (team?.players ?? []);
+      const players = sheet?.lockedAt ? appeared(sheet, side, fresh.substitutions ?? []) : (team?.players ?? []);
       return new Set(players.map(String));
     };
     return { teamOne: ids('teamOne', one), teamTwo: ids('teamTwo', two) };
@@ -337,7 +479,9 @@ export class TournamentRecordingService {
     };
   }
 
-  detail(matchId: Types.ObjectId) {
-    return this.matches.detail(matchId);
+  // The match for the referee screen, with who is on the pitch now per side.
+  async detail(matchId: Types.ObjectId) {
+    const match = await this.matches.detail(matchId);
+    return match && { ...match, onPitch: this.pitchOf(match) };
   }
 }

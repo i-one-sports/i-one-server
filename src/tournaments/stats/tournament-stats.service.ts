@@ -19,6 +19,7 @@ import { UserRepository } from 'src/users/users.repository';
 import { TeamRepository } from '../teams.repository';
 import { TournamentRepository } from '../tournaments.repository';
 import { TournamentMatchRepository } from '../fixtures/tournament-match.repository';
+import { appeared } from '../lineups/substitutions';
 
 // Keepers and defenders earn a clean sheet when their side concedes nothing (as sessions).
 const CLEAN_SHEET_POSITIONS = new Set<string | undefined>([PLAYER_POSITION.GOALKEEPER, PLAYER_POSITION.DEFENDER]);
@@ -92,13 +93,13 @@ export class TournamentStatsService {
       goals.set(g.player.toString(), (goals.get(g.player.toString()) ?? 0) + 1);
       if (g.assistedBy) assists.set(g.assistedBy.toString(), (assists.get(g.assistedBy.toString()) ?? 0) + 1);
     }
-    // Everyone on the locked team sheet appears (starters and named subs);
-    // a match without a sheet (played before sheets) falls back to the squad.
-    const appeared = (side: Side, team: Team | null) => {
+    // Who appeared (LU-8): on the locked team sheet, those who started or came
+    // on; a match without a sheet (played before sheets) counts the squad.
+    const played = (side: Side, team: Team | null) => {
       const sheet = match.lineups?.[side];
-      return (sheet?.lockedAt ? [...sheet.starters, ...sheet.subs] : (team?.players ?? [])).map(String);
+      return (sheet?.lockedAt ? appeared(sheet, side, match.substitutions ?? []) : (team?.players ?? [])).map(String);
     };
-    const squads: Record<Side, string[]> = { teamOne: appeared('teamOne', one), teamTwo: appeared('teamTwo', two) };
+    const squads: Record<Side, string[]> = { teamOne: played('teamOne', one), teamTwo: played('teamTwo', two) };
     const positionOf = await this.users.positionsOf([...squads.teamOne, ...squads.teamTwo].map((id) => new Types.ObjectId(id)));
     const playedAt = new Date(match.endedAt ?? match.slotEnd);
     const season = lagosParts(playedAt).year;
