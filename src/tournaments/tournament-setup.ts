@@ -20,7 +20,7 @@ export interface PrizeInput {
 }
 
 export interface SetupInput extends FormatInput {
-  squadSize: number;
+  squadSize?: number;
   playersPerSide: number;
   matchLengthMin: number;
   changeoverMin: number;
@@ -59,7 +59,7 @@ export function windowsOrProblem(days: DayInput[]): { windows: DayWindow[] } | {
 export function setupProblem(input: SetupInput): string | null {
   const format = formatProblem(input);
   if (format) return format;
-  if (input.squadSize < input.playersPerSide) return 'Squad size must be at least the number of players per side';
+  if (input.squadSize !== undefined && input.squadSize < input.playersPerSide) return 'Squad size must be at least the number of players per side';
 
   if (!input.pitchDays.length) return 'Pick at least one pitch';
   const slot = input.matchLengthMin + input.changeoverMin;

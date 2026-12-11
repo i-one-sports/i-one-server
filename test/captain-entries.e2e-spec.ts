@@ -110,10 +110,10 @@ describe('captain entries and asking the captain (e2e)', () => {
   const outbox = (type: string, to: Player) => ctx.connection.collection('notificationoutbox').find({ type, targetUserId: new Types.ObjectId(to.id) }).toArray();
 
   it('players ask → the captain enters with a picked squad → squad edits → pays → READY; one team per player per tournament', async () => {
-    const [emeka, ada, bola, chi, dayo, ese] = await Promise.all(['Emeka', 'Ada', 'Bola', 'Chi', 'Dayo', 'Ese'].map((n) => register(n)));
+    const [emeka, ada, bola, chi, dayo, ese, femi] = await Promise.all(['Emeka', 'Ada', 'Bola', 'Chi', 'Dayo', 'Ese', 'Femi'].map((n) => register(n)));
     const t = await openTournament(emeka);
     const lions = await club(ada, 'Lekki Lions', [bola, chi, dayo]);
-    const tigers = await club(ese, 'Ajah Tigers', [chi]);
+    const tigers = await club(ese, 'Ajah Tigers', [chi, femi]);
 
     // Asking the captain.
     expect((await ask(t, ada, lions).expect(400)).body.details.code).toBe('CAPTAIN_CAN_ENTER');
@@ -133,10 +133,10 @@ describe('captain entries and asking the captain (e2e)', () => {
     expect((await enter(t, bola, lions, [bola, chi]).expect(403)).body.details.code).toBe('CAPTAIN_ONLY');
     expect((await enter(t, ada, lions, [bola, chi]).expect(400)).body.details.code).toBe('CAPTAIN_NOT_IN_SQUAD');
     expect((await enter(t, ada, lions, [ada, ese]).expect(400)).body.details.code).toBe('NOT_A_PLAYER');
-    expect((await enter(t, ada, lions, [ada, bola, chi, dayo]).expect(400)).body.details.code).toBe('SQUAD_TOO_BIG');
+    expect((await enter(t, ada, lions, [ada]).expect(400)).body.details.code).toBe('SQUAD_TOO_SMALL'); // 2 a side
     const entry = (await enter(t, ada, lions, [ada, chi]).expect(201)).body;
     expect(entry).toMatchObject({ name: 'Lekki Lions', teamId: lions, status: 'FORMING', players: 2, isCaptain: true, left: FEE });
-    expect((await enter(t, ada, lions, [ada]).expect(409)).body.details.code).toBe('TEAM_ALREADY_ENTERED');
+    expect((await enter(t, ada, lions, [ada, bola]).expect(409)).body.details.code).toBe('TEAM_ALREADY_ENTERED');
 
     // Entering closed the request.
     expect((await ctx.agent.get(`/i-one/teams/${lions}/entry-requests`).set('Cookie', ada.cookie).expect(200)).body).toEqual([]);
@@ -146,15 +146,15 @@ describe('captain entries and asking the captain (e2e)', () => {
     const clash = (await enter(t, ese, tigers, [ese, chi]).expect(409)).body;
     expect(clash.details).toEqual({ code: 'PLAYER_IN_OTHER_ENTRY', players: [chi.id] });
     expect(clash.message).toMatch(/^chi_.* is already in another team in this tournament$/);
-    await enter(t, ese, tigers, [ese]).expect(201);
+    await enter(t, ese, tigers, [ese, femi]).expect(201);
 
     // Squad edits (captain only, team players only, never over squadSize, captain stays).
     expect((await squad(t, bola, entry._id, { add: [bola] }).expect(403)).body.details.code).toBe('CAPTAIN_ONLY');
     expect((await squad(t, ada, entry._id, { add: [ese] }).expect(400)).body.details.code).toBe('NOT_A_PLAYER');
     expect((await squad(t, ada, entry._id, { remove: [ada] }).expect(400)).body.details.code).toBe('CAPTAIN_CANNOT_LEAVE');
     expect((await squad(t, ada, entry._id, { add: [bola] }).expect(200)).body.players).toBe(3);
-    expect((await squad(t, ada, entry._id, { add: [dayo] }).expect(400)).body.details.code).toBe('SQUAD_TOO_BIG');
-    expect((await squad(t, ada, entry._id, { remove: [chi], add: [dayo] }).expect(200)).body.squad.map((p: { _id: string }) => p._id).sort())
+    expect((await squad(t, ada, entry._id, { add: [dayo] }).expect(200)).body.players).toBe(4); // no fixed squad size (squadSize 3 is ignored)
+    expect((await squad(t, ada, entry._id, { remove: [chi] }).expect(200)).body.squad.map((p: { _id: string }) => p._id).sort())
       .toEqual([ada.id, bola.id, dayo.id].sort());
 
     // The fee, paid in full from Ada's wallet → READY.

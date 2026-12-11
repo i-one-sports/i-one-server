@@ -12,12 +12,15 @@ import {
   TournamentStatus,
   TournamentTeamStatus,
   ClubStatus,
+  CLUB_MAX_PLAYERS,
   newJoinCode,
 } from '@app/common';
 import { PaymentOrchestrator } from 'src/billing/payments/payment.orchestrator';
 import { PaymentOutcome } from 'src/billing/payments/payment.types';
 import { TransactionRepository } from 'src/billing/repositories/transaction.repository';
 import { ClubRepository } from 'src/clubs/clubs.repository';
+import { NOTIFICATION_TYPE } from 'src/notifications/notification.types';
+import { TournamentAnnouncer } from './tournament-announcer';
 import { UserRepository } from 'src/users/users.repository';
 import { TournamentEntryRequestRepository } from './entry-requests/tournament-entry-request.repository';
 import { TeamRepository } from './teams.repository';
@@ -44,6 +47,14 @@ const duplicateOn = (error: unknown): string | null => {
 };
 
 const forbidden = (message: string, code: string) => new CustomHttpException(message, HttpStatus.FORBIDDEN, { code });
+// From entry until the last match (not before approval, not once it's over).
+const SQUAD_EDIT_STATUSES: TournamentStatus[] = [
+  TournamentStatus.OPEN,
+  TournamentStatus.AWAITING_DECISION,
+  TournamentStatus.TEAMS_LOCKED,
+  TournamentStatus.SCHEDULED,
+  TournamentStatus.LIVE,
+];
 const uniqueIds = (ids: string[]): Types.ObjectId[] => [...new Set(ids)].map(oid);
 
 const alreadyInTeam = () => conflict("You're already in a team in this tournament", 'ALREADY_IN_TEAM');
@@ -71,6 +82,7 @@ export class TournamentTeamsService {
     private readonly clubs: ClubRepository,
     private readonly requests: TournamentEntryRequestRepository,
     private readonly users: UserRepository,
+    private readonly announcer: TournamentAnnouncer,
     private readonly state: TournamentStateService,
     private readonly entries: TournamentEntriesService,
     private readonly orchestrator: PaymentOrchestrator,
@@ -115,7 +127,7 @@ export class TournamentTeamsService {
                 status: TournamentTeamStatus.FORMING,
                 active: true,
                 minPlayers: t.playersPerSide,
-                maxPlayers: t.squadSize,
+                maxPlayers: CLUB_MAX_PLAYERS,
                 pool: { target: t.entry.mode === TournamentFeeMode.PER_TEAM ? t.entry.amount : 0, paid: 0, reserved: 0 },
               },
             ],
@@ -152,7 +164,7 @@ export class TournamentTeamsService {
       if (duplicateOn(error)?.includes('players')) throw alreadyInTeam();
       throw error;
     }
-    if (!joined) throw conflict(`${team.name} is full (${team.maxPlayers} players)`, 'TEAM_FULL');
+    if (!joined) throw conflict(`${team.name} is full (${CLUB_MAX_PLAYERS} players)`, 'TEAM_FULL');
     // Joining by an entry code (old apps) also joins its club. The club caps
     // at the same 30 as a squad, so this only no-ops when already in.
     if (team.club) await this.clubs.addPlayer(team.club, player);
@@ -163,7 +175,8 @@ export class TournamentTeamsService {
 
   // ─── Entering with a club (captain only) ─────────────────────────────────
   // The club's captain enters it with a squad picked from its players (the
-  // captain included, at most squadSize). Takes one of the spots.
+  // captain included, at least playersPerSide, at most a team's 30 players).
+  // Takes one of the spots.
   async enter(tournamentId: string, userId: string, clubId: string, playerIds: string[]): Promise<MyTeamView> {
     const t = await this.openTournament(tournamentId);
     const me = oid(userId);
@@ -174,7 +187,9 @@ export class TournamentTeamsService {
     const squad = uniqueIds(playerIds);
     if (!squad.some((p) => p.equals(me))) throw bad('The squad must include you, the captain', 'CAPTAIN_NOT_IN_SQUAD');
     if (squad.some((p) => !club.players.some((c) => c.equals(p)))) throw bad('Everyone in the squad must be a player in the team', 'NOT_A_PLAYER');
-    if (squad.length > t.squadSize) throw bad(`A squad can have at most ${t.squadSize} players`, 'SQUAD_TOO_BIG');
+    if (squad.length < t.playersPerSide) {
+      throw bad(`Pick at least ${t.playersPerSide} players (the players on the pitch). Subs can be added any time.`, 'SQUAD_TOO_SMALL');
+    }
     if (await this.teams.findRaw().exists({ tournamentId: t._id, club: club._id, active: true }).exec()) {
       throw conflict(`${club.name} is already in this tournament`, 'TEAM_ALREADY_ENTERED');
     }
@@ -197,7 +212,7 @@ export class TournamentTeamsService {
                 status: TournamentTeamStatus.FORMING,
                 active: true,
                 minPlayers: t.playersPerSide,
-                maxPlayers: t.squadSize,
+                maxPlayers: CLUB_MAX_PLAYERS,
                 pool: { target: t.entry.mode === TournamentFeeMode.PER_TEAM ? t.entry.amount : 0, paid: 0, reserved: 0 },
               },
             ],
@@ -225,11 +240,14 @@ export class TournamentTeamsService {
     }
   }
 
-  // The captain changes the squad until entries close: `add` from the club's
-  // players, `remove` anyone but the captain. Whatever a removed player paid
-  // stays in the pool.
+  // The captain changes the squad while the tournament runs (from entry to the
+  // last match): `add` from the team's players, `remove` anyone but the
+  // captain. Whatever a removed player paid stays in the pool.
+  // While entries are open a squad can be short (READY ↔ FORMING follows it);
+  // once they've closed it never drops below playersPerSide and the entry's
+  // status never changes, so a playing team is never "not ready".
   async editSquad(tournamentId: string, entryId: string, userId: string, add: string[], remove: string[]): Promise<MyTeamView> {
-    const t = await this.openTournament(tournamentId);
+    const { t, entriesOpen } = await this.squadTournament(tournamentId);
     const team = await this.activeTeam(t, entryId);
     const me = oid(userId);
     if (!team.captain.equals(me)) throw forbidden('Only the team captain can change the squad', 'CAPTAIN_ONLY');
@@ -241,25 +259,45 @@ export class TournamentTeamsService {
       if (!club || adding.some((p) => !club.players.some((c) => c.equals(p)))) {
         throw bad('Everyone in the squad must be a player in the team', 'NOT_A_PLAYER');
       }
-      if (team.players.length - removing.length + adding.length > team.maxPlayers) {
-        throw bad(`A squad can have at most ${team.maxPlayers} players`, 'SQUAD_TOO_BIG');
-      }
       await this.assertFreeForTournament(t._id, adding);
     }
+    if (!entriesOpen && team.players.length + adding.length - removing.length < t.playersPerSide) throw this.squadTooSmall(t);
 
     const id = team._id as Types.ObjectId;
-    for (const p of removing) await this.teams.removePlayer(id, p);
-    for (const p of adding) {
-      try {
-        if (!(await this.teams.addPlayer(id, p))) throw conflict(`${team.name} is full (${team.maxPlayers} players)`, 'TEAM_FULL');
-      } catch (error) {
-        if (duplicateOn(error)?.includes('players')) throw conflict('That player is already in another team in this tournament', 'PLAYER_IN_OTHER_ENTRY');
-        throw error;
+    const added: Types.ObjectId[] = [];
+    const addAll = async () => {
+      for (const p of adding) {
+        try {
+          if (!(await this.teams.addPlayer(id, p))) throw conflict(`${team.name} is full (${CLUB_MAX_PLAYERS} players)`, 'TEAM_FULL');
+          added.push(p);
+        } catch (error) {
+          if (duplicateOn(error)?.includes('players')) throw conflict('That player is already in another team in this tournament', 'PLAYER_IN_OTHER_ENTRY');
+          throw error;
+        }
       }
+    };
+    const removeAll = async () => {
+      for (const p of removing) {
+        if (!(await this.teams.removePlayer(id, p, entriesOpen ? undefined : t.playersPerSide)) && !entriesOpen) throw this.squadTooSmall(t);
+      }
+    };
+    // Once entries have closed, add first so the squad never dips below the minimum.
+    try {
+      if (entriesOpen) {
+        await removeAll();
+        await addAll();
+      } else {
+        await addAll();
+        await removeAll();
+      }
+    } finally {
+      if (entriesOpen) {
+        await this.teams.markFormingIfShort(id);
+        await this.teams.markReadyIfComplete(id);
+      }
+      await this.state.publish(t._id, 'registration.updated');
+      await this.announceAdded(t, team, added);
     }
-    await this.teams.markFormingIfShort(id);
-    await this.teams.markReadyIfComplete(id);
-    await this.state.publish(t._id, 'registration.updated');
     return this.mine(tournamentId, userId);
   }
 
@@ -287,10 +325,11 @@ export class TournamentTeamsService {
     );
   }
 
-  // A player leaves, or the captain removes them. Whatever they paid stays
-  // in the team's pool. The captain can't leave: they withdraw the team.
+  // A player leaves the squad, or the captain removes them, while the
+  // tournament runs (same rules as editSquad). Whatever they paid stays in the
+  // team's pool. The captain can't leave: they withdraw the team.
   async removePlayer(tournamentId: string, teamId: string, actorId: string, playerId: string): Promise<{ removed: true }> {
-    const t = await this.openTournament(tournamentId);
+    const { t, entriesOpen } = await this.squadTournament(tournamentId);
     const team = await this.activeTeam(t, teamId);
     const actor = oid(actorId);
     const player = oid(playerId);
@@ -298,10 +337,48 @@ export class TournamentTeamsService {
       throw new CustomHttpException('Only the captain can remove other players', HttpStatus.FORBIDDEN);
     }
     if (team.captain.equals(player)) throw bad("The captain can't leave — withdraw the team instead", 'CAPTAIN_CANNOT_LEAVE');
-    if (!(await this.teams.removePlayer(team._id as Types.ObjectId, player))) throw notFound('Player');
-    await this.teams.markFormingIfShort(team._id as Types.ObjectId);
+    if (!team.players.some((p) => p.equals(player))) throw notFound('Player');
+    if (!(await this.teams.removePlayer(team._id as Types.ObjectId, player, entriesOpen ? undefined : t.playersPerSide))) {
+      if (!entriesOpen) throw this.squadTooSmall(t);
+      throw notFound('Player');
+    }
+    if (entriesOpen) await this.teams.markFormingIfShort(team._id as Types.ObjectId);
     await this.state.publish(t._id, 'registration.updated');
     return { removed: true };
+  }
+
+  // Squad changes run from entry until the last match.
+  private async squadTournament(id: string): Promise<{ t: Tournament; entriesOpen: boolean }> {
+    const t = await this.tournaments.findRaw().findById(oid(id)).lean<Tournament>().exec();
+    if (!t || t.status === S.DRAFT || t.status === S.PENDING_PITCH_APPROVAL) throw notFound('Tournament');
+    if (!SQUAD_EDIT_STATUSES.includes(t.status)) throw bad('This tournament is over: squads can no longer change', 'TOURNAMENT_OVER');
+    return { t, entriesOpen: t.status === S.OPEN && new Date(t.entry.closesAt) > new Date() };
+  }
+
+  private squadTooSmall(t: Tournament) {
+    return bad(`A squad needs at least ${t.playersPerSide} players (the players on the pitch)`, 'SQUAD_TOO_SMALL');
+  }
+
+  // "You've been added to Lekki Lions' squad for Island Christmas Cup."
+  private async announceAdded(t: Tournament, team: Team, added: Types.ObjectId[]): Promise<void> {
+    if (!added.length) return;
+    const minute = Math.floor(Date.now() / 60_000);
+    await this.announcer.announce(
+      t,
+      added.map((to) => ({
+        to,
+        type: NOTIFICATION_TYPE.TOURNAMENT_ENTRY_UPDATE,
+        title: `You're in the ${team.name} squad`,
+        body: `You've been added to the ${team.name} squad for ${t.name}.`,
+        key: `squad-added:${team._id}:${to}:${minute}`,
+        payload: { entryId: (team._id as Types.ObjectId).toString() },
+        email: {
+          decision: `You're in the ${team.name} squad`,
+          reasonLine: `Your captain added you to the ${team.name} squad for ${t.name}.`,
+          nextLine: 'Your captain picks the team sheet before each match. Check the fixtures in i-One.',
+        },
+      })),
+    );
   }
 
   // The captain pulls the team out before entries close: its spot frees up
