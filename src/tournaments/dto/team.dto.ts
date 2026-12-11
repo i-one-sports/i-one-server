@@ -1,4 +1,4 @@
-import { IsDate, IsEnum, IsInt, IsOptional, IsString, Matches, Max, MaxLength, Min, MinLength } from 'class-validator';
+import { ArrayMaxSize, ArrayMinSize, IsArray, IsDate, IsEnum, IsInt, IsMongoId, IsOptional, IsString, Matches, Max, MaxLength, Min, MinLength } from 'class-validator';
 import { Type } from 'class-transformer';
 import { PaymentMethod } from '@app/common';
 
@@ -40,4 +40,40 @@ export class ExtendEntriesDto {
   @Type(() => Date)
   @IsDate()
   closesAt: Date;
+}
+
+// The captain enters a team that lives on (/teams) with a squad of its players.
+export class EnterTournamentDto {
+  @IsMongoId()
+  teamId: string;
+
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(30)
+  @IsMongoId({ each: true })
+  playerIds: string[];
+}
+
+export class EditSquadDto {
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(30)
+  @IsMongoId({ each: true })
+  add?: string[];
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(30)
+  @IsMongoId({ each: true })
+  remove?: string[];
+}
+
+export class AskCaptainDto {
+  @IsMongoId()
+  teamId: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  note?: string;
 }

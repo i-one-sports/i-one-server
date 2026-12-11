@@ -18,6 +18,8 @@ import { PaymentOrchestrator } from 'src/billing/payments/payment.orchestrator';
 import { PaymentOutcome } from 'src/billing/payments/payment.types';
 import { TransactionRepository } from 'src/billing/repositories/transaction.repository';
 import { ClubRepository } from 'src/clubs/clubs.repository';
+import { UserRepository } from 'src/users/users.repository';
+import { TournamentEntryRequestRepository } from './entry-requests/tournament-entry-request.repository';
 import { TeamRepository } from './teams.repository';
 import { TournamentRepository } from './tournaments.repository';
 import { TournamentStateService } from './tournament-state.service';
@@ -40,6 +42,9 @@ const duplicateOn = (error: unknown): string | null => {
   const e = error as { code?: number; keyPattern?: Record<string, unknown> };
   return e?.code === 11000 ? Object.keys(e.keyPattern ?? {}).join(',') : null;
 };
+
+const forbidden = (message: string, code: string) => new CustomHttpException(message, HttpStatus.FORBIDDEN, { code });
+const uniqueIds = (ids: string[]): Types.ObjectId[] => [...new Set(ids)].map(oid);
 
 const alreadyInTeam = () => conflict("You're already in a team in this tournament", 'ALREADY_IN_TEAM');
 
@@ -64,6 +69,8 @@ export class TournamentTeamsService {
     private readonly tournaments: TournamentRepository,
     private readonly teams: TeamRepository,
     private readonly clubs: ClubRepository,
+    private readonly requests: TournamentEntryRequestRepository,
+    private readonly users: UserRepository,
     private readonly state: TournamentStateService,
     private readonly entries: TournamentEntriesService,
     private readonly orchestrator: PaymentOrchestrator,
@@ -152,6 +159,132 @@ export class TournamentTeamsService {
     await this.teams.markReadyIfComplete(joined._id as Types.ObjectId);
     await this.state.publish(t._id, 'registration.updated');
     return this.mine(tournamentId, userId);
+  }
+
+  // ─── Entering with a club (captain only) ─────────────────────────────────
+  // The club's captain enters it with a squad picked from its players (the
+  // captain included, at most squadSize). Takes one of the spots.
+  async enter(tournamentId: string, userId: string, clubId: string, playerIds: string[]): Promise<MyTeamView> {
+    const t = await this.openTournament(tournamentId);
+    const me = oid(userId);
+    const club = await this.clubs.findById(oid(clubId));
+    if (!club || club.status !== ClubStatus.ACTIVE) throw notFound('Team');
+    if (!club.captain.equals(me)) throw forbidden('Only the team captain can enter the team', 'CAPTAIN_ONLY');
+
+    const squad = uniqueIds(playerIds);
+    if (!squad.some((p) => p.equals(me))) throw bad('The squad must include you, the captain', 'CAPTAIN_NOT_IN_SQUAD');
+    if (squad.some((p) => !club.players.some((c) => c.equals(p)))) throw bad('Everyone in the squad must be a player in the team', 'NOT_A_PLAYER');
+    if (squad.length > t.squadSize) throw bad(`A squad can have at most ${t.squadSize} players`, 'SQUAD_TOO_BIG');
+    if (await this.teams.findRaw().exists({ tournamentId: t._id, club: club._id, active: true }).exec()) {
+      throw conflict(`${club.name} is already in this tournament`, 'TEAM_ALREADY_ENTERED');
+    }
+    await this.assertFreeForTournament(t._id, squad);
+
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const team = await this.connection.transaction(async (tx) => {
+          const [created] = await this.teams.findRaw().create(
+            [
+              {
+                _id: new Types.ObjectId(),
+                name: club.name,
+                logo: club.logo,
+                players: squad,
+                captain: me,
+                code: newJoinCode(),
+                tournamentId: t._id,
+                club: club._id,
+                status: TournamentTeamStatus.FORMING,
+                active: true,
+                minPlayers: t.playersPerSide,
+                maxPlayers: t.squadSize,
+                pool: { target: t.entry.mode === TournamentFeeMode.PER_TEAM ? t.entry.amount : 0, paid: 0, reserved: 0 },
+              },
+            ],
+            { session: tx },
+          );
+          if (!(await this.tournaments.claimSlot(t._id, created._id as Types.ObjectId, new Date(), tx))) {
+            throw conflict('Every spot in this tournament is taken', 'TOURNAMENT_FULL');
+          }
+          return created;
+        });
+        await this.teams.markReadyIfComplete(team._id as Types.ObjectId);
+        await this.requests.closeOnEntry(t._id, club._id);
+        await this.state.publish(t._id, 'registration.updated');
+        return this.mine(tournamentId, userId);
+      } catch (error) {
+        const on = duplicateOn(error);
+        if (on?.includes('players')) {
+          await this.assertFreeForTournament(t._id, squad); // names who, if still taken
+          throw conflict('Someone in the squad is already in another team in this tournament', 'PLAYER_IN_OTHER_ENTRY');
+        }
+        if (on?.includes('club')) throw conflict(`${club.name} is already in this tournament`, 'TEAM_ALREADY_ENTERED');
+        if (on === 'code' && attempt < 3) continue;
+        throw error;
+      }
+    }
+  }
+
+  // The captain changes the squad until entries close: `add` from the club's
+  // players, `remove` anyone but the captain. Whatever a removed player paid
+  // stays in the pool.
+  async editSquad(tournamentId: string, entryId: string, userId: string, add: string[], remove: string[]): Promise<MyTeamView> {
+    const t = await this.openTournament(tournamentId);
+    const team = await this.activeTeam(t, entryId);
+    const me = oid(userId);
+    if (!team.captain.equals(me)) throw forbidden('Only the team captain can change the squad', 'CAPTAIN_ONLY');
+    const adding = uniqueIds(add).filter((p) => !team.players.some((x) => x.equals(p)));
+    const removing = uniqueIds(remove).filter((p) => team.players.some((x) => x.equals(p)));
+    if (removing.some((p) => p.equals(team.captain))) throw bad("The captain can't leave the squad — withdraw the team instead", 'CAPTAIN_CANNOT_LEAVE');
+    if (adding.length) {
+      const club = team.club ? await this.clubs.findById(team.club) : null;
+      if (!club || adding.some((p) => !club.players.some((c) => c.equals(p)))) {
+        throw bad('Everyone in the squad must be a player in the team', 'NOT_A_PLAYER');
+      }
+      if (team.players.length - removing.length + adding.length > team.maxPlayers) {
+        throw bad(`A squad can have at most ${team.maxPlayers} players`, 'SQUAD_TOO_BIG');
+      }
+      await this.assertFreeForTournament(t._id, adding);
+    }
+
+    const id = team._id as Types.ObjectId;
+    for (const p of removing) await this.teams.removePlayer(id, p);
+    for (const p of adding) {
+      try {
+        if (!(await this.teams.addPlayer(id, p))) throw conflict(`${team.name} is full (${team.maxPlayers} players)`, 'TEAM_FULL');
+      } catch (error) {
+        if (duplicateOn(error)?.includes('players')) throw conflict('That player is already in another team in this tournament', 'PLAYER_IN_OTHER_ENTRY');
+        throw error;
+      }
+    }
+    await this.teams.markFormingIfShort(id);
+    await this.teams.markReadyIfComplete(id);
+    await this.state.publish(t._id, 'registration.updated');
+    return this.mine(tournamentId, userId);
+  }
+
+  // 409 naming who is already in another active entry of this tournament.
+  private async assertFreeForTournament(tournamentId: Types.ObjectId, players: Types.ObjectId[]): Promise<void> {
+    const taken = await this.teams
+      .findRaw()
+      .find({ tournamentId, active: true, players: { $in: players } })
+      .select('players')
+      .lean<Array<{ players: Types.ObjectId[] }>>()
+      .exec();
+    const busy = players.filter((p) => taken.some((e) => e.players.some((x) => x.equals(p))));
+    if (!busy.length) return;
+    const users = await this.users
+      .findRaw()
+      .find({ _id: { $in: busy } })
+      .select('firstName lastName nickname')
+      .lean<Array<{ _id: Types.ObjectId; firstName?: string; lastName?: string; nickname?: string }>>()
+      .exec();
+    const names = users.map((u) => u.nickname || [u.firstName, u.lastName].filter(Boolean).join(' ') || 'A player');
+    throw new CustomHttpException(
+      `${names.join(', ')} ${names.length === 1 ? 'is' : 'are'} already in another team in this tournament`,
+      HttpStatus.CONFLICT,
+      { code: 'PLAYER_IN_OTHER_ENTRY', players: busy.map(String) },
+    );
   }
 
   // A player leaves, or the captain removes them. Whatever they paid stays

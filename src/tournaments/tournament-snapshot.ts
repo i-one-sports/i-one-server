@@ -22,7 +22,8 @@ import { StandingTable, tablesFor } from './matches/standings';
 // A registered team as anyone may see it: no people, just the name, how
 // many players it has and how much of its entry fee is paid (kobo).
 export interface TeamSummary {
-  _id: string;
+  _id: string; // the entry (use it under /tournaments/:id/entries)
+  teamId: string | null; // the team that lives on (/teams/:teamId)
   name: string;
   status: TournamentTeamStatus;
   players: number;
@@ -33,6 +34,7 @@ export interface TeamSummary {
 
 export const toTeamSummary = (team: Team): TeamSummary => ({
   _id: team._id.toString(),
+  teamId: team.club?.toString() ?? null,
   name: team.name,
   status: team.status,
   players: team.players?.length ?? 0,
