@@ -81,6 +81,13 @@ describe('guest views', () => {
     expect(personalKeysIn(page)).toEqual([]);
   });
 
+  it('session: phase by the server clock (a cancelled one is ended)', () => {
+    const later = new Date(Date.now() + 60 * 60 * 1000);
+    expect(toGuestSession({ status: 'OPEN', startTime: later, members: [] }).phase).toBe('upcoming');
+    expect(toGuestSession({ status: 'CANCELLED', startTime: later, members: [] }).phase).toBe('ended');
+    expect(toGuestSession({ members: [] }).phase).toBeNull();
+  });
+
   it('session: an unpopulated location stays an id', () => {
     const locationId = new Types.ObjectId();
     expect(toGuestSession({ location: locationId, members: [] }).location).toBe(locationId.toString());

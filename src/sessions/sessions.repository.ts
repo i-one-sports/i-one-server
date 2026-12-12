@@ -58,6 +58,7 @@ export class SessionRepository extends AbstractRepository<Session> {
         requiresPass: true,
         status: SESSION_STATUS.OPEN,
         finished: { $ne: true },
+        startTime: { $gt: now }, // no joining after kick-off, so no holding a spot either
         isFull: { $ne: true },
         members: { $ne: userId },
         $expr: roomForExpr(userId, now),

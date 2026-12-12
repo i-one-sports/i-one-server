@@ -12,10 +12,19 @@ import {
 import { SessionsService } from './sessions.service';
 import { MonthlyPassService } from 'src/billing/services/monthly-pass.service';
 import { SetsService } from 'src/sets/sets.service';
+import { SESSION_WHEN } from './session-window';
 
 import { PitchAvailabilityService } from 'src/locations/availability/pitch-availability.service';
 
+// Pins only the clock; real timers keep running so awaited work still settles.
+const pinClock = (now: Date) =>
+  jest.useFakeTimers({
+    now,
+    doNotFake: ['nextTick', 'setImmediate', 'clearImmediate', 'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout', 'queueMicrotask', 'hrtime', 'performance'],
+  });
+
 describe('SessionsService', () => {
+  afterEach(() => jest.useRealTimers());
   let availability: { changed: jest.Mock };
   let service: SessionsService;
   let sessionRepository: {
@@ -315,19 +324,23 @@ describe('SessionsService', () => {
   });
 
   describe('joinSession', () => {
+    const now = new Date('2026-12-01T10:00:00.000Z');
+    const kickOff = new Date('2026-12-01T17:00:00.000Z');
+    beforeEach(() => pinClock(now));
+
     it('adds a user, updates currentSession, and leaves payment untouched while not full', async () => {
       const existingMember = new Types.ObjectId();
       sessionRepository.findOne.mockResolvedValue({
         _id: sessionId,
         members: [existingMember],
         maxNumber: 4,
-        isFull: false,
+        isFull: false, startTime: kickOff,
       });
       sessionRepository.findOneAndUpdate.mockResolvedValue({
         _id: sessionId,
         members: [existingMember, userId],
         maxNumber: 4,
-        isFull: false,
+        isFull: false, startTime: kickOff,
       });
 
       await expect(
@@ -339,6 +352,10 @@ describe('SessionsService', () => {
       expect(sessionRepository.findOneAndUpdate).toHaveBeenCalledWith(
         {
           _id: sessionId.toString(),
+          // still open and not kicked off yet, in the same write
+          status: { $nin: [SESSION_STATUS.CANCELLED, SESSION_STATUS.REFUNDED, SESSION_STATUS.COMPLETED] },
+          finished: { $ne: true },
+          startTime: { $gt: now },
           isFull: { $ne: true },
           members: { $ne: userId.toString() },
           // room = members + other players' unexpired buy-to-join holds < maxNumber
@@ -354,8 +371,8 @@ describe('SessionsService', () => {
 
     it('a racing joiner who lost the last spot gets "Session is full"', async () => {
       sessionRepository.findOne
-        .mockResolvedValueOnce({ _id: sessionId, members: [new Types.ObjectId()], maxNumber: 2, isFull: false })
-        .mockResolvedValueOnce({ _id: sessionId, members: [new Types.ObjectId(), new Types.ObjectId()], maxNumber: 2, isFull: true });
+        .mockResolvedValueOnce({ _id: sessionId, members: [new Types.ObjectId()], maxNumber: 2, isFull: false, startTime: kickOff })
+        .mockResolvedValueOnce({ _id: sessionId, members: [new Types.ObjectId(), new Types.ObjectId()], maxNumber: 2, isFull: true, startTime: kickOff });
       sessionRepository.findOneAndUpdate.mockResolvedValue(null);
 
       await expect(service.joinSession(userId.toString(), sessionId.toString())).rejects.toMatchObject({
@@ -369,7 +386,7 @@ describe('SessionsService', () => {
         _id: sessionId,
         members: [userId],
         maxNumber: 4,
-        isFull: false,
+        isFull: false, startTime: kickOff,
       });
 
       await expect(
@@ -384,20 +401,20 @@ describe('SessionsService', () => {
         location: locationId,
         members: [existingMember],
         maxNumber: 2,
-        isFull: false,
+        isFull: false, startTime: kickOff,
       });
       const full = {
         _id: sessionId,
         location: locationId,
         members: [existingMember, userId],
         maxNumber: 2,
-        isFull: true,
+        isFull: true, startTime: kickOff,
         paymentRequired: true,
         paymentMode: SESSION_PAYMENT_MODE.PER_PERSON,
         paymentAmount: 5000,
       };
       sessionRepository.findOneAndUpdate
-        .mockResolvedValueOnce({ ...full, isFull: false }) // joined, taking the last spot
+        .mockResolvedValueOnce({ ...full, isFull: false, startTime: kickOff }) // joined, taking the last spot
         .mockResolvedValueOnce(full) // this join flips isFull
         .mockResolvedValueOnce({ _id: sessionId });
       locationRepository.findOne.mockResolvedValue({
@@ -426,11 +443,11 @@ describe('SessionsService', () => {
     it('a free session makes its teams the moment it fills', async () => {
       const existingMember = new Types.ObjectId();
       sessionRepository.findOne.mockResolvedValue({
-        _id: sessionId, location: locationId, members: [existingMember], maxNumber: 2, isFull: false,
+        _id: sessionId, location: locationId, members: [existingMember], maxNumber: 2, isFull: false, startTime: kickOff,
       });
       sessionRepository.findOneAndUpdate
-        .mockResolvedValueOnce({ _id: sessionId, members: [existingMember, userId], maxNumber: 2, isFull: false, paymentRequired: false })
-        .mockResolvedValueOnce({ _id: sessionId, members: [existingMember, userId], maxNumber: 2, isFull: true, paymentRequired: false });
+        .mockResolvedValueOnce({ _id: sessionId, members: [existingMember, userId], maxNumber: 2, isFull: false, startTime: kickOff, paymentRequired: false })
+        .mockResolvedValueOnce({ _id: sessionId, members: [existingMember, userId], maxNumber: 2, isFull: true, startTime: kickOff, paymentRequired: false });
 
       await service.joinSession(userId.toString(), sessionId.toString());
 
@@ -441,10 +458,10 @@ describe('SessionsService', () => {
 
     it('a free session that is not full yet makes no teams', async () => {
       sessionRepository.findOne.mockResolvedValue({
-        _id: sessionId, members: [new Types.ObjectId()], maxNumber: 4, isFull: false,
+        _id: sessionId, members: [new Types.ObjectId()], maxNumber: 4, isFull: false, startTime: kickOff,
       });
       sessionRepository.findOneAndUpdate.mockResolvedValue({
-        _id: sessionId, members: [new Types.ObjectId(), userId], maxNumber: 4, isFull: false, paymentRequired: false,
+        _id: sessionId, members: [new Types.ObjectId(), userId], maxNumber: 4, isFull: false, startTime: kickOff, paymentRequired: false,
       });
 
       await service.joinSession(userId.toString(), sessionId.toString());
@@ -455,16 +472,137 @@ describe('SessionsService', () => {
     it('a failed team allocation never fails the join', async () => {
       const existingMember = new Types.ObjectId();
       sessionRepository.findOne.mockResolvedValue({
-        _id: sessionId, members: [existingMember], maxNumber: 2, isFull: false,
+        _id: sessionId, members: [existingMember], maxNumber: 2, isFull: false, startTime: kickOff,
       });
       sessionRepository.findOneAndUpdate
-        .mockResolvedValueOnce({ _id: sessionId, members: [existingMember, userId], maxNumber: 2, isFull: false, paymentRequired: false })
-        .mockResolvedValueOnce({ _id: sessionId, members: [existingMember, userId], maxNumber: 2, isFull: true, paymentRequired: false });
+        .mockResolvedValueOnce({ _id: sessionId, members: [existingMember, userId], maxNumber: 2, isFull: false, startTime: kickOff, paymentRequired: false })
+        .mockResolvedValueOnce({ _id: sessionId, members: [existingMember, userId], maxNumber: 2, isFull: true, startTime: kickOff, paymentRequired: false });
       setsService.createSet.mockRejectedValue(new Error('db blip'));
 
       await expect(service.joinSession(userId.toString(), sessionId.toString())).resolves.toMatchObject({
         message: 'User successfully joined session',
       });
+    });
+
+    const refusal = (promise: Promise<unknown>) =>
+      promise.then(
+        () => null,
+        (e: CustomHttpException) => ({ status: e.getStatus(), message: e.message }),
+      );
+
+    it('no joining after kick-off, even with spots left', async () => {
+      sessionRepository.findOne.mockResolvedValue({
+        _id: sessionId, members: [new Types.ObjectId()], maxNumber: 4, isFull: false, status: SESSION_STATUS.OPEN,
+        startTime: now, stopTime: new Date('2026-12-01T11:00:00.000Z'),
+      });
+
+      await expect(refusal(service.joinSession(userId.toString(), sessionId.toString()))).resolves.toEqual({
+        status: HttpStatus.BAD_REQUEST, message: 'Session has already started',
+      });
+      expect(sessionRepository.findOneAndUpdate).not.toHaveBeenCalled();
+    });
+
+    it.each([SESSION_STATUS.CANCELLED, SESSION_STATUS.REFUNDED, SESSION_STATUS.COMPLETED])(
+      'no joining a %s session, even before its start time',
+      async (status) => {
+        sessionRepository.findOne.mockResolvedValue({
+          _id: sessionId, members: [new Types.ObjectId()], maxNumber: 4, isFull: false, status, startTime: kickOff,
+        });
+
+        await expect(refusal(service.joinSession(userId.toString(), sessionId.toString()))).resolves.toEqual({
+          status: HttpStatus.BAD_REQUEST, message: 'Session is no longer open',
+        });
+        expect(sessionRepository.findOneAndUpdate).not.toHaveBeenCalled();
+      },
+    );
+
+    it('no joining a session that has no start time yet', async () => {
+      sessionRepository.findOne.mockResolvedValue({ _id: sessionId, members: [new Types.ObjectId()], maxNumber: 4, isFull: false });
+
+      await expect(refusal(service.joinSession(userId.toString(), sessionId.toString()))).resolves.toEqual({
+        status: HttpStatus.BAD_REQUEST, message: 'Session has not been configured yet',
+      });
+    });
+
+    it('cancelled between the read and the write: told it is no longer open, not that it is full', async () => {
+      const open = { _id: sessionId, members: [new Types.ObjectId()], maxNumber: 4, isFull: false, status: SESSION_STATUS.OPEN, startTime: kickOff };
+      sessionRepository.findOne
+        .mockResolvedValueOnce(open)
+        .mockResolvedValueOnce({ ...open, status: SESSION_STATUS.CANCELLED });
+      sessionRepository.findOneAndUpdate.mockResolvedValue(null);
+
+      await expect(refusal(service.joinSession(userId.toString(), sessionId.toString()))).resolves.toEqual({
+        status: HttpStatus.BAD_REQUEST, message: 'Session is no longer open',
+      });
+      expect(userRepository.findOneAndUpdate).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('session lists (?when=)', () => {
+    const now = new Date('2026-12-12T18:00:00.000Z');
+    const open = { status: { $nin: [SESSION_STATUS.CANCELLED, SESSION_STATUS.REFUNDED, SESSION_STATUS.COMPLETED] }, finished: { $ne: true } };
+    let find: jest.Mock;
+    let countDocuments: jest.Mock;
+    let rows: Record<string, unknown>[];
+
+    beforeEach(() => {
+      pinClock(now);
+      rows = [];
+      const chain: Record<string, jest.Mock> = {};
+      for (const step of ['populate', 'skip', 'limit', 'sort']) chain[step] = jest.fn(() => chain);
+      chain.lean = jest.fn(() => Promise.resolve(rows));
+      find = jest.fn(() => chain);
+      countDocuments = jest.fn().mockResolvedValue(0);
+      sessionRepository.findRaw.mockReturnValue({ find, countDocuments });
+    });
+
+    it('GET /sessions/all defaults to upcoming: no ended, cancelled or live sessions', async () => {
+      await service.viewAllSessions(1, 6);
+      expect(find).toHaveBeenCalledWith({ ...open, startTime: { $gt: now } });
+      expect(countDocuments).toHaveBeenCalledWith({ ...open, startTime: { $gt: now } });
+    });
+
+    it('GET /sessions/all?when=live', async () => {
+      await service.viewAllSessions(1, 6, SESSION_WHEN.LIVE);
+      expect(find).toHaveBeenCalledWith({ ...open, startTime: { $lte: now }, stopTime: { $gt: now } });
+    });
+
+    it('each session carries its phase by the server clock', async () => {
+      rows = [
+        { _id: 'a', status: SESSION_STATUS.OPEN, startTime: new Date('2026-12-12T19:00:00Z'), stopTime: new Date('2026-12-12T20:00:00Z') },
+        { _id: 'b', status: SESSION_STATUS.OPEN, startTime: new Date('2026-12-12T17:30:00Z'), stopTime: new Date('2026-12-12T18:30:00Z') },
+        { _id: 'c', status: SESSION_STATUS.CANCELLED, startTime: new Date('2026-12-12T19:00:00Z'), stopTime: new Date('2026-12-12T20:00:00Z') },
+      ];
+      const result = await service.viewAllSessions(1, 6, SESSION_WHEN.ALL);
+      expect(result.sessions.map((s) => s.phase)).toEqual(['upcoming', 'live', 'ended']);
+    });
+
+    it('GET /sessions/by-location keeps the day range and adds the window', async () => {
+      await service.getSessionsByLocationAndDate(locationId.toString(), '2026-12-12');
+      expect(find).toHaveBeenCalledWith({
+        $and: [
+          { location: locationId, startTime: { $gte: new Date('2026-12-11T23:00:00.000Z'), $lte: new Date('2026-12-12T22:59:59.999Z') } },
+          { ...open, startTime: { $gt: now } },
+        ],
+      });
+    });
+
+    it('GET /sessions/nearby-sessions only looks at sessions in the window', async () => {
+      locationRepository.find.mockResolvedValue([{ _id: locationId }]);
+      sessionRepository.find.mockResolvedValue([]);
+
+      await expect(service.findNearbySessionMatches(3.4, 6.5)).resolves.toEqual([]);
+      expect(sessionRepository.find).toHaveBeenCalledWith({ location: { $in: [locationId] }, ...open, startTime: { $gt: now } });
+    });
+
+    it('nearby matches carry their session phase', async () => {
+      locationRepository.find.mockResolvedValue([{ _id: locationId }]);
+      sessionRepository.find.mockResolvedValue([{ _id: sessionId }]);
+      const session = { _id: sessionId, status: SESSION_STATUS.OPEN, startTime: new Date('2026-12-12T17:00:00Z'), stopTime: new Date('2026-12-12T19:00:00Z') };
+      matchRepository.findRaw.mockReturnValue({ aggregate: jest.fn().mockResolvedValue([{ _id: 'm1', session }]) });
+
+      const [match] = await service.findNearbySessionMatches(3.4, 6.5, SESSION_WHEN.LIVE);
+      expect(match.session).toMatchObject({ _id: sessionId, phase: 'live' });
     });
   });
 
@@ -912,18 +1050,23 @@ describe('SessionsService', () => {
 
   describe('getSessionsByLocationAndDate', () => {
     it('returns the Lagos calendar day (23:00 UTC the day before → 22:59:59.999 UTC)', async () => {
-      const chain: any = { populate: () => chain, sort: () => Promise.resolve([]) };
+      const chain: any = { populate: () => chain, sort: () => chain, lean: () => Promise.resolve([]) };
       const find = jest.fn(() => chain);
       sessionRepository.findRaw.mockReturnValue({ find });
 
-      await service.getSessionsByLocationAndDate(locationId.toString(), '2026-05-04');
+      await service.getSessionsByLocationAndDate(locationId.toString(), '2026-05-04', SESSION_WHEN.ALL);
 
       expect(find).toHaveBeenCalledWith({
-        location: locationId,
-        startTime: {
-          $gte: new Date('2026-05-03T23:00:00.000Z'),
-          $lte: new Date('2026-05-04T22:59:59.999Z'),
-        },
+        $and: [
+          {
+            location: locationId,
+            startTime: {
+              $gte: new Date('2026-05-03T23:00:00.000Z'),
+              $lte: new Date('2026-05-04T22:59:59.999Z'),
+            },
+          },
+          {},
+        ],
       });
     });
   });
@@ -955,6 +1098,7 @@ describe('SessionsService', () => {
       );
 
     beforeEach(() => {
+      pinClock(new Date('2026-12-01T00:00:00.000Z')); // before the sessions' start
       captainsService.isCaptain.mockResolvedValue(true);
       locationRepository.findOne.mockResolvedValue(monthlyPitch);
     });

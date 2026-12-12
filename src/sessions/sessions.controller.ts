@@ -1,10 +1,12 @@
 import {
   Body,
   Controller,
+  DefaultValuePipe,
   Delete,
   Get,
   Header,
   Param,
+  ParseEnumPipe,
   Patch,
   Post,
   Query,
@@ -26,6 +28,10 @@ import {
 import { CanViewSessionPaymentsGuard } from 'src/billing/guards/can-view-session-payments.guard';
 import { GuestReadable } from 'src/auth/decorators/guest-readable.decorator';
 import { toGuestMatch, toGuestSession, toGuestSessionList } from 'src/guest/guest-views';
+import { SESSION_WHEN } from './session-window';
+
+// `?when=upcoming|live|past|all`, upcoming when left out; anything else is a 400.
+const WhenQuery = () => Query('when', new DefaultValuePipe(SESSION_WHEN.UPCOMING), new ParseEnumPipe(SESSION_WHEN));
 
 type SessionStreamMessage =
   | { type: 'session_snapshot'; snapshot: SessionSnapshot; timestamp: number }
@@ -46,9 +52,10 @@ export class SessionsController {
   async findNearbySessionMatches(
     @Query('lng') lng: number,
     @Query('lat') lat: number,
+    @WhenQuery() when: SESSION_WHEN,
     @CurrentUser() user: User | undefined,
   ) {
-    const matches = await this.sessionsService.findNearbySessionMatches(lng, lat);
+    const matches = await this.sessionsService.findNearbySessionMatches(lng, lat, when);
     return user ? matches : matches.map(toGuestMatch);
   }
 
@@ -58,8 +65,9 @@ export class SessionsController {
     @CurrentUser() user: User | undefined,
     @Query('page') page: number = 1,
     @Query('limit') limit: number = 6,
+    @WhenQuery() when: SESSION_WHEN,
   ) {
-    const result = await this.sessionsService.viewAllSessions(page, limit);
+    const result = await this.sessionsService.viewAllSessions(page, limit, when);
     return user ? result : toGuestSessionList(result);
   }
 
@@ -100,9 +108,10 @@ export class SessionsController {
   async getSessionsByLocationAndDate(
     @Param('locationId') locationId: string,
     @Query('date') date: string,
+    @WhenQuery() when: SESSION_WHEN,
     @CurrentUser() user: User | undefined,
   ) {
-    const sessions = await this.sessionsService.getSessionsByLocationAndDate(locationId, date);
+    const sessions = await this.sessionsService.getSessionsByLocationAndDate(locationId, date, when);
     return user ? sessions : sessions.map(toGuestSession);
   }
 
