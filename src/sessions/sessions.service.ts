@@ -34,10 +34,15 @@ import { NOTIFICATION_CHANNEL, NOTIFICATION_TYPE } from 'src/notifications/notif
 import { CacheService } from 'src/cache/cache.service';
 import { SetsService } from 'src/sets/sets.service';
 import { SessionEmailInput, sessionEmailDetails, sessionWhen } from './session-email-details';
+import { PhaseFields, SESSION_WHEN, sessionPhase, sessionWhenFilter, withPhase } from './session-window';
 import { OpeningHours, withinOpeningHours } from 'src/locations/opening-hours';
 import { TournamentRepository } from 'src/tournaments/tournaments.repository';
 
 import { PitchAvailabilityService } from 'src/locations/availability/pitch-availability.service';
+
+// A match from the nearby-sessions aggregation, with its session joined in.
+type NearbyMatch = Record<string, unknown> & { session?: PhaseFields & Record<string, unknown> };
+
 @Injectable()
 export class SessionsService implements OnModuleInit {
   private readonly logger = new Logger(SessionsService.name);
@@ -237,6 +242,22 @@ export class SessionsService implements OnModuleInit {
     );
   }
 
+  // Why a player can't join this session right now, apart from it being
+  // full: only sessions that are still open and haven't kicked off take
+  // joins. null when it can be joined.
+  private whyNotJoinable(session: PhaseFields, now: Date): CustomHttpException | null {
+    switch (sessionPhase(session, now)) {
+      case 'upcoming':
+        return null;
+      case null:
+        return new CustomHttpException('Session has not been configured yet', HttpStatus.BAD_REQUEST);
+      case 'live':
+        return new CustomHttpException('Session has already started', HttpStatus.BAD_REQUEST);
+      case 'ended':
+        return new CustomHttpException('Session is no longer open', HttpStatus.BAD_REQUEST);
+    }
+  }
+
   private async completeHeldJoin(pass: MonthlyPassRow): Promise<void> {
     if (!pass.holdSessionId) return;
     const sessionId = pass.holdSessionId.toString();
@@ -252,8 +273,9 @@ export class SessionsService implements OnModuleInit {
     }
   }
 
-  async findNearbySessionMatches(lng: number, lat: number) {
+  async findNearbySessionMatches(lng: number, lat: number, when: SESSION_WHEN = SESSION_WHEN.UPCOMING) {
     try {
+      const now = new Date();
       const nearbyLocations = await this.locationRepository.find({
         location: {
           $near: {
@@ -274,6 +296,7 @@ export class SessionsService implements OnModuleInit {
 
       const locatedSessions = await this.sessionRepository.find({
         location: { $in: locationIds },
+        ...sessionWhenFilter(when, now),
       });
 
       if (!locatedSessions.length) {
@@ -283,7 +306,7 @@ export class SessionsService implements OnModuleInit {
       const sessionIds = locatedSessions.map((s) => s._id);
 
       // 3️⃣ Get matches in those sessions (with teamOne + teamTwo populated)
-      const matches = await this.matchRepository.findRaw().aggregate([
+      const matches = await this.matchRepository.findRaw().aggregate<NearbyMatch>([
         {
           $match: {
             session: { $in: sessionIds },
@@ -337,7 +360,9 @@ export class SessionsService implements OnModuleInit {
         },
       ]);
 
-      return matches;
+      return matches.map((match) =>
+        match.session ? { ...match, session: { ...match.session, phase: sessionPhase(match.session, now) } } : match,
+      );
     } catch (error: any) {
       console.error('Error Finding sessions:', error);
       throw new CustomHttpException(
@@ -684,6 +709,9 @@ export class SessionsService implements OnModuleInit {
         HttpStatus.CONFLICT,
       );
 
+    const notJoinable = this.whyNotJoinable(session, new Date());
+    if (notJoinable) throw notJoinable;
+
     if (session.isFull) {
       throw new CustomHttpException('Session is full', HttpStatus.BAD_REQUEST);
     }
@@ -702,12 +730,16 @@ export class SessionsService implements OnModuleInit {
     // checked inside the update, so two players racing for the last spot
     // can't both get in (the earlier read above is just for clear errors).
     // Spots held for players buying a pass count as taken (their own doesn't).
+    // Also only while still open and before kick-off, in the same write, so a
+    // cancel or the kick-off landing in between can't let a player in.
+    const joinedAt = new Date();
     const joined: Session | null = await this.sessionRepository.findOneAndUpdate(
       {
         _id: sessionId,
+        ...sessionWhenFilter(SESSION_WHEN.UPCOMING, joinedAt),
         isFull: { $ne: true },
         members: { $ne: userId },
-        $expr: roomForExpr(userObjectId, new Date()),
+        $expr: roomForExpr(userObjectId, joinedAt),
       },
       {
         $push: { members: userId, ...(pass && { passHolders: { userId: userObjectId, passId: pass._id } }) },
@@ -719,7 +751,7 @@ export class SessionsService implements OnModuleInit {
       if (now?.members.some((id) => String(id) === String(userId))) {
         throw new CustomHttpException('User already in this session', HttpStatus.CONFLICT);
       }
-      throw new CustomHttpException('Session is full', HttpStatus.BAD_REQUEST);
+      throw (now && this.whyNotJoinable(now, new Date())) ?? new CustomHttpException('Session is full', HttpStatus.BAD_REQUEST);
     }
 
     await this.userRepository.findOneAndUpdate(
@@ -903,51 +935,60 @@ export class SessionsService implements OnModuleInit {
       }));
     }
 
-    return session;
+    return withPhase(session, new Date());
   }
 
-  async getSessionsByLocationAndDate(locationId: string, date: string) {
+  async getSessionsByLocationAndDate(locationId: string, date: string, when: SESSION_WHEN = SESSION_WHEN.UPCOMING) {
     // `date` is a Lagos calendar day: 00:00–24:00 Lagos time, not UTC.
     const ymd = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
     const key = ymd ? date : lagosDateKey(new Date(date));
     const [y, m, d] = key.split('-').map(Number);
     const start = lagosMidnight(y, m, d);
     const end = new Date(lagosMidnight(y, m, d + 1).getTime() - 1);
+    const now = new Date();
 
+    // The day's range and the `when` window both bound startTime, so they're
+    // combined with $and rather than one overwriting the other.
     const sessions = await this.sessionRepository
       .findRaw()
       .find({
-        location: new Types.ObjectId(locationId),
-        startTime: { $gte: start, $lte: end },
+        $and: [
+          { location: new Types.ObjectId(locationId), startTime: { $gte: start, $lte: end } },
+          sessionWhenFilter(when, now),
+        ],
       })
       .populate('captain', PUBLIC_USER_FIELDS)
       .populate('members', PUBLIC_USER_FIELDS)
       .populate('location')
-      .sort({ startTime: 1 });
+      .sort({ startTime: 1 })
+      .lean<Session[]>();
 
-    return sessions;
+    return sessions.map((session) => withPhase(session, now));
   }
 
-  async viewAllSessions(page: number = 1, limit: number = 6) {
+  async viewAllSessions(page: number = 1, limit: number = 6, when: SESSION_WHEN = SESSION_WHEN.UPCOMING) {
     const pageNum = Number(page) || 1;
     const limitNum = Number(limit) || 6;
     const skip = (pageNum - 1) * limitNum;
+    const now = new Date();
+    const filter = sessionWhenFilter(when, now);
 
     const [sessions, total] = await Promise.all([
       this.sessionRepository
         .findRaw()
-        .find({ finished: false })
+        .find(filter)
         .populate('captain', PUBLIC_USER_FIELDS)
         .populate('members', PUBLIC_USER_FIELDS)
         .populate('location')
         .skip(skip)
         .limit(limitNum)
-        .sort({ createdAt: -1 }),
-      this.sessionRepository.findRaw().countDocuments({ finished: false }),
+        .sort({ createdAt: -1 })
+        .lean<Session[]>(),
+      this.sessionRepository.findRaw().countDocuments(filter),
     ]);
 
     return {
-      sessions,
+      sessions: sessions.map((session) => withPhase(session, now)),
       pagination: {
         page: pageNum,
         limit: limitNum,

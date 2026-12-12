@@ -68,7 +68,7 @@ A guest gets a **different, smaller response** from the same route. It never con
 | Guest view | Fields |
 |---|---|
 | Pitch | `_id, name, address, coordinates, pitchPhoto, pitchCondition, pitchSize, pitchMax, openingHour, closingHour, tier, pricingOption, pricePerHour, paymentPerPersonMonthly, tournamentHirePerHour, city, friendly, tournament` (prices in kobo; `tournamentHirePerHour` is display only) |
-| Session | `_id, location` (pitch view, or its id), `startTime, stopTime, timeDuration, playersPerTeam, matchType, status, inProgress, finished, isFull, maxNumber, memberCount, spotsLeft, paymentRequired, paymentMode, paymentTarget, paymentAmount, requiresPass` (monthly pitch: a pass is needed to join). No member list |
+| Session | `_id, location` (pitch view, or its id), `startTime, stopTime, timeDuration, playersPerTeam, matchType, status, phase, inProgress, finished, isFull, maxNumber, memberCount, spotsLeft, paymentRequired, paymentMode, paymentTarget, paymentAmount, requiresPass` (monthly pitch: a pass is needed to join). No member list |
 | Match | `_id, session, sequence, status, isStarted, matchType, teamOne/teamTwo { _id, name, playerCount }, teamOneScore, teamTwoScore, startedAt, endedAt, winner` (team id), `decidedBy, penaltyWinner, goals[{ team, at }]` (which team scored, never who) |
 | Tournament | The public snapshot (see [Tournaments](#tournaments)) — no organiser or owners |
 | Stream events | `score` (scores, and `latestScorer: { team }` only), `match_started`, `match_finished` (no referee), `heartbeat`. `referee_changed` is not sent to guests. The `connected` message has `userId: null` |
@@ -1299,6 +1299,20 @@ A job runs every minute so no session is left hanging. **Players are never remov
 
 **Free and monthly-pass sessions are never auto-cancelled**, however few players join; they're just closed out after the end time. The session stream sends `cancelled` for automatic cancels too, so open screens update.
 
+### Upcoming, live and past sessions (`?when=` and `phase`)
+The session lists (`GET /sessions/all`, `GET /sessions/nearby-sessions`, `GET /sessions/by-location/:locationId`) take an optional `when` query parameter. **Leaving it out means `upcoming`**, so these lists never show sessions that have ended or been cancelled.
+
+| `when` | Returns |
+|---|---|
+| `upcoming` *(default)* | Still open (not completed, cancelled or refunded) and `startTime` is in the future. These are the only sessions a player can join |
+| `live` | Still open, `startTime` has passed and `stopTime` hasn't |
+| `past` | `stopTime` has passed, or the session is completed, cancelled or refunded |
+| `all` | Everything, any status or time |
+
+Any other value returns `400`. It's worked out from the server clock, not from `finished`, so a session leaves `upcoming` at kick-off and leaves `live` at `stopTime`, without waiting for the 30-minute close-out above. A captain tapping End, or an auto-cancel, moves it to `past` straight away. Drafts with no `startTime` are in none of `upcoming`, `live` or `past`.
+
+Every session in these lists, and `GET /sessions/:sessionId`, has a **`phase`** field: `"upcoming"`, `"live"`, `"ended"`, or `null` for a draft with no `startTime`. It uses the same rules at the moment of the response. Use it for badges ("Live now") instead of comparing times on the phone, whose clock may be wrong. On `nearby-sessions` it's on each match's `session`.
+
 ### GET /sessions/nearby-sessions
 Find active sessions near a coordinate.
 
@@ -1307,8 +1321,9 @@ Find active sessions near a coordinate.
 **Query Parameters**:
 - `lng` (number) — longitude
 - `lat` (number) — latitude
+- `when` (optional, default `upcoming`) — `upcoming`, `live`, `past` or `all`. See [Upcoming, live and past sessions](#upcoming-live-and-past-sessions-when-and-phase)
 
-**Success Response** `200 OK`: Array of match objects with populated session and location data.
+**Success Response** `200 OK`: Array of match objects with populated session and location data. Each `session` has a `phase`.
 
 ---
 
@@ -1322,6 +1337,7 @@ Get all sessions at a specific location on a given date, sorted by start time as
 
 **Query Parameters**:
 - `date` *(required)* — date in `YYYY-MM-DD` format (e.g. `2026-04-08`). This is a **Lagos calendar day**: sessions starting 00:00–23:59 Lagos time. A session is listed under the day it starts, so a 01:00 game in an overnight window shows under the next day.
+- `when` (optional, default `upcoming`) — `upcoming`, `live`, `past` or `all`. See [Upcoming, live and past sessions](#upcoming-live-and-past-sessions-when-and-phase). For the whole day's schedule, including games already played, pass `when=all`.
 
 **Success Response** `200 OK`:
 ```json
@@ -1335,30 +1351,31 @@ Get all sessions at a specific location on a given date, sorted by start time as
     "stopTime": "2026-04-08T12:00:00.000Z",
     "matchType": "friendly",
     "isFull": false,
-    "finished": false
+    "finished": false,
+    "phase": "upcoming"
   }
 ]
 ```
 
 **Notes**:
-- Returns an empty array `[]` if no sessions exist for that location on that date
-- Date range is evaluated in UTC (`00:00:00.000` → `23:59:59.999`)
+- Returns an empty array `[]` if no sessions match for that location on that date
 
 ---
 
 ### GET /sessions/all
-Get all non-finished sessions, paginated.
+Get sessions, newest first, paginated. By default only upcoming sessions (still open, not kicked off yet).
 
 **Auth required**: Optional — signed out gets the guest view (see [Guest access](#guest-access-signed-out)); signed in gets the full response below.
 
 **Query Parameters**:
 - `page` (number, default: 1)
 - `limit` (number, default: 6)
+- `when` (optional, default `upcoming`) — `upcoming`, `live`, `past` or `all`. See [Upcoming, live and past sessions](#upcoming-live-and-past-sessions-when-and-phase). `pagination.total` counts the same set
 
 **Success Response** `200 OK`:
 ```json
 {
-  "sessions": [ ...sessionDocuments ],
+  "sessions": [ ...sessionDocuments ],   // each with "phase"
   "pagination": { "page": 1, "limit": 6, "total": 30, "totalPages": 5 }
 }
 ```
@@ -1444,6 +1461,7 @@ Join an existing session as a member.
 ```
 
 **Notes**:
+- **Only before kick-off.** A session can be joined only while it's still open (not completed, cancelled or refunded) and its `startTime` is in the future. This is checked in the same database write as the free spot, so a cancel or the kick-off landing at the same moment can't let a player in.
 - **Players racing for the last spot are safe.** A player is only added if there's still room, checked in the same database write. If several tap Join at once, exactly enough get in and the rest get `400 Session is full`. Only the join that takes the last spot sets `isFull` and starts what happens next (below), so it runs once.
 - **Monthly pitch** (`requiresPass: true`): the player needs a [monthly pass](#monthly-passes) for this pitch covering the session's `startTime`. The pass used is recorded on the session (`passHolders: [{ userId, passId }]`) and never recomputed. Without one:
   ```json
@@ -1469,7 +1487,10 @@ Join an existing session as a member.
   - **PER_PERSON** (sessions created before pooling): a payment record is created for every member at the session's own `paymentAmount`
 
 **Error Responses**:
-- `400` — session is already full (including when another player took the last spot at the same moment, or the remaining spots are held for players buying a pass)
+- `400` `Session is full` — including when another player took the last spot at the same moment, or the remaining spots are held for players buying a pass
+- `400` `Session has already started` — kick-off has passed
+- `400` `Session is no longer open` — completed, cancelled or refunded
+- `400` `Session has not been configured yet` — no `maxNumber` or `startTime` yet
 - `402` `details.code: "PASS_REQUIRED"` — monthly pitch and no pass covering this session (see above)
 - `409` — user is already in this session
 
@@ -1487,7 +1508,7 @@ This is worked out from the sessions themselves, so it's right when a player is 
 ---
 
 ### GET /sessions/:sessionId
-Get a session with its members populated. If the session requires payment, each member includes a `paymentStatus` field for the paid/unpaid badge.
+Get a session with its members populated. If the session requires payment, each member includes a `paymentStatus` field for the paid/unpaid badge. Also has `phase` (`upcoming`, `live`, `ended` or `null`; see [Upcoming, live and past sessions](#upcoming-live-and-past-sessions-when-and-phase)).
 
 **Auth required**: Optional — signed out gets the guest view (see [Guest access](#guest-access-signed-out)); signed in gets the full response below.
 

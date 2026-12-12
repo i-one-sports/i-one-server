@@ -1,3 +1,5 @@
+import { SessionPhase, sessionPhase } from 'src/sessions/session-window';
+
 type Obj = Record<string, unknown>;
 
 const isObj = (value: unknown): value is Obj => typeof value === 'object' && value !== null;
@@ -85,6 +87,7 @@ export interface GuestSession {
   playersPerTeam: number | null;
   matchType: string | null;
   status: string | null;
+  phase: SessionPhase | null; // upcoming | live | ended, by the server's clock
   inProgress: boolean;
   finished: boolean;
   isFull: boolean;
@@ -102,17 +105,22 @@ export interface GuestSession {
 export function toGuestSession(session: unknown): GuestSession {
   const maxNumber = num(get(session, 'maxNumber')) ?? 0;
   const memberCount = count(get(session, 'members'));
+  const status = str(get(session, 'status'));
+  const finished = bool(get(session, 'finished'));
+  const startTime = date(get(session, 'startTime'));
+  const stopTime = date(get(session, 'stopTime'));
   return {
     _id: idOf(get(session, '_id')),
     location: pitchRef(get(session, 'location')),
-    startTime: date(get(session, 'startTime')),
-    stopTime: date(get(session, 'stopTime')),
+    startTime,
+    stopTime,
     timeDuration: num(get(session, 'timeDuration')),
     playersPerTeam: num(get(session, 'playersPerTeam')),
     matchType: str(get(session, 'matchType')),
-    status: str(get(session, 'status')),
+    status,
+    phase: sessionPhase({ status, finished, startTime, stopTime }, new Date()),
     inProgress: bool(get(session, 'inProgress')),
-    finished: bool(get(session, 'finished')),
+    finished,
     isFull: bool(get(session, 'isFull')),
     maxNumber,
     memberCount,
