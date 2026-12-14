@@ -29,6 +29,20 @@ export interface GameResult {
   penaltyWinner?: TeamSide;
 }
 
+// Sorts teams Team 1, Team 2, ... Team 10 by their number (not as text, so
+// Team 10 comes after Team 9). Teams are named "Team N" when they're made;
+// any without a number go last, by id (creation order).
+const teamNumber = (name: unknown): number => {
+  const match = typeof name === 'string' ? /(\d+)\s*$/.exec(name) : null;
+  return match ? Number(match[1]) : Number.POSITIVE_INFINITY;
+};
+
+export function byTeamNumber(a: { name?: unknown; _id: unknown }, b: { name?: unknown; _id: unknown }): number {
+  const [na, nb] = [teamNumber(a.name), teamNumber(b.name)];
+  if (na !== nb) return na < nb ? -1 : 1;
+  return String(a._id).localeCompare(String(b._id));
+}
+
 // Decides who plays each game of a session. Pure — no database access — so
 // MatchesService owns persistence and every rule here is unit-testable.
 @Injectable()
@@ -42,7 +56,9 @@ export class RotationService {
       return this.roundRobinGame(setIds, 0);
     }
 
-    const [teamOne, teamTwo, ...waiting] = this.shuffle(setIds);
+    // In order, never shuffled: Team 1 vs Team 2, then the winner plays
+    // Team 3, then Team 4, ... `setIds` must already be in team order.
+    const [teamOne, teamTwo, ...waiting] = setIds;
     return { teamOne, teamTwo, waiting };
   }
 
@@ -135,14 +151,5 @@ export class RotationService {
     const pairings = this.roundRobinPairings(setIds);
     const [teamOne, teamTwo] = pairings[index % pairings.length];
     return { teamOne, teamTwo, waiting: setIds.filter((id) => id !== teamOne && id !== teamTwo) };
-  }
-
-  private shuffle(ids: string[]): string[] {
-    const out = [...ids];
-    for (let i = out.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [out[i], out[j]] = [out[j], out[i]];
-    }
-    return out;
   }
 }
