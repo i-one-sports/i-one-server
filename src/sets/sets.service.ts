@@ -52,6 +52,13 @@ export class SetsService {
       throw new CustomHttpException('You are not a member of this session', HttpStatus.FORBIDDEN);
     }
 
+    // Same rule as the automatic path: a paid session gets its teams only
+    // once it's paid. Both payment paths (pot full, or every member paid)
+    // set paymentStatus COMPLETED before they make teams.
+    if (session.paymentRequired && session.paymentStatus !== 'COMPLETED') {
+      throw new CustomHttpException('Teams are made once the session is fully paid', HttpStatus.PAYMENT_REQUIRED);
+    }
+
     return this.createSet(sessionId);
   }
 

@@ -1304,17 +1304,4 @@ export class SessionsService implements OnModuleInit {
     ]);
     await this.sessionPaymentService.publishSessionUpdate(session._id.toString(), 'billing_opened');
   }
-
-  async canSessionStart(sessionId: string): Promise<boolean> {
-    const session = await this.sessionRepository.findOne({ _id: new Types.ObjectId(sessionId) });
-    if (!session) {
-      return false;
-    }
-
-    if (!session.paymentRequired) {
-      return true;
-    }
-
-    return await this.sessionPaymentService.areAllPaymentsCompleted(session._id);
-  }
 }
