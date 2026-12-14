@@ -1424,7 +1424,7 @@ Configure a session that was started. Only the session captain can call this.
 **Notes**:
 - `setNumber` is the number of **teams**. `minsPerSet` is the length of **one game**.
 - `rotationFormat` (optional, default `winner_stays`) — who plays next once a game ends:
-  - `winner_stays` — the winner stays on, the loser goes to the back of the queue.
+  - `winner_stays` — played **in team order**: Team 1 vs Team 2, the winner plays Team 3, that winner plays Team 4, and so on. The winner stays on and the loser goes to the back of the queue. Never shuffled.
   - `round_robin` — every team plays every other team in a fixed order, repeating until `stopTime`.
 - `winningDecider` (required) — how a **drawn** game is settled under `winner_stays`. Ignored for `round_robin`, where draws stay draws:
   - `penalties` — the end-match request must say who won the shootout.
@@ -1899,7 +1899,7 @@ This catches a duplicate whatever caused it: a retry after a lost response, a ne
 The one thing this can't catch is a recorder who sees a goal already on screen and taps again on purpose — that is a real second goal as far as the server can tell. `events` (who recorded what, when), undo, and the review step for Referee-mode results cover it.
 
 ### POST /matches/matchup/:sessionId
-Create **game 1** of a session. Every later game is created automatically by `POST /matches/end/:matchId`, because who plays next depends on the result (see `rotationFormat` on session create). If the session requires payment, it must be fully paid first: every member has paid (PER_PERSON), or the pot is full (POOL — regardless of how many members contributed).
+Create **game 1** of a session. For `winner_stays` that's always Team 1 vs Team 2, with Team 3, Team 4, ... queued in order. Every later game is created automatically by `POST /matches/end/:matchId`, because who plays next depends on the result (see `rotationFormat` on session create). If the session requires payment, it must be fully paid first: every member has paid (PER_PERSON), or the pot is full (POOL — regardless of how many members contributed).
 
 Any number of teams from 2 up works, including odd counts.
 
