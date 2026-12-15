@@ -125,7 +125,7 @@ export class registerUserRequest {
   isOwner?: boolean;
 
   @IsNumber()
-  @IsNotEmpty()
+  @IsOptional()
   height: number;
 
   @ValidateIf(
