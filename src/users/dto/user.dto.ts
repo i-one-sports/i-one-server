@@ -126,7 +126,7 @@ export class registerUserRequest {
 
   @IsNumber()
   @IsOptional()
-  height: number;
+  height?: number;
 
   @ValidateIf(
     (_request, value) => value !== undefined && value !== null && value !== '',
