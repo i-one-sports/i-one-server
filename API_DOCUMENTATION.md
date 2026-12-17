@@ -2633,6 +2633,7 @@ Guest-readable; same visibility as `GET /tournaments/:id`. It sends `{"type":"co
 | `bracket.updated` | a team moved on in the knockout |
 | `standings.updated` | a group or league result counted (or was disputed) |
 | `schedule.shifted` | the organiser pushed a pitch's matches back |
+| `schedule.postponed` | the organiser moved matches to another day (`postponed` on each fixture) |
 | `lineup.updated` | a captain submitted or changed a [team sheet](#team-sheets) |
 | `lineups.locked` | team sheets locked at their deadline (or at an early kick-off), missing ones filled in |
 | `status.changed` | also: `LIVE` (first match started), `COMPLETED` |
@@ -2791,11 +2792,12 @@ Once teams are confirmed (`TEAMS_LOCKED`, `fundsReleased: true`) the organiser *
   "teamOneFrom": null, "teamTwoFrom": null,
   "pitch": { "bookingId": "…", "name": "Lakowe Turf" },
   "slotStart": "2026-12-12T13:00:00.000Z", "slotEnd": "2026-12-12T13:30:00.000Z",
+  "postponed": null,
   "status": "SCHEDULED", "score": { "teamOne": 0, "teamTwo": 0 }, "winner": null, "hasReferee": true,
   "lineupDueAt": "2026-12-12T12:30:00.000Z", "lineupStatus": { "teamOne": "IN", "teamTwo": "MISSING" }
 }
 ```
-`stage`: `GROUP`, `LEAGUE`, `R32`, `R16`, `QF`, `SF`, `THIRD`, `FINAL`. A side not known yet is `null` with `…From` saying where it comes from: `{ "matchId", "result": "WINNER" | "LOSER" }` or `{ "groupKey": "A", "place": 1 }`. `lineupDueAt` is kick-off − 30 minutes; `lineupStatus` per side is `MISSING` (no sheet yet), `IN` (submitted, still changeable) or `FINAL` (locked) — see [Team sheets](#team-sheets).
+`stage`: `GROUP`, `LEAGUE`, `R32`, `R16`, `QF`, `SF`, `THIRD`, `FINAL`. A side not known yet is `null` with `…From` saying where it comes from: `{ "matchId", "result": "WINNER" | "LOSER" }` or `{ "groupKey": "A", "place": 1 }`. `lineupDueAt` is kick-off − 30 minutes; `lineupStatus` per side is `MISSING` (no sheet yet), `IN` (submitted, still changeable) or `FINAL` (locked) — see [Team sheets](#team-sheets). `postponed` is `null`, or — once the organiser [postponed](#post-tournamentsidpostpone) the match to another day — `{ "from": "<first kick-off, ISO>", "at": "<when it was postponed>", "reason": "Rain" | null }`: show a red **Postponed** tag and `from` → `slotStart` (`slotStart` is always the new time; `from` stays the original kick-off if it's postponed again).
 
 #### POST /tournaments/:id/fixtures/generate
 Organiser, `TEAMS_LOCKED`. → **`201`** `{ "seeds": [{ "teamId", "name", "seed", "avgRating" }], "fixtures": [fixture] }`. Again = replaced. `400 TEAMS_NOT_CONFIRMED` (confirm teams first) · `409 SCHEDULE_DOES_NOT_FIT` (add a pitch, a day or more time).
@@ -2848,7 +2850,7 @@ Before every match each captain picks their **team sheet** from the squad: exact
 - **When a sheet is in or changes:** SSE `lineup.updated`, and every player of **both** squads gets "Lekki Lions' team sheet is in" / "…changed their team sheet" (`TOURNAMENT_LINEUP`, payload `{ matchId }`, push + in-app), at most once per team per 10 minutes. Sheets aren't hidden from the other team.
 - **At the deadline** the sheets lock (SSE `lineups.locked`). A missing sheet is **filled in**: the team's last sheet in this tournament (`source: "AUTO_LAST"`, keeping only players still in the squad and topping up the starters from its subs, then squad order), or for its first match the squad in order — captain first, then the order players were added (`"AUTO_SQUAD"`: the first `playersPerSide` start, the rest are subs). The captain and the organiser are told when a sheet was filled in. Every player on a locked sheet hears "You're starting vs Ajah Juniors" or "You're on the bench vs Ajah Juniors" (`TOURNAMENT_LINEUP`).
 - **Kicking off early** (`POST /tournament-matches/start/:matchId`) locks both sheets first, the same way.
-- **Rescheduled** (`reschedule-from`) to a deadline that's still ahead: locked sheets open again (`lineupStatus: "IN"`), and lock again at the new deadline.
+- **Rescheduled** (`reschedule-from` or `postpone`) to a deadline that's still ahead: locked sheets open again (`lineupStatus: "IN"`), and lock again at the new deadline.
 - **After the deadline only the referee changes who plays** (see [Substitutions](#substitutions-and-no-show-swaps)): a no-show swap before kick-off, and rolling subs during the match.
 - **What the sheet decides:** a player **appears** if they started or came on. Only they can be recorded as scorer or assist (`400` otherwise), and only they get the match in their stats (appearance, result, clean sheet). A sub who never came on gets nothing. Team awards (champions, runners-up) still go to **everyone in the squad**. Matches played before team sheets existed keep counting the whole squad.
 - A player on a locked sheet stays in the squad until that match is over (`409 ON_A_TEAM_SHEET`).
@@ -2954,6 +2956,38 @@ Organiser, 10 minutes after kick-off time, match not started: `{ "winner": "team
 
 #### POST /tournaments/:id/reschedule-from/:matchId
 Organiser, when a match overruns: `{ "delayMin": 15 }` (1–240) pushes that match (if not started) and every later match on that pitch that day back. → `{ "moved": [{ "matchId", "label", "slotStart", "slotEnd" }] }`; their teams get a push. Team sheets locked at the old deadline open again if the new deadline is still ahead. `409 RESCHEDULE_TOO_LATE` (would end more than an hour after the day's finish) · `409 RESCHEDULE_CLASH` (a match would start before one feeding it ends — move that pitch too).
+
+#### POST /tournaments/:id/postpone
+Organiser, tournament `SCHEDULED` or `LIVE`. Moves unplayed matches to another day — a **whole day** or **picked matches** (send exactly one of `fromDate` / `matchIds`):
+```json
+{
+  "fromDate": "2026-12-18",
+  "matchIds": ["…"],
+  "toDate": "2026-12-19",
+  "startTime": "18:00",
+  "mustFinishBy": "21:00",
+  "reason": "Rain"
+}
+```
+- `fromDate`: every `SCHEDULED` match whose kick-off is that day (Lagos time). `matchIds` (1–200): each must be `SCHEDULED`.
+- Each match keeps its pitch. Per pitch, the moved matches keep their order and each takes the earliest free slot (match length + changeover) from `startTime`, skipping the slots of matches already on that day.
+- `toDate` already one of the pitch's days: its booked hours apply (`startTime` must be inside them; `mustFinishBy` is ignored). **Not one of its days:** `mustFinishBy` is required; the day is added to the booking (`APPROVED` — no owner approval, the pitch only has to be free of sessions and other tournaments, and inside its opening hours) and to the tournament's `days`.
+- `reason` (≤ 200 chars) is shown on the fixtures; a later postponement without one clears it.
+- Matches, the new day and everyone's notices are saved together (all or nothing). Team sheets locked at the old deadline open again if the new deadline is still ahead.
+
+→
+```json
+{
+  "moved": [{ "matchId": "…", "label": "Semi-final 1 · A1 v B2", "from": "2026-12-18T19:00:00.000Z", "slotStart": "2026-12-19T18:36:00.000Z", "slotEnd": "2026-12-19T18:50:00.000Z" }],
+  "newDay": { "bookingId": "…", "pitchName": "Discovery Park", "date": "2026-12-19", "startTime": "18:00", "mustFinishBy": "21:00" } | null,
+  "callReferees": [{ "name": "Tunde", "phone": "0803…", "pitchName": "Discovery Park" }]
+}
+```
+`callReferees`: guest referees of moved matches — they have no account to notify, so the organiser calls them.
+
+**Notices** (one per person, in-app + push via the outbox, plus email sent in the background): every player on a moved team (`TOURNAMENT_SCHEDULE`, all their moved matches in one message), referees with an account (`TOURNAMENT_SCHEDULE`), the pitch owner (`TOURNAMENT_BOOKING_UPDATE`, `payload.bookingId`; not when the organiser owns the pitch) and the organiser (in-app + push only). SSE: `schedule.postponed` with the full snapshot.
+
+Errors: `400` both or neither of `fromDate`/`matchIds` · no unplayed matches that day · `MATCH_NOT_SCHEDULED` (a picked match has started or finished) · new day without `mustFinishBy`, shorter than one slot, outside the pitch's opening hours, overlapping its other hours, or over 14 days · `startTime` outside an existing day's hours · `403` not the organiser · `404` unknown tournament or match · `409 RESCHEDULE_TOO_LATE` (a match would end after the day's finish) · `409 RESCHEDULE_CLASH` (a match would start before one feeding it ends, e.g. semis after the final — the message says which to move too) · `409 RESCHEDULE_TEAM_CLASH` (a team would play two matches at once) · `409 RESCHEDULE_IN_PAST` · `409` the pitch is booked that day (session or another tournament) · `409` a match changed meanwhile — refresh and retry.
 
 #### GET /tournaments/:id/standings
 Guest-readable once published. `{ "tables": [{ "groupKey": "A" | null, "rows": [{ "teamId", "name", "position", "played", "won", "drawn", "lost", "goalsFor", "goalsAgainst", "goalDifference", "points", "seed" }] }] }` — the league table (`groupKey: null`) or one per group; empty for a straight knockout. Win 3, draw 1; order: points → goal difference → goals scored → head-to-head among the teams still level → seed. Disputed results wait until settled.

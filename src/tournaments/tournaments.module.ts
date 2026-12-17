@@ -33,6 +33,7 @@ import { SettingsModule } from 'src/settings/settings.module';
 import { StatsModule } from 'src/stats/stats.module';
 import { TournamentMatchRepository } from './fixtures/tournament-match.repository';
 import { FixturesService } from './fixtures/fixtures.service';
+import { TournamentPostponeService } from './fixtures/tournament-postpone.service';
 import { TournamentFixturesController, TournamentMatchesController, TournamentRefereeInvitesController } from './fixtures/fixtures.controller';
 import { TournamentRefereeRepository } from './referees/tournament-referee.repository';
 import { TournamentRefereesService } from './referees/tournament-referees.service';
@@ -121,6 +122,7 @@ import { TournamentLineupsController } from './lineups/tournament-lineups.contro
     TournamentRefereeRepository,
     TournamentRefereesService,
     FixturesService,
+    TournamentPostponeService,
     TournamentMatchEventService,
     TournamentResultsService,
     TournamentRecordingService,

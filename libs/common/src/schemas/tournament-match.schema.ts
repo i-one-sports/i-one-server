@@ -246,6 +246,18 @@ export class TournamentMatch extends AbstractDocument {
   @Prop({ type: Date, required: true })
   slotEnd: Date;
 
+  // Set when the organiser postponed it to another day (POST
+  // /tournaments/:id/postpone): its first kick-off (kept on a second
+  // postponement), when, and why. slotStart is always the new time.
+  @Prop({ type: Date })
+  postponedFrom?: Date;
+
+  @Prop({ type: Date })
+  postponedAt?: Date;
+
+  @Prop({ type: String, trim: true })
+  postponeReason?: string;
+
   @Prop({ type: String, enum: Object.values(MATCH_STATUS), default: MATCH_STATUS.SCHEDULED })
   status: MATCH_STATUS;
 

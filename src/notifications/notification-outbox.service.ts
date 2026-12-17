@@ -1,7 +1,7 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Interval } from '@nestjs/schedule';
-import { Model, Types } from 'mongoose';
+import { ClientSession, Model, Types } from 'mongoose';
 import {
   NotificationOutbox,
   OUTBOX_PUSH_RESULT,
@@ -124,8 +124,13 @@ export class NotificationOutboxService {
   // keys that were actually inserted. Lets a caller do something exactly once
   // per new notification (e.g. send the matching email) even when several
   // ticks or servers race: the unique dedupeKey index decides who "won".
-  // Every item must have a dedupeKey.
-  async enqueueManyReturningKeys(items: Array<{ params: PushNotificationParams; options: EnqueueOptions & { dedupeKey: string } }>): Promise<Set<string>> {
+  // Every item must have a dedupeKey. With `tx` the rows are written in the
+  // caller's transaction (saved with the change they're about, or not at
+  // all); a duplicate key there aborts the transaction, so keys must be new.
+  async enqueueManyReturningKeys(
+    items: Array<{ params: PushNotificationParams; options: EnqueueOptions & { dedupeKey: string } }>,
+    tx?: ClientSession,
+  ): Promise<Set<string>> {
     if (items.length === 0) return new Set();
     const now = new Date();
     const docs = items.map(({ params, options }) => ({
@@ -146,9 +151,11 @@ export class NotificationOutboxService {
     }));
 
     try {
-      await this.outboxModel.collection.insertMany(docs, { ordered: false });
+      await this.outboxModel.collection.insertMany(docs, { ordered: false, ...(tx && { session: tx }) });
       return new Set(docs.map((d) => d.dedupeKey));
     } catch (error: unknown) {
+      if (tx) throw error; // the transaction is already aborted
+
       const writeErrors = (error as { writeErrors?: Array<{ code?: number; index: number; err?: { code?: number; index?: number } }> }).writeErrors ?? [];
       const duplicates = writeErrors.filter((e) => (e.code ?? e.err?.code) === 11000);
       if (writeErrors.length === 0 || duplicates.length !== writeErrors.length) throw error;
