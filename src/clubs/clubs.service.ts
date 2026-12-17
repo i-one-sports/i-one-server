@@ -9,6 +9,7 @@ import {
   newJoinCode,
   PITCH_CITY,
   PUBLIC_USER_FIELDS,
+  Team,
   Tournament,
   TournamentStatus,
   TournamentTeamStatus,
@@ -60,6 +61,14 @@ export interface ClubTournamentView {
   status: TournamentStatus;
   entryId: string;
   entryStatus: TournamentTeamStatus;
+}
+
+// A tournament squad a removed player is still in (the captain removes them
+// there with PATCH /tournaments/:id/entries/:entryId/squad).
+export interface SquadPlace {
+  tournamentId: string;
+  name: string;
+  entryId: string;
 }
 
 export interface ClubView {
@@ -238,8 +247,9 @@ export class ClubsService {
   }
 
   // A player leaves, or the captain removes them. Squads already entered in
-  // a tournament are left alone (the captain edits those on the entry).
-  async removePlayer(clubId: string, actorId: string, playerId: string): Promise<{ removed: true }> {
+  // a tournament are left alone (the captain edits those on the entry, where
+  // the squad rules apply): `stillInSquads` says which ones still have them.
+  async removePlayer(clubId: string, actorId: string, playerId: string): Promise<{ removed: true; stillInSquads: SquadPlace[] }> {
     const id = oid(clubId);
     const actor = oid(actorId);
     const player = oid(playerId);
@@ -252,11 +262,12 @@ export class ClubsService {
       throw bad("The captain can't leave: hand the captaincy to another player first", 'CAPTAIN_CANNOT_LEAVE');
     }
     if (!(await this.clubs.removePlayer(id, player))) throw new CustomHttpException('Player not found', HttpStatus.NOT_FOUND);
-    return { removed: true };
+    return { removed: true, stillInSquads: await this.squadsWith(id, player) };
   }
 
-  // The new captain also becomes captain of the club's active entries, so
-  // the entry rules (withdraw, remove players) follow the captaincy.
+  // The new captain also becomes captain of the club's active entries, and
+  // joins their squads, so the entry rules (withdraw, squad, team sheets)
+  // follow the captaincy.
   async handOver(clubId: string, actorId: string, toId: string): Promise<ClubView> {
     const id = oid(clubId);
     const from = oid(actorId);
@@ -272,6 +283,30 @@ export class ClubsService {
         throw conflict('The team changed meanwhile, try again', 'TEAM_CHANGED');
       }
       await this.entries.findRaw().updateMany({ club: id, active: true }, { $set: { captain: to } }, { session: tx }).exec();
+      // A captain runs the entry from its squad (team sheets, squad edits), so
+      // they join every squad they're not in yet. If one can't take them, the
+      // whole handover is refused.
+      const notInSquad = await this.entries
+        .findRaw()
+        .find({ club: id, active: true, players: { $ne: to } })
+        .select('_id tournamentId')
+        .session(tx)
+        .lean<Array<{ _id: Types.ObjectId; tournamentId: Types.ObjectId }>>()
+        .exec();
+      for (const entry of notInSquad) {
+        let added: Team | null;
+        try {
+          added = await this.entries.addPlayer(entry._id, to, tx);
+        } catch (error) {
+          if ((error as { code?: number })?.code !== 11000) throw error;
+          const name = await this.tournamentName(entry.tournamentId);
+          throw conflict(`The new captain is already in another team in ${name}`, 'CAPTAIN_IN_OTHER_ENTRY');
+        }
+        if (!added) {
+          const name = await this.tournamentName(entry.tournamentId);
+          throw conflict(`The ${name} squad is full (${CLUB_MAX_PLAYERS} players): remove someone from it first`, 'SQUAD_FULL');
+        }
+      }
     });
     return this.view(clubId, actorId);
   }
@@ -361,6 +396,33 @@ export class ClubsService {
     const club = await this.clubs.findById(id);
     if (!club || club.status !== ClubStatus.ACTIVE) throw notFound();
     throw forbidden('Only the captain can do this', 'CAPTAIN_ONLY');
+  }
+
+  private async tournamentName(tournamentId: Types.ObjectId): Promise<string> {
+    const t = await this.tournaments.findRaw().findById(tournamentId).select('name').lean<Pick<Tournament, 'name'>>().exec();
+    return t?.name ?? 'the tournament';
+  }
+
+  // The club's entries in running tournaments whose squad has this player.
+  private async squadsWith(clubId: Types.ObjectId, player: Types.ObjectId): Promise<SquadPlace[]> {
+    const entries = await this.entries
+      .findRaw()
+      .find({ club: clubId, active: true, players: player })
+      .select('_id tournamentId')
+      .lean<Array<{ _id: Types.ObjectId; tournamentId: Types.ObjectId }>>()
+      .exec();
+    if (!entries.length) return [];
+    const tournaments = await this.tournaments
+      .findRaw()
+      .find({ _id: { $in: entries.map((e) => e.tournamentId) }, status: { $in: RUNNING } })
+      .select('_id name')
+      .lean<Array<Pick<Tournament, '_id' | 'name'>>>()
+      .exec();
+    const byId = new Map(tournaments.map((t) => [t._id.toString(), t]));
+    return entries.flatMap((e) => {
+      const t = byId.get(e.tournamentId.toString());
+      return t ? [{ tournamentId: t._id.toString(), name: t.name, entryId: e._id.toString() }] : [];
+    });
   }
 
   private async currentTournaments(clubId: Types.ObjectId): Promise<ClubTournamentView[]> {
