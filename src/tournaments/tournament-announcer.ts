@@ -1,5 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { Types } from 'mongoose';
+import { ClientSession, Types } from 'mongoose';
 import { Tournament, TournamentPitch } from '@app/common';
 import { lagosTimeLabel } from '@app/common/utils/lagos-time';
 import { NotificationOutboxService } from 'src/notifications/notification-outbox.service';
@@ -57,19 +57,37 @@ export class TournamentAnnouncer {
   async announce(t: Tournament, items: Announcement[]): Promise<void> {
     if (!items.length) return;
     try {
-      const queued = await this.outbox.enqueueManyReturningKeys(
-        items.map((item) => ({
-          params: {
-            type: item.type,
-            targetUserId: item.to.toString(),
-            title: item.title,
-            body: item.body,
-            payload: { tournamentId: t._id.toString(), ...item.payload },
-          },
-          options: { dedupeKey: item.key },
-        })),
-      );
+      await this.emailQueued(t, items, await this.queue(t, items));
+    } catch (error) {
+      this.logger.error(`Failed to send tournament notifications for ${t._id}: ${(error as Error).message}`);
+    }
+  }
 
+  // Push + in-app rows into the outbox (its dispatcher delivers and retries
+  // them). With `tx`, inside the caller's transaction: saved with the change
+  // or not at all; keys must then be new (see enqueueManyReturningKeys).
+  // Returns the keys newly queued. Throws.
+  queue(t: Tournament, items: Announcement[], tx?: ClientSession): Promise<Set<string>> {
+    if (!items.length) return Promise.resolve(new Set());
+    return this.outbox.enqueueManyReturningKeys(
+      items.map((item) => ({
+        params: {
+          type: item.type,
+          targetUserId: item.to.toString(),
+          title: item.title,
+          body: item.body,
+          payload: { tournamentId: t._id.toString(), ...item.payload },
+        },
+        options: { dedupeKey: item.key },
+      })),
+      tx,
+    );
+  }
+
+  // The emails for the items just queued (one provider batch per type).
+  // Never throws. Not retried if the provider fails.
+  async emailQueued(t: Tournament, items: Announcement[], queued: Set<string>): Promise<void> {
+    try {
       const contacts = await this.users.contactsOf(items.map((item) => item.to));
       const byType = new Map<NOTIFICATION_TYPE, EmailBatchParams['recipients']>();
       for (const item of items.filter((i) => queued.has(i.key) && !i.noEmail)) {

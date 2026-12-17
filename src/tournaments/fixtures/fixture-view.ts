@@ -17,6 +17,8 @@ export interface FixtureView {
   pitch: { bookingId: string; name: string | null };
   slotStart: string;
   slotEnd: string;
+  // Set when moved to another day: show a red "Postponed" tag with `from` → slotStart.
+  postponed: { from: string; at: string; reason: string | null } | null;
   status: MATCH_STATUS;
   score: { teamOne: number; teamTwo: number };
   winner: string | null;
@@ -49,6 +51,9 @@ export function toFixtureView(m: TournamentMatch, teams: Map<string, Team>, t: P
     pitch: { bookingId: m.bookingId.toString(), name: t.pitches.find((p) => p._id.equals(m.bookingId))?.name ?? null },
     slotStart: new Date(m.slotStart).toISOString(),
     slotEnd: new Date(m.slotEnd).toISOString(),
+    postponed: m.postponedFrom
+      ? { from: new Date(m.postponedFrom).toISOString(), at: new Date(m.postponedAt ?? m.postponedFrom).toISOString(), reason: m.postponeReason ?? null }
+      : null,
     status: m.status,
     score: { teamOne: m.teamOneScore ?? 0, teamTwo: m.teamTwoScore ?? 0 },
     winner: m.winner ? m.winner.toString() : null,

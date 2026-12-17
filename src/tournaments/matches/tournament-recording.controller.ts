@@ -7,11 +7,12 @@ import { GuestReadable } from 'src/auth/decorators/guest-readable.decorator';
 import { GUEST_CONNECTION_PREFIX } from 'src/matches/match-event.service';
 import { EndMatchDto, RecordGoalScorerDto, ScoreChangeDto } from 'src/matches/dto/match.dto';
 import { FixturesService } from '../fixtures/fixtures.service';
-import { RescheduleDto, ResolveResultDto, SubstitutionDto, UndoSubstitutionDto, WalkoverDto } from '../dto/results.dto';
+import { PostponeDto, RescheduleDto, ResolveResultDto, SubstitutionDto, UndoSubstitutionDto, WalkoverDto } from '../dto/results.dto';
 import { TournamentRecordingService } from './tournament-recording.service';
 import { TournamentResultsService } from './tournament-results.service';
 import { TournamentMatchEventService } from './tournament-match-event.service';
 import { TournamentStatsService } from '../stats/tournament-stats.service';
+import { TournamentPostponeService } from '../fixtures/tournament-postpone.service';
 
 interface SseMessage {
   data: string;
@@ -120,6 +121,7 @@ export class TournamentResultsController {
   constructor(
     private readonly results: TournamentResultsService,
     private readonly playerStats: TournamentStatsService,
+    private readonly postponer: TournamentPostponeService,
   ) {}
 
   // Goals, assists, clean sheets per player (signed in: it names players).
@@ -147,5 +149,11 @@ export class TournamentResultsController {
   @Post('reschedule-from/:matchId')
   reschedule(@Param('id') id: string, @Param('matchId') matchId: string, @Body() dto: RescheduleDto, @CurrentUser() user: User) {
     return this.results.rescheduleFrom(id, matchId, user._id.toString(), dto.delayMin);
+  }
+
+  // Organiser: move a day's unplayed matches, or picked ones, to another day.
+  @Post('postpone')
+  postpone(@Param('id') id: string, @Body() dto: PostponeDto, @CurrentUser() user: User) {
+    return this.postponer.postpone(id, user._id.toString(), dto);
   }
 }

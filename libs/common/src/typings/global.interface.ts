@@ -187,6 +187,7 @@ export type TournamentEventType =
   | 'standings.updated'
   | 'bracket.updated'
   | 'schedule.shifted'
+  | 'schedule.postponed'
   | 'awards.updated'
   | 'lineup.updated'
   | 'lineups.locked';
