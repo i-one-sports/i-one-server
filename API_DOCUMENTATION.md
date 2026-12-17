@@ -2703,6 +2703,7 @@ For older apps only. `POST …/teams` `{ "name": "Lions" }` registers a new team
 Guest-readable. `[{ "_id", "teamId", "name", "status", "players", "minPlayers", "maxPlayers", "pool": { "target", "paid" } }]` — no people.
 
 #### GET /tournaments/:id/entries/mine
+The entry whose squad you're in, or that you captain. `404` if neither.
 ```json
 {
   "_id": "…", "teamId": "…", "name": "Lions", "status": "FORMING", "players": 3, "minPlayers": 2, "maxPlayers": 3,
@@ -3225,11 +3226,17 @@ Signed in, also `"captain": { "firstName", "lastName", "nickname", "avatar" }` a
 - `404` wrong/reset code · `409 TEAM_FULL` (30 players).
 
 ### DELETE /teams/:teamId/players/:userId
-A player leaves (their own id), or the captain removes someone → `{ "removed": true }`.
+A player leaves (their own id), or the captain removes someone →
+```json
+{ "removed": true,
+  "stillInSquads": [{ "tournamentId": "…", "name": "Discovery Park Tournament", "entryId": "…" }] }
+```
+Leaving the team doesn't take anyone out of a tournament squad the team is already in (the squad rules apply there: minimum size, locked team sheets). `stillInSquads` lists the running tournaments whose squad still has them (empty if none). **App:** show it, e.g. "Still in the Discovery Park squad. Remove them there too?", and remove with [`PATCH /tournaments/:id/entries/:entryId/squad`](#tournaments).
 - `400 CAPTAIN_CANNOT_LEAVE` · `403 CAPTAIN_ONLY` (removing someone else) · `404` not a player.
 
 ### POST /teams/:teamId/captain
-Captain: `{ "userId": "…" }` → **`201`** the team. The new captain must be one of the players (`400 NOT_A_PLAYER`). They also become captain of the team's current tournament entries (so they can withdraw or manage them).
+Captain: `{ "userId": "…" }` → **`201`** the team. The new captain must be one of the players (`400 NOT_A_PLAYER`). They also become captain of the team's current tournament entries, and join those squads if they aren't in them yet (so they see the entry, its team sheets, and can manage or withdraw it). If a squad can't take them, nothing changes:
+- `409 CAPTAIN_IN_OTHER_ENTRY` they're already in another team in that tournament · `409 SQUAD_FULL` that squad has 30 players (remove someone first).
 
 ### POST /teams/:teamId/invite/reset
 Captain → **`201`** `{ "inviteCode": "Q3MZ8T" }`. The old code and link stop working.
