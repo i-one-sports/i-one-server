@@ -1814,6 +1814,7 @@ Create team sets for a session. The number of sets equals the session's `setNumb
 
 **Error Responses**:
 - `403` — caller is not a member of this session
+- `402` — the session requires payment and isn't fully paid yet. Teams are made once it is (the pot is full, or every member has paid), the same as the automatic path
 - `400` — sets already exist for this session (safe to ignore if retrying after a slow auto-allocation — just call `GET /sets/:sessionId` instead), session has no `setNumber` configured, or session is not yet full
 - `404` — session not found
 
@@ -1903,13 +1904,15 @@ Create **game 1** of a session. For `winner_stays` that's always Team 1 vs Team 
 
 Any number of teams from 2 up works, including odd counts.
 
-**Auth required**: Yes (JWT cookie)
+**Auth required**: Yes (JWT cookie). Only the session's members, the pitch owner or a super-admin.
 
 **Success Response** `201 Created`: An array containing the one created match (an array so older app builds keep working). The match has `sequence: 1`, `status: "SCHEDULED"` and `waiting` (the queue of team ids not playing this game, front first).
 
 **Error Responses**:
-- `402 Payment Required` — session requires payment and isn't fully paid yet (some members unpaid, or pot not full)
+- `402 Payment Required` — session requires payment and isn't fully paid yet (some members unpaid, pot not full, or payment hasn't opened because the session never filled)
 - `400 Bad Request` — teams already matched, or fewer than 2 teams
+- `403 Forbidden` — caller isn't a member of the session, its pitch owner or a super-admin
+- `404 Not Found` — session doesn't exist
 
 ---
 
