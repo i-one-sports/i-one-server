@@ -8,6 +8,25 @@ import {
 } from '@nestjs/common';
 import { HttpAdapterHost } from '@nestjs/core';
 
+// The driver can't reach a usable server (no primary, network down): the
+// request may be fine, so it's a 503 the app can retry, not a 500. The
+// driver's own message names internal hosts, so it isn't sent back.
+const DATABASE_DOWN = new Set([
+  'MongoServerSelectionError',
+  'MongooseServerSelectionError',
+  'MongoNetworkError',
+  'MongoNetworkTimeoutError',
+  'MongoNotConnectedError',
+  'MongoTopologyClosedError',
+]);
+
+export const isDatabaseUnavailable = (error: unknown): boolean => {
+  for (let e = error, depth = 0; e instanceof Error && depth < 5; e = (e as Error & { cause?: unknown }).cause, depth++) {
+    if (DATABASE_DOWN.has(e.name)) return true;
+  }
+  return false;
+};
+
 @Catch()
 export class GlobalExceptionFilter implements ExceptionFilter {
   private readonly logger = new Logger('HTTP');
@@ -38,6 +57,11 @@ export class GlobalExceptionFilter implements ExceptionFilter {
       details = response.details;
       code = response.code;
       nextStep = response.nextStep;
+    } else if (isDatabaseUnavailable(exception)) {
+      statusCode = HttpStatus.SERVICE_UNAVAILABLE;
+      message = "We can't reach our database right now. Please try again in a minute.";
+      code = 'DATABASE_UNAVAILABLE';
+      this.logger.error(`[${method}] ${url} - database unavailable: ${(exception as Error).message}`);
     } else if (exception instanceof Error) {
       message = exception.message;
     }

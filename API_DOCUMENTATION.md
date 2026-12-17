@@ -339,6 +339,23 @@ Check if the server is running.
 200 OK
 "I-one server is up and running!"
 ```
+The process only: it stays `200` while the database is down (restarting the server doesn't help then).
+
+### GET /healthcheck/db
+Can the server use the database right now? For checking an outage (or an uptime monitor), **not** for container restarts.
+
+**Auth required**: No
+
+**Response** (answers within about 5 seconds):
+- `200` `{ "status": "ok", "database": "up", "primary": true, "latencyMs": 42 }`
+- `503` `{ "status": "down", "database": "down", "primary": false, "latencyMs": 5003 }`: no writable primary, so writes and normal reads fail.
+
+### Database down: `503 DATABASE_UNAVAILABLE` on any endpoint
+When the database can't be reached (e.g. no primary during an outage), any request answers within about 10 seconds with:
+```json
+{ "statusCode": 503, "code": "DATABASE_UNAVAILABLE", "message": "We can't reach our database right now. Please try again in a minute.", "path": "…", "timestamp": "…" }
+```
+**App:** show the message with a "Try again" button. Don't retry automatically in a loop: during an outage every attempt waits up to 10 seconds.
 
 ---
 
