@@ -2463,7 +2463,7 @@ any state before LIVE ──organiser cancels──▶ CANCELLED
 
 - **Each pitch has its own days** (`pitches[].days`): the days the organiser asked at that pitch, each decided on its own.
   - `startTime`/`mustFinishBy`/`startsAt`/`endsAt` are the hours held now.
-  - `status` is `PENDING`, `APPROVED`, `DECLINED` or `SUGGESTED` (the owner offered other hours; `askedStartTime`/`askedMustFinishBy` then hold what was asked).
+  - `status` is `PENDING`, `APPROVED`, `DECLINED`, `SUGGESTED` (the owner offered other hours; `askedStartTime`/`askedMustFinishBy` then hold what was asked) or `RELEASED` (was approved, but every match on it was [postponed](#post-tournamentsidpostpone) to another day, so the pitch is free for sessions again).
   - A pitch is held only on its `PENDING`, `APPROVED` and `SUGGESTED` days, and matches are only scheduled on its `APPROVED` days.
 - The top-level `days` are worked out from the pitches: per date, the earliest start to the latest finish across pitches. Use them for "when" labels; use `pitches[].days` for what each pitch does.
 - `hireTotal` = held hours of that pitch × `hirePerHour` (e.g. Sat 9–6 + Sun 12–6 at ₦8,000/h = 15 h = ₦120,000); `null` when the owner has no price. `pitchHireTotal` adds up the known ones, leaving out declined pitches. `pitchHireComplete` is `false` when any pitch has no price, so T04 can say "plus pitches without a price". All display only; the app never charges them.
@@ -2980,12 +2980,14 @@ Organiser, tournament `SCHEDULED` or `LIVE`. Moves unplayed matches to another d
 {
   "moved": [{ "matchId": "…", "label": "Semi-final 1 · A1 v B2", "from": "2026-12-18T19:00:00.000Z", "slotStart": "2026-12-19T18:36:00.000Z", "slotEnd": "2026-12-19T18:50:00.000Z" }],
   "newDay": { "bookingId": "…", "pitchName": "Discovery Park", "date": "2026-12-19", "startTime": "18:00", "mustFinishBy": "21:00" } | null,
-  "callReferees": [{ "name": "Tunde", "phone": "0803…", "pitchName": "Discovery Park" }]
+  "releasedDays": [{ "bookingId": "…", "pitchName": "Discovery Park", "date": "2026-12-18" }],
+  "callReferees": [{ "name": "Tunde", "phone": "0803…", "pitchName": "Discovery Park", "relayedTo": { "userId": "…", "name": "Ada" } | null }]
 }
 ```
-`callReferees`: guest referees of moved matches — they have no account to notify, so the organiser calls them.
+- `releasedDays`: days the moved matches left with **no** match of the tournament on that pitch any more (played, live or to come). Each becomes `RELEASED`: the pitch is free for sessions again, the day leaves the tournament's `days`, and the owner is told. A day with a played match stays booked. Postponing onto a released day later adds it again (pitch checked free first).
+- `callReferees`: guest referees of moved matches. They have no account, so whoever's phone they referee on (`relayedTo`: the captain, or the organiser) gets a line asking them to pass it on. They're listed here too.
 
-**Notices** (one per person, in-app + push via the outbox, plus email sent in the background): every player on a moved team (`TOURNAMENT_SCHEDULE`, all their moved matches in one message), referees with an account (`TOURNAMENT_SCHEDULE`), the pitch owner (`TOURNAMENT_BOOKING_UPDATE`, `payload.bookingId`; not when the organiser owns the pitch) and the organiser (in-app + push only). SSE: `schedule.postponed` with the full snapshot.
+**Notices** — one per person, whatever their roles (a captain who also lends their phone to a guest referee gets both lines in one message): every player on a moved team (`TOURNAMENT_SCHEDULE`, all their moved matches), referees with an account (`TOURNAMENT_SCHEDULE`), whoever's phone a guest referee uses, the pitch owner (`TOURNAMENT_BOOKING_UPDATE`, `payload.bookingId`, with any released day; not when the organiser owns the pitch) and the organiser (in-app + push only). Push, in-app and email are all outbox rows saved with the change and delivered/retried in the background (see [Notification delivery tracking](#notification-delivery-tracking-super-admin)). SSE: `schedule.postponed` with the full snapshot.
 
 Errors: `400` both or neither of `fromDate`/`matchIds` · no unplayed matches that day · `MATCH_NOT_SCHEDULED` (a picked match has started or finished) · new day without `mustFinishBy`, shorter than one slot, outside the pitch's opening hours, overlapping its other hours, or over 14 days · `startTime` outside an existing day's hours · `403` not the organiser · `404` unknown tournament or match · `409 RESCHEDULE_TOO_LATE` (a match would end after the day's finish) · `409 RESCHEDULE_CLASH` (a match would start before one feeding it ends, e.g. semis after the final — the message says which to move too) · `409 RESCHEDULE_TEAM_CLASH` (a team would play two matches at once) · `409 RESCHEDULE_IN_PAST` · `409` the pitch is booked that day (session or another tournament) · `409` a match changed meanwhile — refresh and retry.
 
@@ -4551,7 +4553,9 @@ Send a push notification directly to a specific FCM device token. Super admin on
 
 ### Notification delivery tracking (super admin)
 
-Notifications sent through the **outbox** (currently `SESSION_REMINDER`, `REFEREE_INVITE`, `MATCH_RESULT_REVIEW`, `SESSION_VOTE_OPEN`, `SESSION_VOTE_RESULT` and `BADGE_UNLOCKED`) are stored as rows that record exactly what happened. Delivery runs in the background with retries: the request that triggers a notification never waits on FCM.
+Notifications sent through the **outbox** (currently `SESSION_REMINDER`, `REFEREE_INVITE`, `MATCH_RESULT_REVIEW`, `SESSION_VOTE_OPEN`, `SESSION_VOTE_RESULT`, `BADGE_UNLOCKED` and every tournament notification) are stored as rows that record exactly what happened. Delivery runs in the background with retries: the request that triggers a notification never waits on FCM or the email provider.
+
+**Emails** (tournament notifications): a row can carry its email (`email: { type, to, status, attempts, lastError, sentAt }`), delivered separately from the push. Every 5 seconds a background job sends due emails in batches (one provider call per template, each address once per batch), marks each recipient `SENT`, and retries the ones that failed after 30s, 2 min and 10 min; after the third failed attempt the email is `FAILED`. Other emails (session at-risk/auto-cancel, account deleted) are still sent directly, without retries.
 
 Each row has:
 - `status`: `PENDING` → `SENDING` → one of:
@@ -4584,7 +4588,8 @@ Counts for the period (default: last 24 hours).
   "total": 120,
   "byStatus": { "SENT": 115, "FAILED": 2, "SKIPPED": 3 },
   "sent": { "pushed": 98, "inAppOnlyNoDevice": 15, "inAppOnlyInvalidToken": 2 },
-  "failed": { "pushDisabled": 0, "permanent": 1, "retriesExhausted": 1 }
+  "failed": { "pushDisabled": 0, "permanent": 1, "retriesExhausted": 1 },
+  "emails": { "sent": 40, "waiting": 2, "failed": 0 }
 }
 ```
 
@@ -4592,7 +4597,7 @@ Counts for the period (default: last 24 hours).
 Notification rows, newest first, with their errors. All filters are optional. `limit` max is 200.
 
 #### POST /admin/notifications/:id/retry
-Puts a `FAILED` or `SKIPPED` notification back in the queue (attempts reset). Returns `404` if the row isn't `FAILED` or `SKIPPED`.
+Puts a `FAILED` or `SKIPPED` notification back in the queue, and/or its `FAILED` email (attempts reset). Returns the row. `404` if neither the notification nor its email gave up.
 
 **Auth required** (all three): Yes (JWT cookie + `SUPER_ADMIN` role)
 

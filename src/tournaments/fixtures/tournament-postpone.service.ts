@@ -15,6 +15,7 @@ import {
   TournamentStatus,
 } from '@app/common';
 import { LocationRepository } from 'src/locations/locations.repository';
+import { UserRepository } from 'src/users/users.repository';
 import { withinOpeningHours } from 'src/locations/opening-hours';
 import { NOTIFICATION_TYPE } from 'src/notifications/notification.types';
 import { PostponeDto } from '../dto/results.dto';
@@ -44,15 +45,18 @@ const lagosDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Lagos', y
 export interface PostponeResult {
   moved: Array<{ matchId: string; label: string; from: string; slotStart: string; slotEnd: string }>;
   newDay: { bookingId: string; pitchName: string; date: string; startTime: string; mustFinishBy: string } | null;
-  // Guest referees have no account to notify: the organiser tells them.
-  callReferees: Array<{ name: string; phone: string | null; pitchName: string }>;
+  // Days left with no match on them: free for sessions again.
+  releasedDays: Array<{ bookingId: string; pitchName: string; date: string }>;
+  // Guest referees have no account: the captain (or organiser) whose phone
+  // they referee on is told to pass it on (relayedTo); listed here too.
+  callReferees: Array<{ name: string; phone: string | null; pitchName: string; relayedTo: { userId: string; name: string } | null }>;
 }
 
 // Organiser moves a whole day's unplayed matches, or picked ones, to another
 // day. A day the pitch doesn't have yet is added (no owner approval: the
 // pitch only has to be free, as at submit) and the owner told. Everything —
-// matches, the new day and the notices' outbox rows — is written in one
-// transaction; the emails go after, without the request waiting for them.
+// matches, the new day and the notices (push, in-app and email outbox rows,
+// delivered and retried in the background) — is written in one transaction.
 @Injectable()
 export class TournamentPostponeService {
   constructor(
@@ -64,6 +68,7 @@ export class TournamentPostponeService {
     private readonly holds: PitchHoldsService,
     private readonly state: TournamentStateService,
     private readonly announcer: TournamentAnnouncer,
+    private readonly users: UserRepository,
     @InjectConnection() private readonly connection: Connection,
   ) {}
 
@@ -81,7 +86,7 @@ export class TournamentPostponeService {
 
       const all = await this.matches.forTournament(t._id, tx);
       const moving = this.pick(all, dto);
-      const { windows, pitches, added } = this.windowsFor(t, moving, dto);
+      const { windows, pitches: withNew, added } = this.windowsFor(t, moving, dto);
 
       const plan = (() => {
         try {
@@ -91,6 +96,8 @@ export class TournamentPostponeService {
           throw error;
         }
       })();
+
+      const { pitches, released } = this.releaseEmptyDays(withNew, all, moving, plan, now);
 
       if (added.length) {
         const locations = await this.locations.findListed(added.map((a) => a.pitch.location));
@@ -103,6 +110,8 @@ export class TournamentPostponeService {
         const playing = new Set(pitches.flatMap((p) => p.days.filter(isHeld).map((d) => d.date)));
         if (playing.size > MAX_DAYS) throw bad(`A tournament can run on at most ${MAX_DAYS} days`);
         await this.holds.assertFree(added.map(({ pitch, day }) => ({ location: pitch.location, pitchName: pitch.name, day })), t._id, tx);
+      }
+      if (added.length || released.length) {
         const saved = await this.tournaments
           .findRaw()
           .updateOne({ _id: t._id, status: { $in: [S.SCHEDULED, S.LIVE] } }, { $set: { pitches, ...tournamentTimes(pitches) } }, { session: tx })
@@ -113,15 +122,14 @@ export class TournamentPostponeService {
       await this.moveMatches(moving, plan, reason, now, tx);
 
       const updated = { ...t, pitches };
-      const notices = await this.notices(updated, moving, plan, added, reason, batch, tx);
+      const notices = await this.notices(updated, moving, plan, added, released, reason, batch, tx);
       await this.announcer.queue(updated, notices.items, tx);
-      return { t: updated, plan, moving, added, ...notices };
+      return { t: updated, plan, moving, added, released, ...notices };
     });
 
-    if (outcome.added.length) await this.state.pitchesChanged(outcome.t); // that day isn't free for sessions any more
+    // A new day isn't free for sessions any more; a released one is again.
+    if (outcome.added.length || outcome.released.length) await this.state.pitchesChanged(outcome.t);
     await this.state.publish(outcome.t._id, 'schedule.postponed');
-    // Push and in-app are already queued; emails go now, without the organiser waiting.
-    void this.announcer.emailQueued(outcome.t, outcome.items, new Set(outcome.items.map((i) => i.key)));
 
     return {
       moved: outcome.moving.map((m) => ({
@@ -134,6 +142,7 @@ export class TournamentPostponeService {
       newDay: outcome.added[0]
         ? (({ pitch, day }) => ({ bookingId: pitch._id.toString(), pitchName: pitch.name, date: day.date, startTime: day.startTime, mustFinishBy: day.mustFinishBy }))(outcome.added[0])
         : null,
+      releasedDays: outcome.released.map(({ pitch, day }) => ({ bookingId: pitch._id.toString(), pitchName: pitch.name, date: day.date })),
       callReferees: outcome.callReferees,
     };
   }
@@ -198,6 +207,31 @@ export class TournamentPostponeService {
     return { windows, pitches, added };
   }
 
+  // The APPROVED days the moved matches left that now have no match of the
+  // tournament on that pitch (played, live or still to come) → RELEASED.
+  private releaseEmptyDays(pitches: TournamentPitch[], all: TournamentMatch[], moving: TournamentMatch[], plan: Map<string, Slot>, now: Date) {
+    const released: Array<{ pitch: TournamentPitch; day: TournamentPitchDay }> = [];
+    const startOf = (m: TournamentMatch) => plan.get(m._id.toString())?.start ?? new Date(m.slotStart);
+    const within = (d: TournamentPitchDay, at: Date) => new Date(d.startsAt) <= at && at < new Date(d.endsAt);
+    const next = pitches.map((pitch) => {
+      const left = moving.filter((m) => m.bookingId.equals(pitch._id));
+      if (!left.length) return pitch;
+      const onPitch = all.filter((m) => m.bookingId.equals(pitch._id));
+      const empty = pitch.days.filter(
+        (d) =>
+          d.status === TournamentPitchDayStatus.APPROVED &&
+          left.some((m) => within(d, new Date(m.slotStart))) &&
+          !onPitch.some((m) => within(d, startOf(m))),
+      );
+      if (!empty.length) return pitch;
+      const days = pitch.days.map((d) => (empty.includes(d) ? { ...d, status: TournamentPitchDayStatus.RELEASED, decidedAt: now } : d));
+      const updated = withDays(pitch, days, now);
+      released.push(...days.filter((d) => d.status === TournamentPitchDayStatus.RELEASED && empty.some((e) => e.date === d.date)).map((day) => ({ pitch: updated, day })));
+      return updated;
+    });
+    return { pitches: next, released };
+  }
+
   // Every match still SCHEDULED at its old kick-off, or the whole thing aborts.
   private async moveMatches(moving: TournamentMatch[], plan: Map<string, Slot>, reason: string | undefined, now: Date, tx: ClientSession) {
     const result = await this.matches.findRaw().bulkWrite(
@@ -230,13 +264,15 @@ export class TournamentPostponeService {
     if (result.matchedCount !== moving.length) throw conflict('A match just changed — refresh and try again');
   }
 
-  // One notice per person: players (all their team's moved matches),
-  // referees with an account, the pitch owner, and the organiser.
+  // One notice per person, whatever their roles: players (their team's
+  // moved matches), referees with an account, whoever's phone a guest
+  // referee uses (to pass it on), the pitch owner, and the organiser.
   private async notices(
     t: Tournament,
     moving: TournamentMatch[],
     plan: Map<string, Slot>,
     added: Array<{ pitch: TournamentPitch; day: TournamentPitchDay }>,
+    released: Array<{ pitch: TournamentPitch; day: TournamentPitchDay }>,
     reason: string | undefined,
     batch: Types.ObjectId,
     tx: ClientSession,
@@ -244,15 +280,34 @@ export class TournamentPostponeService {
     const newStart = (m: TournamentMatch) => plan.get(m._id.toString())!.start;
     const toDay = dateLabel(newStart(moving[0]));
     const because = reason ? ` Reason: ${reason}.` : '';
+    const count = (n: number) => `${n} ${n === 1 ? 'match' : 'matches'}`;
     const line = (m: TournamentMatch) => `${m.label}: ${slotLabel(new Date(m.slotStart))} → ${slotLabel(newStart(m))}`;
     const summary = (ms: TournamentMatch[]) =>
       ms.length === 1 ? `${ms[0].label} postponed from ${slotLabel(new Date(ms[0].slotStart))} to ${slotLabel(newStart(ms[0]))}.` : `${ms.length} matches postponed to ${toDay}: ${ms.map(line).join('; ')}.`;
-    const items: Announcement[] = [];
-    const notice = (to: Types.ObjectId, title: string, body: string, extra: Partial<Announcement> = {}) =>
-      items.push({ to, type: NOTIFICATION_TYPE.TOURNAMENT_SCHEDULE, title, body, key: `tournament-postpone:${batch}:${to}`, ...extra });
-    const told = new Set<string>();
+    const firstOf = (ms: TournamentMatch[]) => ms.reduce((a, b) => (newStart(a) < newStart(b) ? a : b));
+    const pitchName = (bookingId: Types.ObjectId) => t.pitches.find((p) => p._id.equals(bookingId))?.name ?? 'the pitch';
 
-    // Players: everyone in a moved team's squad, all of their moved matches in one notice.
+    // The first role sets the title and type; later ones add their line.
+    const byPerson = new Map<string, Announcement>();
+    const tell = (to: Types.ObjectId, notice: Omit<Announcement, 'to' | 'key'>) => {
+      const existing = byPerson.get(to.toString());
+      if (!existing) {
+        byPerson.set(to.toString(), { ...notice, to, key: `tournament-postpone:${batch}:${to}` });
+        return;
+      }
+      existing.body = `${existing.body} ${notice.body}`;
+      if (existing.email) existing.email = { ...existing.email, reasonLine: existing.body };
+      if (!notice.noEmail && existing.noEmail) Object.assign(existing, { noEmail: false, email: { ...notice.email, reasonLine: existing.body } });
+    };
+    const schedule = (title: string, body: string, decision: string, extra: Partial<Announcement> = {}) => ({
+      type: NOTIFICATION_TYPE.TOURNAMENT_SCHEDULE,
+      title,
+      body,
+      email: { decision, reasonLine: body, nextLine: 'See the updated fixtures in the app.' },
+      ...extra,
+    });
+
+    // Players: everyone in a moved team's squad, all of their moved matches.
     const teams: Team[] = await this.teams.findActive(t._id, tx);
     const byPlayer = new Map<string, { to: Types.ObjectId; matches: TournamentMatch[] }>();
     for (const m of moving) {
@@ -264,47 +319,54 @@ export class TournamentPostponeService {
         }
       }
     }
-    for (const [player, { to, matches }] of byPlayer) {
-      told.add(player);
-      const body = `${summary(matches)}${because}`;
-      notice(to, `${t.name}: match postponed`, body, { email: { decision: 'Match postponed', reasonLine: body, nextLine: 'See the updated fixtures in the app.' } });
-    }
+    for (const { to, matches } of byPlayer.values()) tell(to, schedule(`${t.name}: match postponed`, `${summary(matches)}${because}`, 'Match postponed'));
 
-    // Referees: one per referee with an account; guests are listed for the organiser to call.
+    // Referees: with an account, told directly; a guest, through whoever's
+    // phone they referee on (and listed for the organiser).
     const refereeIds = [...new Set(moving.filter((m) => m.referee).map((m) => m.referee!.toString()))].map((r) => new Types.ObjectId(r));
     const referees = refereeIds.length ? await this.referees.findRaw().find({ _id: { $in: refereeIds }, status: REFEREE_STATUS.ACCEPTED }).session(tx).lean<TournamentReferee[]>().exec() : [];
+    const relays = referees.filter((r) => !r.user && r.deviceOwner).map((r) => r.deviceOwner!);
+    const relayNames = relays.length ? await this.users.contactsOf(relays) : new Map<string, { firstName?: string }>();
     const callReferees: PostponeResult['callReferees'] = [];
     for (const referee of referees) {
       const theirs = moving.filter((m) => m.referee?.equals(referee._id as Types.ObjectId));
       if (!theirs.length) continue;
-      const pitchName = t.pitches.find((p) => p._id.equals(referee.bookingId))?.name ?? 'the pitch';
-      if (!referee.user) {
-        callReferees.push({ name: referee.guestName ?? 'Guest referee', phone: referee.guestPhone ?? null, pitchName });
+      const where = pitchName(referee.bookingId);
+      const when = `${toDay} from ${lagosTimeLabel(newStart(firstOf(theirs)))}`;
+      if (referee.user) {
+        tell(referee.user, schedule(`${t.name}: refereeing moved`, `Your ${theirs.length === 1 ? 'match' : count(theirs.length)} on ${where} moved to ${when}.${because}`, 'Refereeing moved'));
         continue;
       }
-      if (told.has(referee.user.toString())) continue;
-      told.add(referee.user.toString());
-      const first = theirs.reduce((a, b) => (newStart(a) < newStart(b) ? a : b));
-      const body = `Your ${theirs.length === 1 ? 'match' : `${theirs.length} matches`} on ${pitchName} moved to ${toDay} from ${lagosTimeLabel(newStart(first))}.${because}`;
-      notice(referee.user, `${t.name}: refereeing moved`, body, { email: { decision: 'Refereeing moved', reasonLine: body, nextLine: 'See the updated fixtures in the app.' } });
+      const name = referee.guestName ?? 'Your guest referee';
+      const owner = referee.deviceOwner;
+      callReferees.push({
+        name,
+        phone: referee.guestPhone ?? null,
+        pitchName: where,
+        relayedTo: owner ? { userId: owner.toString(), name: relayNames.get(owner.toString())?.firstName ?? '' } : null,
+      });
+      if (owner) {
+        tell(owner, schedule(`${t.name}: tell your guest referee`, `${name} (guest referee, on your phone) referees ${count(theirs.length)} on ${where}, now on ${when}. Please let them know.${because}`, 'Guest referee moved'));
+      }
     }
 
     // Pitch owners of the moved pitches (not the organiser's own pitch).
     for (const bookingId of new Set(moving.map((m) => m.bookingId.toString()))) {
       const pitch = t.pitches.find((p) => p._id.toString() === bookingId);
-      if (!pitch?.owner || pitch.owner.equals(t.organizer) || told.has(pitch.owner.toString())) continue;
-      told.add(pitch.owner.toString());
+      if (!pitch?.owner || pitch.owner.equals(t.organizer)) continue;
       const day = added.find((a) => a.pitch._id.toString() === bookingId)?.day;
-      const count = moving.filter((m) => m.bookingId.toString() === bookingId).length;
-      const body = day
-        ? `${t.name} will also use ${pitch.name} on ${dateLabel(day.startsAt)}, ${day.startTime}–${day.mustFinishBy}: ${count} postponed ${count === 1 ? 'match' : 'matches'}.`
-        : `${t.name} moved ${count} ${count === 1 ? 'match' : 'matches'} on ${pitch.name} to ${toDay}.`;
-      items.push({
-        to: pitch.owner,
+      const freed = released.filter((r) => r.pitch._id.toString() === bookingId).map((r) => r.day);
+      const n = moving.filter((m) => m.bookingId.toString() === bookingId).length;
+      const body = [
+        day
+          ? `${t.name} will also use ${pitch.name} on ${dateLabel(day.startsAt)}, ${day.startTime}–${day.mustFinishBy}: ${n} postponed ${n === 1 ? 'match' : 'matches'}.`
+          : `${t.name} moved ${count(n)} on ${pitch.name} to ${toDay}.`,
+        ...freed.map((d) => `${dateLabel(d.startsAt)} is free again for sessions.`),
+      ].join(' ');
+      tell(pitch.owner, {
         type: NOTIFICATION_TYPE.TOURNAMENT_BOOKING_UPDATE,
         title: `${pitch.name}: tournament schedule changed`,
         body,
-        key: `tournament-postpone:${batch}:${pitch.owner}`,
         pitch: day ? { ...pitch, days: [day] } : pitch,
         payload: { bookingId },
         email: {
@@ -315,11 +377,9 @@ export class TournamentPostponeService {
       });
     }
 
-    // The organiser: a confirmation, no email.
-    if (!told.has(t.organizer.toString())) {
-      notice(t.organizer, `${t.name}: postponed`, `${moving.length} ${moving.length === 1 ? 'match' : 'matches'} moved to ${toDay}.`, { noEmail: true });
-    }
-    return { items, callReferees };
+    // The organiser: a confirmation (in-app + push), added to anything else they're told.
+    tell(t.organizer, { type: NOTIFICATION_TYPE.TOURNAMENT_SCHEDULE, title: `${t.name}: postponed`, body: `${count(moving.length)} moved to ${toDay}.`, noEmail: true });
+    return { items: [...byPerson.values()], callReferees };
   }
 }
 

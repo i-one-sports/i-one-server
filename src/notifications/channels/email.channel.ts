@@ -56,13 +56,13 @@ export class EmailNotificationChannel extends BaseNotificationChannel<EmailNotif
     const template = BATCH_TEMPLATE_BY_TYPE[p.type];
     if (!template) {
       this.logger.warn(`No batch email template mapped for notification type ${p.type}`);
-      return { sent: 0, failed: p.recipients.length };
+      return { sent: 0, failed: p.recipients.length, failedRecipients: p.recipients.map((r) => r.to) };
     }
     try {
       return await this.mailerService.sendTemplateBatch({ template, recipients: p.recipients });
     } catch (error: unknown) {
       this.logger.error(`Batch email ${p.type} failed: ${error instanceof Error ? error.message : String(error)}`);
-      return { sent: 0, failed: p.recipients.length };
+      return { sent: 0, failed: p.recipients.length, failedRecipients: p.recipients.map((r) => r.to) };
     }
   }
 }
