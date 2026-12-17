@@ -27,3 +27,11 @@ The Node SDK starts before the NestJS entry point in production. Set `OTEL_ENABL
 ## Infrastructure Contract
 
 The separate infra repository must run a Collector reachable from the app container, accept OTLP/HTTP on port 4318, and configure the appropriate AWS exporter and IAM permissions. CloudWatch Agent/log routing must collect the container's stdout/stderr. Restrict collector access to the private application network and choose log retention and trace sampling deliberately.
+
+## Database Outages
+
+The API needs a writable MongoDB primary. When the Atlas cluster loses it (e.g. 17 Dec 2026, 10:03–10:17 UTC: two of three nodes unreachable), the app:
+
+- fails each request within about 10 seconds (`serverSelectionTimeoutMS`, `src/database/database.module.ts`) with `503 DATABASE_UNAVAILABLE`, instead of hanging for the driver's default 30 seconds;
+- keeps background jobs and the notification/email outbox retrying on their next tick (nothing is lost);
+- reports it on `GET /i-one/healthcheck/db` (`503` without a primary). `GET /i-one/healthcheck` stays `200`: point container health checks there, not at `/healthcheck/db`, so an outage doesn't restart the containers in a loop.
