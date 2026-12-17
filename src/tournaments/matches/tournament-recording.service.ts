@@ -8,6 +8,7 @@ import {
   REFEREE_MODE,
   REFEREE_STATUS,
   SubstitutionKind,
+  SubstitutionReason,
   Team,
   Tournament,
   TournamentMatch,
@@ -28,6 +29,8 @@ import { outcome, REVIEW_WINDOW_MS, TournamentResultsService } from './tournamen
 
 const S = TournamentStatus;
 type TeamSide = 'teamOne' | 'teamTwo';
+// A referee's substitution or no-show swap, as sent by the app.
+type SubChange = { eventId: string; team: TeamSide; off: string; on: string; reason?: SubstitutionReason };
 
 const bad = (message: string, code?: string) => new CustomHttpException(message, HttpStatus.BAD_REQUEST, code ? { code } : undefined);
 const oid = (id: string | Types.ObjectId) => {
@@ -223,7 +226,7 @@ export class TournamentRecordingService {
   // ─── Substitutions (rolling) and no-show swaps ───────────────────────────
   // During the match: one player off, one on (from this sheet), any number of
   // times; a player who went off can come back on.
-  async substitute(matchId: string, userId: string, data: { eventId: string; team: TeamSide; off: string; on: string }) {
+  async substitute(matchId: string, userId: string, data: SubChange) {
     const { match, referee } = await this.officiate(matchId, userId);
     if (this.hasSub(match, data.eventId)) return this.detail(match._id as Types.ObjectId);
     if (match.status !== MATCH_STATUS.LIVE) throw bad('Substitutions are recorded while the match is live', 'MATCH_NOT_LIVE');
@@ -231,7 +234,7 @@ export class TournamentRecordingService {
     const [off, on] = [oid(data.off), oid(data.on)];
     const problem = subProblem(sheet, data.team, match.substitutions ?? [], off, on);
     if (problem) throw bad(problem.message, problem.code);
-    const change = this.substitution(data.eventId, SubstitutionKind.SUB, data.team, off, on, userId, referee);
+    const change = this.substitution(data, SubstitutionKind.SUB, off, on, userId, referee);
     const n = (match.substitutions ?? []).length;
     const updated = await this.matches.findOneAndUpdate(
       { _id: match._id, status: MATCH_STATUS.LIVE, 'substitutions.eventId': { $ne: data.eventId }, [`substitutions.${n}`]: { $exists: false } },
@@ -242,7 +245,7 @@ export class TournamentRecordingService {
 
   // Before kick-off, once the sheet is locked: a starter who hasn't turned up
   // goes to the bench and one of the sheet's subs starts instead.
-  async swap(matchId: string, userId: string, data: { eventId: string; team: TeamSide; off: string; on: string }) {
+  async swap(matchId: string, userId: string, data: SubChange) {
     const { match, referee } = await this.officiate(matchId, userId);
     if (this.hasSub(match, data.eventId)) return this.detail(match._id as Types.ObjectId);
     if (match.status !== MATCH_STATUS.SCHEDULED) throw bad('Swaps are only before kick-off — record a substitution instead', 'MATCH_STARTED');
@@ -254,7 +257,7 @@ export class TournamentRecordingService {
     const problem = swapProblem(sheet, off, on);
     if (problem) throw bad(problem.message, problem.code);
     const next = swapped(sheet, off, on);
-    const change = this.substitution(data.eventId, SubstitutionKind.SWAP, data.team, off, on, userId, referee);
+    const change = this.substitution(data, SubstitutionKind.SWAP, off, on, userId, referee);
     const n = (match.substitutions ?? []).length;
     const updated = await this.matches.findOneAndUpdate(
       {
@@ -370,8 +373,18 @@ export class TournamentRecordingService {
     return sheet;
   }
 
-  private substitution(eventId: string, kind: SubstitutionKind, team: TeamSide, off: Types.ObjectId, on: Types.ObjectId, userId: string, referee: TournamentReferee | null): TournamentSubstitution {
-    return { eventId, kind, team, off, on, recordedByUser: oid(userId), referee: (referee?._id as Types.ObjectId | undefined) ?? null, at: new Date() };
+  private substitution(data: SubChange, kind: SubstitutionKind, off: Types.ObjectId, on: Types.ObjectId, userId: string, referee: TournamentReferee | null): TournamentSubstitution {
+    return {
+      eventId: data.eventId,
+      kind,
+      team: data.team,
+      off,
+      on,
+      ...(data.reason && { reason: data.reason }),
+      recordedByUser: oid(userId),
+      referee: (referee?._id as Types.ObjectId | undefined) ?? null,
+      at: new Date(),
+    };
   }
 
   private subsChanged(match: TournamentMatch) {
@@ -412,6 +425,7 @@ export class TournamentRecordingService {
       team: change.team,
       off: change.off.toString(),
       on: change.on.toString(),
+      reason: change.reason ?? null,
       undone: !!change.undoneBy,
       onPitch: this.pitchOf(match),
     });

@@ -1,3 +1,4 @@
+import { SubstitutionReason } from '@app/common';
 import { ArrayMaxSize, ArrayMinSize, ArrayUnique, IsArray, IsBoolean, IsEnum, IsIn, IsInt, IsMongoId, IsOptional, IsString, Length, Matches, Max, MaxLength, Min, ValidateIf } from 'class-validator';
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -87,6 +88,11 @@ export class SubstitutionDto {
 
   @IsMongoId()
   on: string;
+
+  // Why `off` went off: INJURY or TACTICAL (optional).
+  @IsOptional()
+  @IsEnum(SubstitutionReason)
+  reason?: SubstitutionReason;
 }
 
 // Referee: take back the team's latest substitution.
