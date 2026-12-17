@@ -155,6 +155,12 @@ export enum SubstitutionKind {
   SWAP = 'SWAP', // before kick-off, after the deadline: a no-show starter for a sub
 }
 
+// Why the player went off (optional: the referee may not say).
+export enum SubstitutionReason {
+  INJURY = 'INJURY',
+  TACTICAL = 'TACTICAL',
+}
+
 // One change recorded by the referee: one player off, one on, same side, so
 // a side always has playersPerSide on the pitch. A SWAP also rewrites the
 // locked sheet (who actually started).
@@ -174,6 +180,9 @@ export class TournamentSubstitution {
 
   @Prop({ type: SchemaTypes.ObjectId, ref: 'User', required: true })
   on: Types.ObjectId;
+
+  @Prop({ type: String, enum: Object.values(SubstitutionReason) })
+  reason?: SubstitutionReason;
 
   // The undo's eventId (SUB only); the change is kept for the record.
   @Prop({ type: String })

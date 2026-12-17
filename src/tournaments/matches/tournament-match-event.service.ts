@@ -59,6 +59,7 @@ export type TournamentMatchStreamEvent =
       team: 'teamOne' | 'teamTwo';
       off: string;
       on: string;
+      reason: 'INJURY' | 'TACTICAL' | null;
       undone: boolean;
       onPitch: { teamOne: string[]; teamTwo: string[] };
     };

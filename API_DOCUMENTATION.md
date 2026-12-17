@@ -2928,18 +2928,19 @@ Recorded by the match's referee (or the organiser taking over) — the same peop
 - **No-show swap (before kick-off, after the 30-minute deadline):** a starter who hasn't turned up goes to the bench and one of the sheet's subs starts instead. The sheet itself changes, so it shows who actually started.
 - Example, 5-a-side: Ada, Bola, Chi, Dayo, Ese start; Femi, Gbenga on the bench. Ese doesn't come → swap Ese for Femi. 12': Bola off, Gbenga on. 20': Chi off, Bola back on. **Appearances:** Ada, Bola, Chi, Dayo, Femi, Gbenga (not Ese).
 - Every change sends a new `eventId` (one per tap, reused on retries): a retry returns the match unchanged. Two phones changing the same match at once: one wins, the other gets `409 SUBS_CHANGED` with `{ onPitch }`.
-- Each change → match stream `{ "type": "substitution", "matchId", "tournamentId", "kind": "SUB" | "SWAP", "team", "off", "on", "undone": false, "onPitch": { "teamOne": [...], "teamTwo": [...] } }` and tournament SSE `match.updated`.
-- The match's `substitutions`: `[{ "eventId", "kind", "team", "off", "on", "undoneBy"?: "<eventId>", "recordedByUser", "referee", "at" }]`, in order (player ids; names are in `teamOne.players` / `teamTwo.players`).
+- **Reason (optional):** each change can say why the player went off, `"reason": "INJURY"` or `"TACTICAL"`. Leave it out if the referee doesn't say. Example: 12', Bola off injured → `{ "off": "<Bola>", "on": "<Gbenga>", "reason": "INJURY" }`.
+- Each change → match stream `{ "type": "substitution", "matchId", "tournamentId", "kind": "SUB" | "SWAP", "team", "off", "on", "reason": "INJURY" | "TACTICAL" | null, "undone": false, "onPitch": { "teamOne": [...], "teamTwo": [...] } }` and tournament SSE `match.updated`.
+- The match's `substitutions`: `[{ "eventId", "kind", "team", "off", "on", "reason"?: "INJURY" | "TACTICAL", "undoneBy"?: "<eventId>", "recordedByUser", "referee", "at" }]`, in order (player ids; names are in `teamOne.players` / `teamTwo.players`).
 
 ##### POST /tournament-matches/:matchId/substitutions
-Match `LIVE`: `{ "eventId": "sub-7f3a9c2e", "team": "teamOne", "off": "<userId>", "on": "<userId>" }` → **`201`** the match.
-- `400 MATCH_NOT_LIVE` · `400 NO_TEAM_SHEET` · `400 NOT_ON_PITCH` (`off` isn't on now) · `400 NOT_ON_BENCH` (`on` isn't on this sheet, or is already on) · `400 SAME_PLAYER` · `403` not the referee/organiser · `409 SUBS_CHANGED`.
+Match `LIVE`: `{ "eventId": "sub-7f3a9c2e", "team": "teamOne", "off": "<userId>", "on": "<userId>", "reason": "INJURY" }` (`reason` optional: `INJURY` | `TACTICAL`) → **`201`** the match.
+- `400` invalid `reason` · `400 MATCH_NOT_LIVE` · `400 NO_TEAM_SHEET` · `400 NOT_ON_PITCH` (`off` isn't on now) · `400 NOT_ON_BENCH` (`on` isn't on this sheet, or is already on) · `400 SAME_PLAYER` · `403` not the referee/organiser · `409 SUBS_CHANGED`.
 
 ##### PUT /tournament-matches/:matchId/substitutions/undo
 Match `LIVE`: `{ "eventId": "undo-1b2c3d4e", "team": "teamOne" }` → **`200`** the match. Takes back that team's latest substitution (it stays in the list with `undoneBy`; the player who came on doesn't count as having appeared through it). `400 NOTHING_TO_UNDO` · `400 MATCH_NOT_LIVE`.
 
 ##### POST /tournament-matches/:matchId/swaps
-Match `SCHEDULED`, sheet locked: `{ "eventId": "swap-9e8d7c6b", "team": "teamOne", "off": "<starter>", "on": "<sub on the sheet>" }` → **`201`** the match. `409 LINEUP_NOT_LOCKED` (before the deadline the captain changes the sheet) · `400 MATCH_STARTED` (record a substitution instead) · `400 NOT_ON_PITCH` (`off` isn't a starter) · `400 NOT_ON_BENCH` (`on` isn't one of the sheet's subs) · `400 SAME_PLAYER` · `403`.
+Match `SCHEDULED`, sheet locked: `{ "eventId": "swap-9e8d7c6b", "team": "teamOne", "off": "<starter>", "on": "<sub on the sheet>", "reason"?: "INJURY" | "TACTICAL" }` → **`201`** the match. `409 LINEUP_NOT_LOCKED` (before the deadline the captain changes the sheet) · `400 MATCH_STARTED` (record a substitution instead) · `400 NOT_ON_PITCH` (`off` isn't a starter) · `400 NOT_ON_BENCH` (`on` isn't one of the sheet's subs) · `400 SAME_PLAYER` · `403`.
 
 **For the app (referee screen):** show each side's `onPitch` and its bench (the sheet's other players). Before kick-off, a "Didn't turn up?" swap on each starter; while live, tap a player on the pitch then one on the bench to sub; "Undo last sub" per team. Refresh on the `substitution` stream event.
 
