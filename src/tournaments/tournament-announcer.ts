@@ -1,10 +1,9 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ClientSession, Types } from 'mongoose';
-import { Tournament, TournamentPitch } from '@app/common';
+import { MailVariables, Tournament, TournamentPitch } from '@app/common';
 import { lagosTimeLabel } from '@app/common/utils/lagos-time';
 import { NotificationOutboxService } from 'src/notifications/notification-outbox.service';
-import { EmailBatchParams, NOTIFICATION_TYPE } from 'src/notifications/notification.types';
-import { NotificationService } from 'src/notifications/notification.service';
+import { NOTIFICATION_TYPE } from 'src/notifications/notification.types';
 import { UserRepository } from 'src/users/users.repository';
 
 export interface Announcement {
@@ -45,77 +44,66 @@ export class TournamentAnnouncer {
 
   constructor(
     private readonly outbox: NotificationOutboxService,
-    private readonly notifications: NotificationService,
     private readonly users: UserRepository,
   ) {}
 
   // Every tournament notification goes out three ways, like session ones:
-  // in-app (the user's notifications stream) and push via the outbox, and an
-  // email. Emails go only for notifications newly queued (the dedupe key), so
-  // a retried request never emails twice. Never throws: the change that
-  // caused it has already happened.
+  // in-app and push, and an email — all as outbox rows, delivered and
+  // retried in the background (emails in batches per template). Queued once
+  // per dedupe key, so a retried request never notifies twice. Never throws:
+  // the change that caused it has already happened.
   async announce(t: Tournament, items: Announcement[]): Promise<void> {
     if (!items.length) return;
     try {
-      await this.emailQueued(t, items, await this.queue(t, items));
+      await this.queue(t, items);
     } catch (error) {
-      this.logger.error(`Failed to send tournament notifications for ${t._id}: ${(error as Error).message}`);
+      this.logger.error(`Failed to queue tournament notifications for ${t._id}: ${(error as Error).message}`);
     }
   }
 
-  // Push + in-app rows into the outbox (its dispatcher delivers and retries
-  // them). With `tx`, inside the caller's transaction: saved with the change
-  // or not at all; keys must then be new (see enqueueManyReturningKeys).
-  // Returns the keys newly queued. Throws.
-  queue(t: Tournament, items: Announcement[], tx?: ClientSession): Promise<Set<string>> {
-    if (!items.length) return Promise.resolve(new Set());
+  // The rows (with their emails) in one insert. With `tx`, inside the
+  // caller's transaction: saved with the change or not at all; keys must
+  // then be new (see enqueueManyReturningKeys). Returns the keys newly
+  // queued. Throws.
+  async queue(t: Tournament, items: Announcement[], tx?: ClientSession): Promise<Set<string>> {
+    if (!items.length) return new Set();
+    const wantEmail = items.filter((item) => !item.noEmail);
+    const contacts = wantEmail.length ? await this.users.contactsOf(wantEmail.map((item) => item.to)) : new Map();
     return this.outbox.enqueueManyReturningKeys(
-      items.map((item) => ({
-        params: {
-          type: item.type,
-          targetUserId: item.to.toString(),
-          title: item.title,
-          body: item.body,
-          payload: { tournamentId: t._id.toString(), ...item.payload },
-        },
-        options: { dedupeKey: item.key },
-      })),
+      items.map((item) => {
+        const contact = item.noEmail ? undefined : contacts.get(item.to.toString());
+        return {
+          params: {
+            type: item.type,
+            targetUserId: item.to.toString(),
+            title: item.title,
+            body: item.body,
+            payload: { tournamentId: t._id.toString(), ...item.payload },
+          },
+          options: {
+            dedupeKey: item.key,
+            ...(contact?.email && { email: { type: item.type, to: contact.email, variables: this.emailVariables(t, item, contact.firstName) } }),
+          },
+        };
+      }),
       tx,
     );
   }
 
-  // The emails for the items just queued (one provider batch per type).
-  // Never throws. Not retried if the provider fails.
-  async emailQueued(t: Tournament, items: Announcement[], queued: Set<string>): Promise<void> {
-    try {
-      const contacts = await this.users.contactsOf(items.map((item) => item.to));
-      const byType = new Map<NOTIFICATION_TYPE, EmailBatchParams['recipients']>();
-      for (const item of items.filter((i) => queued.has(i.key) && !i.noEmail)) {
-        const contact = contacts.get(item.to.toString());
-        if (!contact?.email) continue;
-        const recipients = byType.get(item.type) ?? [];
-        recipients.push({
-          to: contact.email,
-          // Every recipient gets every field (TOURNAMENT_EMAIL_FIELDS): batch
-          // providers take the field names from the first recipient.
-          variables: {
-            firstName: contact.firstName || 'there',
-            tournamentName: t.name,
-            // About one pitch: that booking's own days.
-            when: whenLabel(item.pitch?.days?.length ? item.pitch : t),
-            pitchName: item.pitch?.name ?? '',
-            hire: item.pitch ? hireLabel(item.pitch) : '',
-            decision: '',
-            reasonLine: '',
-            nextLine: '',
-            ...item.email,
-          },
-        });
-        byType.set(item.type, recipients);
-      }
-      for (const [type, recipients] of byType) await this.notifications.sendEmailBatch({ type, recipients });
-    } catch (error) {
-      this.logger.error(`Failed to send tournament notifications for ${t._id}: ${(error as Error).message}`);
-    }
+  // Every recipient gets every field (TOURNAMENT_EMAIL_FIELDS): batch
+  // providers take the field names from the first recipient.
+  private emailVariables(t: Tournament, item: Announcement, firstName?: string | null): MailVariables {
+    return {
+      firstName: firstName || 'there',
+      tournamentName: t.name,
+      // About one pitch: that booking's own days.
+      when: whenLabel(item.pitch?.days?.length ? item.pitch : t),
+      pitchName: item.pitch?.name ?? '',
+      hire: item.pitch ? hireLabel(item.pitch) : '',
+      decision: '',
+      reasonLine: '',
+      nextLine: '',
+      ...item.email,
+    };
   }
 }

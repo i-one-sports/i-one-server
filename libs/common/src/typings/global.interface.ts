@@ -101,6 +101,9 @@ export enum TournamentPitchDayStatus {
   APPROVED = 'APPROVED',
   DECLINED = 'DECLINED',
   SUGGESTED = 'SUGGESTED',
+  // Was APPROVED; every match on it moved to another day (postpone), so the
+  // pitch is free for sessions again.
+  RELEASED = 'RELEASED',
 }
 
 export interface MatchScoreUpdateEvent {

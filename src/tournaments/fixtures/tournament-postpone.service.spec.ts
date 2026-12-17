@@ -71,19 +71,21 @@ describe('TournamentPostponeService', () => {
       { _id: eagles, name: 'Eagles', players: [chidi, dayo] },
     ]),
   };
-  const refereeRows = [
-    { _id: userRef, bookingId, user: refUser, status: REFEREE_STATUS.ACCEPTED },
-    { _id: guestRef, bookingId, guestName: 'Tunde', guestPhone: '08030000000', status: REFEREE_STATUS.ACCEPTED },
-  ];
+  // The guest referees on Ada's phone (Ada is also a Lions player).
+  const guest: { _id: Types.ObjectId; bookingId: Types.ObjectId; guestName: string; guestPhone: string; deviceOwner: Types.ObjectId; status: REFEREE_STATUS } = {
+    _id: guestRef, bookingId, guestName: 'Tunde', guestPhone: '08030000000', deviceOwner: ada, status: REFEREE_STATUS.ACCEPTED,
+  };
+  const refereeRows = [{ _id: userRef, bookingId, user: refUser, status: REFEREE_STATUS.ACCEPTED }, guest];
   const referees = { findRaw: () => ({ find: () => ({ session: () => ({ lean: () => ({ exec: async () => refereeRows }) }) }) }) };
   const locations = { findListed: jest.fn(async () => [{ _id: locationId, name: 'Discovery Park' }]) };
   const holds = { assertFree: jest.fn() };
   const state = { publish: jest.fn(), pitchesChanged: jest.fn() };
-  const announcer = { queue: jest.fn(async () => new Set<string>()), emailQueued: jest.fn() };
+  const announcer = { queue: jest.fn(async () => new Set<string>()) };
+  const users = { contactsOf: jest.fn(async () => new Map([[ada.toString(), { firstName: 'Ada' }]])) };
   const connection = { transaction: async (fn: (session: object) => Promise<unknown>) => fn(tx) };
   const service = new TournamentPostponeService(
     tournaments as never, matches as never, teams as never, referees as never, locations as never,
-    holds as never, state as never, announcer as never, connection as never,
+    holds as never, state as never, announcer as never, users as never, connection as never,
   );
   const postpone = (dto: Partial<PostponeDto>, by = organiser) =>
     service.postpone(tournamentId.toString(), by.toString(), { toDate: '2026-12-19', startTime: '18:00', ...dto } as PostponeDto, now);
@@ -96,7 +98,6 @@ describe('TournamentPostponeService', () => {
     found = { tournament: tournament(), matches: [match('Group B · Matchday 2', '2026-12-18T17:00:00Z', { status: MATCH_STATUS.FINISHED }), fridayOne, fridayTwo, final] };
     tournamentUpdate.mockResolvedValue({ matchedCount: 1 });
     bulkWrite.mockResolvedValue({ matchedCount: 2 });
-    announcer.emailQueued.mockReturnValue(new Promise(() => undefined)); // the provider never answers
   });
 
   it("Friday → new Saturday: matches moved, day added (pitch checked free), everyone told in the transaction", async () => {
@@ -133,21 +134,27 @@ describe('TournamentPostponeService', () => {
     const to = items.map((i) => i.to.toString());
     expect(new Set(to).size).toBe(to.length);
     expect(to.sort()).toEqual([ada, bayo, chidi, dayo, refUser, owner, organiser].map(String).sort());
+    // Ada plays and lends her phone to the guest referee: one notice, both lines.
     const forAda = items.find((i) => i.to.equals(ada))!;
-    expect(forAda.body).toBe('Group A · Matchday 3 postponed from Fri 18 Dec, 6:24 PM to Sat 19 Dec, 6:00 PM. Reason: Rain.');
+    expect(forAda.body).toBe(
+      'Group A · Matchday 3 postponed from Fri 18 Dec, 6:24 PM to Sat 19 Dec, 6:00 PM. Reason: Rain. ' +
+        'Tunde (guest referee, on your phone) referees 1 match on Discovery Park, now on Sat 19 Dec from 6:24 PM. Please let them know. Reason: Rain.',
+    );
     expect(items.find((i) => i.to.equals(refUser))!.body).toBe('Your match on Discovery Park moved to Sat 19 Dec from 6:00 PM. Reason: Rain.');
     const forOwner = items.find((i) => i.to.equals(owner))!;
     expect(forOwner.type).toBe(NOTIFICATION_TYPE.TOURNAMENT_BOOKING_UPDATE);
     expect(forOwner.body).toBe('Discovery Park Tournament will also use Discovery Park on Sat 19 Dec, 18:00–21:00: 2 postponed matches.');
     expect(items.find((i) => i.to.equals(organiser))!.noEmail).toBe(true);
 
-    // Guests can't be notified: the organiser calls them.
-    expect(result.callReferees).toEqual([{ name: 'Tunde', phone: '08030000000', pitchName: 'Discovery Park' }]);
+    // Guests are listed too, with who was asked to pass it on.
+    expect(result.callReferees).toEqual([{ name: 'Tunde', phone: '08030000000', pitchName: 'Discovery Park', relayedTo: { userId: ada.toString(), name: 'Ada' } }]);
 
-    // After the commit: live update, and emails started without waiting on them.
+    // Friday keeps its played match, so it stays booked.
+    expect(result.releasedDays).toEqual([]);
+
+    // After the commit: live update.
     expect(state.pitchesChanged).toHaveBeenCalled();
     expect(state.publish).toHaveBeenCalledWith(tournamentId, 'schedule.postponed');
-    expect(announcer.emailQueued).toHaveBeenCalledTimes(1);
   });
 
   it('a day the pitch already has: its hours apply, no new day, no free check', async () => {
@@ -198,7 +205,6 @@ describe('TournamentPostponeService', () => {
     await expect(postpone({ fromDate: '2026-12-18', mustFinishBy: '21:00' })).rejects.toMatchObject({ status: 409 });
     expect(announcer.queue).not.toHaveBeenCalled();
     expect(state.publish).not.toHaveBeenCalled();
-    expect(announcer.emailQueued).not.toHaveBeenCalled();
   });
 
   it('a refused plan (too late for the day) → 409 with its code', async () => {
@@ -206,5 +212,63 @@ describe('TournamentPostponeService', () => {
       status: 409,
       response: expect.objectContaining({ details: expect.objectContaining({ code: 'RESCHEDULE_TOO_LATE' }) }),
     });
+  });
+
+  describe('releasing a day nothing is left on', () => {
+    const itemsQueued = () => (announcer.queue.mock.calls[0] as unknown as [unknown, Array<{ to: Types.ObjectId; body: string }>])[1];
+
+    it('Friday with only moved matches is released: free for sessions, out of the tournament days, owner told', async () => {
+      found.matches = [fridayOne, fridayTwo, final]; // nothing played on Friday
+      const result = await postpone({ fromDate: '2026-12-18', mustFinishBy: '21:00' });
+
+      expect(result.releasedDays).toEqual([{ bookingId: bookingId.toString(), pitchName: 'Discovery Park', date: '2026-12-18' }]);
+      const [, { $set }] = tournamentUpdate.mock.calls[0];
+      expect($set.pitches[0].days.map((d: { date: string; status: string }) => `${d.date} ${d.status}`)).toEqual([
+        '2026-12-16 APPROVED', '2026-12-18 RELEASED', '2026-12-19 APPROVED', '2026-12-20 APPROVED',
+      ]);
+      expect($set.days.map((d: { date: string }) => d.date)).toEqual(['2026-12-16', '2026-12-19', '2026-12-20']);
+      expect(state.pitchesChanged).toHaveBeenCalled();
+      expect(itemsQueued().find((i) => i.to.equals(owner))!.body).toBe(
+        'Discovery Park Tournament will also use Discovery Park on Sat 19 Dec, 18:00–21:00: 2 postponed matches. Fri 18 Dec is free again for sessions.',
+      );
+    });
+
+    it('released even when moving onto a day the pitch already has (the only write is the release)', async () => {
+      found.matches = [fridayTwo, final];
+      bulkWrite.mockResolvedValue({ matchedCount: 1 });
+      const result = await postpone({ fromDate: '2026-12-18', toDate: '2026-12-20', startTime: '19:00' });
+      expect(result.newDay).toBeNull();
+      expect(result.releasedDays.map((d) => d.date)).toEqual(['2026-12-18']);
+      expect(holds.assertFree).not.toHaveBeenCalled();
+      expect(tournamentUpdate).toHaveBeenCalledTimes(1);
+    });
+
+    it('a released day can be postponed back onto (a new day again, after the free check)', async () => {
+      found.tournament = tournament();
+      found.tournament.pitches[0].days[1] = { ...found.tournament.pitches[0].days[1], status: TournamentPitchDayStatus.RELEASED };
+      const sunday = match('Group B · Matchday 3', '2026-12-20T18:00:00Z');
+      found.matches = [sunday, final];
+      bulkWrite.mockResolvedValue({ matchedCount: 1 });
+      const result = await postpone({ matchIds: [sunday._id.toString()], toDate: '2026-12-18', mustFinishBy: '21:00' });
+      expect(result.newDay?.date).toBe('2026-12-18');
+      expect(holds.assertFree).toHaveBeenCalled();
+      const [, { $set }] = tournamentUpdate.mock.calls[0];
+      expect($set.pitches[0].days.find((d: { date: string }) => d.date === '2026-12-18').status).toBe('APPROVED');
+    });
+  });
+
+  it("a guest on the organiser's phone: the line goes into the organiser's notice", async () => {
+    guest.deviceOwner = organiser;
+    try {
+      await postpone({ fromDate: '2026-12-18', mustFinishBy: '21:00' });
+      const items = (announcer.queue.mock.calls[0] as unknown as [unknown, Array<{ to: Types.ObjectId; body: string }>])[1];
+      const forOrganiser = items.filter((i) => i.to.equals(organiser));
+      expect(forOrganiser).toHaveLength(1);
+      expect(forOrganiser[0].body).toBe(
+        'Tunde (guest referee, on your phone) referees 1 match on Discovery Park, now on Sat 19 Dec from 6:24 PM. Please let them know. 2 matches moved to Sat 19 Dec.',
+      );
+    } finally {
+      guest.deviceOwner = ada;
+    }
   });
 });

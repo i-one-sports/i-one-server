@@ -24,16 +24,13 @@ describe('tournament notifications', () => {
     pitches: [lakowe, tiger],
   } as unknown as Tournament;
 
-  let queued: Set<string>;
   let outbox: { enqueueManyReturningKeys: jest.Mock };
-  let notifications: { sendEmailBatch: jest.Mock };
   let users: { contactsOf: jest.Mock };
+  let announcer: TournamentAnnouncer;
   let announce: Announce;
 
   beforeEach(() => {
-    queued = new Set();
-    outbox = { enqueueManyReturningKeys: jest.fn(async (items: Array<{ options: { dedupeKey: string } }>) => new Set([...items.map((i) => i.options.dedupeKey)].filter((k) => !queued.has(k)))) };
-    notifications = { sendEmailBatch: jest.fn().mockResolvedValue({ sent: 1, failed: 0 }) };
+    outbox = { enqueueManyReturningKeys: jest.fn(async (items: Array<{ options: { dedupeKey: string } }>) => new Set(items.map((i) => i.options.dedupeKey))) };
     users = {
       contactsOf: jest.fn().mockResolvedValue(
         new Map([
@@ -42,7 +39,7 @@ describe('tournament notifications', () => {
         ]),
       ),
     };
-    const announcer = new TournamentAnnouncer(outbox as never, notifications as never, users as never);
+    announcer = new TournamentAnnouncer(outbox as never, users as never);
     announce = announcer.announce.bind(announcer) as unknown as Announce;
   });
 
@@ -51,40 +48,50 @@ describe('tournament notifications', () => {
       to: p.owner, type: NOTIFICATION_TYPE.TOURNAMENT_BOOKING_REQUEST, title: `Tournament booking request: ${p.name}`,
       body: 'x', key: `tournament-booking-request:${p._id}`, pitch: p, payload: { bookingId: p._id.toString() },
     }));
+  type Queued = { params: { targetUserId: string; payload: Record<string, string> }; options: { dedupeKey: string; email?: { type: string; to: string; variables: Record<string, string> } } };
+  const queuedItems = (): Queued[] => outbox.enqueueManyReturningKeys.mock.calls[0][0];
 
-  it('queues in-app + push for each owner and emails them in one batch', async () => {
+  it('queues in-app + push + the email for each owner, in one insert (sent and retried by the outbox)', async () => {
     await announce(tournament, requests());
 
-    const [items] = outbox.enqueueManyReturningKeys.mock.calls[0];
+    expect(outbox.enqueueManyReturningKeys).toHaveBeenCalledTimes(1);
+    const items = queuedItems();
     expect(items).toHaveLength(2);
     expect(items[0].params).toMatchObject({ targetUserId: ownerA.toString(), payload: { tournamentId: tournament._id.toString(), bookingId: lakowe._id.toString() } });
 
-    expect(notifications.sendEmailBatch).toHaveBeenCalledTimes(1);
-    const { type, recipients } = notifications.sendEmailBatch.mock.calls[0][0];
-    expect(type).toBe(NOTIFICATION_TYPE.TOURNAMENT_BOOKING_REQUEST);
-    expect(recipients.map((r: { to: string }) => r.to)).toEqual(['a@example.com', 'b@example.com']);
-    expect(recipients[0].variables).toMatchObject({ firstName: 'Ade', pitchName: 'Lakowe Turf', hire: '₦24,000 (paid directly to the owner)' });
-    expect(recipients[1].variables).toMatchObject({ firstName: 'there', hire: 'Not set — agree it with the owner' });
-    expect(recipients[0].variables.when).toMatch(/^Sat 21 Nov, 2:00 PM – 5:00 PM$/);
+    const emails = items.map((i) => i.options.email!);
+    expect(emails.map((e) => [e.type, e.to])).toEqual([
+      [NOTIFICATION_TYPE.TOURNAMENT_BOOKING_REQUEST, 'a@example.com'],
+      [NOTIFICATION_TYPE.TOURNAMENT_BOOKING_REQUEST, 'b@example.com'],
+    ]);
+    expect(emails[0].variables).toMatchObject({ firstName: 'Ade', pitchName: 'Lakowe Turf', hire: '₦24,000 (paid directly to the owner)' });
+    expect(emails[1].variables).toMatchObject({ firstName: 'there', hire: 'Not set — agree it with the owner' });
+    expect(emails[0].variables.when).toMatch(/^Sat 21 Nov, 2:00 PM – 5:00 PM$/);
   });
 
-  it('every recipient carries every tournament email field, whatever the provider', async () => {
+  it('every email carries every tournament email field, whatever the provider', async () => {
     await announce(tournament, requests());
-    for (const r of notifications.sendEmailBatch.mock.calls[0][0].recipients) {
-      expect(Object.keys(r.variables).sort()).toEqual([...TOURNAMENT_EMAIL_FIELDS].sort());
+    for (const item of queuedItems()) {
+      expect(Object.keys(item.options.email!.variables).sort()).toEqual([...TOURNAMENT_EMAIL_FIELDS].sort());
     }
   });
 
-  it('a notification already queued (retry) is not emailed again', async () => {
-    queued.add(`tournament-booking-request:${lakowe._id}`);
-    await announce(tournament, requests());
-    const { recipients } = notifications.sendEmailBatch.mock.calls[0][0];
-    expect(recipients.map((r: { to: string }) => r.to)).toEqual(['b@example.com']);
+  it('no email for noEmail items or people without an address (push + in-app still queued)', async () => {
+    users.contactsOf.mockResolvedValue(new Map([[ownerB.toString(), {}]]));
+    const [a, b] = requests();
+    await announce(tournament, [{ ...a, noEmail: true }, b]);
+    expect(queuedItems().map((i) => i.options.email)).toEqual([undefined, undefined]);
+    expect(users.contactsOf).toHaveBeenCalledWith([ownerB]);
+  });
+
+  it('queue() writes inside the caller\'s transaction', async () => {
+    const tx = { id: 'tx' };
+    await announcer.queue(tournament, requests() as never, tx as never);
+    expect(outbox.enqueueManyReturningKeys.mock.calls[0][1]).toBe(tx);
   });
 
   it('never throws — the change that caused it already happened', async () => {
     outbox.enqueueManyReturningKeys.mockRejectedValueOnce(new Error('db down'));
     await expect(announce(tournament, requests())).resolves.toBeUndefined();
-    expect(notifications.sendEmailBatch).not.toHaveBeenCalled();
   });
 });
