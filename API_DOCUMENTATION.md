@@ -430,12 +430,14 @@ Register a new user account.
 - `position`: `"GK"` | `"DF"` | `"MF"` | `"FW"` | `"ST"` (one per player; `GK` and `FW` added for tournaments — forwards/wingers are `FW`, the striker `ST`)
 - `phoneNumber`: Nigerian format (`+234...`)
 - `avatar`: optional — upload first with `POST /user/avatar`, then include URL here
+- `location`: optional. The app asks for location permission after sign-up instead. If sent, it must be `{ "type": "Point", "coordinates": [lng, lat] }` (`type` may be left out). When it's left out or `null`, the account is stored with `coordinates: [0, 0]`, so **treat `[0, 0]` as "no saved location"**. Save one later with `PATCH /user/profile`. The server never reads a player's saved location: nearby pitches and sessions use the `lng`/`lat` sent with each request.
 - Registration automatically queues an email verification OTP. The OTP expires
   in 10 minutes and can be resent with `POST /user/verify-email/send`.
 
 **Success Response** `201 Created`: Full user document.
 
 **Error Responses**:
+- `400` — validation failed, including a malformed `location` (e.g. `{}`, empty or out-of-range coordinates)
 - `409` — email, phone number, or nickname already registered
 
 ---
@@ -541,7 +543,11 @@ Update the authenticated user's profile.
 
 **Success Response** `200 OK`: Updated user document (password cleared).
 
+**Field Notes**:
+- `location`: same shape and check as at sign-up. This is how the app saves the player's location after "Use my location".
+
 **Error Responses**:
+- `400` — validation failed, including a malformed `location`
 - `409` — nickname already taken
 
 ---

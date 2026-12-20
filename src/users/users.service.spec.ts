@@ -15,7 +15,7 @@ import {
   NOTIFICATION_CHANNEL,
   NOTIFICATION_TYPE,
 } from 'src/notifications/notification.types';
-import { RegisterOwnerRequest } from './dto/user.dto';
+import { RegisterOwnerRequest, registerUserRequest } from './dto/user.dto';
 
 jest.mock('bcrypt', () => ({
   hash: jest.fn(),
@@ -203,6 +203,46 @@ describe('UsersService', () => {
           dateOfBirth: expect.anything(),
         }),
       );
+    });
+
+    it.each([
+      ['left out', undefined],
+      ['null', null],
+    ])('registers with location %s, leaving it to the schema default', async (_label, location) => {
+      (bcrypt.hash as jest.Mock).mockResolvedValue('hashed-password');
+      usersRepository.findOne.mockResolvedValue(null);
+      usersRepository.create.mockResolvedValue({ _id: userId, email: 'jane@example.com' });
+      const request: Partial<registerUserRequest> = {
+        firstName: 'Jane',
+        lastName: 'Doe',
+        nickname: 'jane',
+        email: 'jane@example.com',
+        password: 'secret',
+        ...(location === undefined ? {} : { location: location as unknown as registerUserRequest['location'] }),
+      };
+
+      await service.registerUser(request as registerUserRequest);
+
+      const payload = usersRepository.create.mock.calls[0][0] as Record<string, unknown>;
+      expect(payload).not.toHaveProperty('location');
+    });
+
+    it('saves a location the app sends', async () => {
+      (bcrypt.hash as jest.Mock).mockResolvedValue('hashed-password');
+      usersRepository.findOne.mockResolvedValue(null);
+      usersRepository.create.mockResolvedValue({ _id: userId, email: 'jane@example.com' });
+      const location = { type: 'Point', coordinates: [3.3792, 6.5244] } as registerUserRequest['location'];
+
+      await service.registerUser({
+        firstName: 'Jane',
+        lastName: 'Doe',
+        nickname: 'jane',
+        email: 'jane@example.com',
+        password: 'secret',
+        location,
+      } as registerUserRequest);
+
+      expect(usersRepository.create).toHaveBeenCalledWith(expect.objectContaining({ location }));
     });
   });
 
