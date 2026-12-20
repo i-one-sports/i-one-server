@@ -24,8 +24,35 @@ import {
   ValidateIf,
   ValidateNested,
   Matches,
+  Validate,
+  ValidatorConstraint,
+  ValidatorConstraintInterface,
 } from 'class-validator';
 import { Type } from 'class-transformer';
+
+// A player's saved location: { type?: 'Point', coordinates: [lng, lat] }.
+// Checked as a whole rather than as a nested DTO, so extra keys an older
+// app may send inside it are ignored (as they always were) instead of
+// being refused by forbidNonWhitelisted. Without this check a malformed
+// point reaches the 2dsphere index and fails as a 500.
+@ValidatorConstraint({ name: 'isGeoPoint' })
+export class IsGeoPoint implements ValidatorConstraintInterface {
+  validate(value: unknown): boolean {
+    if (typeof value !== 'object' || value === null) return false;
+    const { type, coordinates } = value as { type?: unknown; coordinates?: unknown };
+    if (type !== undefined && type !== 'Point') return false;
+    if (!Array.isArray(coordinates) || coordinates.length !== 2) return false;
+    const [lng, lat] = coordinates as unknown[];
+    return (
+      typeof lng === 'number' && Number.isFinite(lng) && lng >= -180 && lng <= 180 &&
+      typeof lat === 'number' && Number.isFinite(lat) && lat >= -90 && lat <= 90
+    );
+  }
+
+  defaultMessage(): string {
+    return 'location must be { "type": "Point", "coordinates": [lng, lat] } with lng -180..180 and lat -90..90';
+  }
+}
 
 export class UpdateUserDto {
   @IsString()
@@ -58,6 +85,7 @@ export class UpdateUserDto {
   position?: PLAYER_POSITION;
 
   @IsOptional()
+  @Validate(IsGeoPoint)
   location?: LocationCoordinates;
 
   @IsNumber()
@@ -117,8 +145,10 @@ export class registerUserRequest {
   @IsNotEmpty()
   position: PLAYER_POSITION; // GK, DF, MF, FW, ST
 
-  @IsNotEmpty()
-  location: LocationCoordinates;
+  // Optional: the app asks for location permission after sign-up instead.
+  @IsOptional()
+  @Validate(IsGeoPoint)
+  location?: LocationCoordinates;
 
   @IsBoolean()
   @IsOptional()

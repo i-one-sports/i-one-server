@@ -226,7 +226,8 @@ export class UsersService {
       ...(address ? { address } : {}),
       lastName,
       firstName,
-      location,
+      // Left out when not sent (or null): the schema default applies.
+      ...(location ? { location } : {}),
       position,
       isOwner: false,
       nickname,
