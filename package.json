@@ -36,7 +36,8 @@
     "migrate:pitch-cities": "ts-node -r tsconfig-paths/register src/helpers/migrate-pitch-cities",
     "migrate:tournament-pitch-days": "ts-node -r tsconfig-paths/register src/helpers/migrate-tournament-pitch-days",
     "migrate:clubs": "ts-node -r tsconfig-paths/register src/helpers/migrate-clubs",
-    "sanitize:webhook-payloads": "ts-node -r tsconfig-paths/register src/helpers/sanitize-webhook-payloads"
+    "sanitize:webhook-payloads": "ts-node -r tsconfig-paths/register src/helpers/sanitize-webhook-payloads",
+    "mask:bank-account-numbers": "ts-node -r tsconfig-paths/register src/helpers/mask-bank-account-numbers"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.858.0",
