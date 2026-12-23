@@ -1,5 +1,6 @@
 import { Types } from 'mongoose';
-import { WithdrawalService } from './withdrawal.service';
+import { WithdrawalService, withdrawalReference } from './withdrawal.service';
+import { Posting } from './wallet-posting.service';
 import { BankAccountRepository } from '../repositories/bank-account.repository';
 import { WalletService } from './wallet.service';
 import { PaystackService } from '@app/common/providers/paystack.service';
@@ -12,6 +13,8 @@ describe('WithdrawalService: bank account numbers', () => {
   const walletId = new Types.ObjectId();
   let bankAccounts: { create: jest.Mock; find: jest.Mock; findOne: jest.Mock; findOneAndUpdate: jest.Mock };
   let wallets: { getWalletByUserId: jest.Mock; debitWallet: jest.Mock };
+  let posting: { post: jest.Mock };
+  let transactions: { findOne: jest.Mock };
   let paystack: { resolveAccount: jest.Mock; createTransferRecipient: jest.Mock; initiateTransfer: jest.Mock };
   let service: WithdrawalService;
 
@@ -26,6 +29,9 @@ describe('WithdrawalService: bank account numbers', () => {
       getWalletByUserId: jest.fn().mockResolvedValue({ _id: walletId, balance: 1_000_000, kind: 'OWNER' }),
       debitWallet: jest.fn().mockResolvedValue(undefined),
     };
+    // post() returns the rows it wrote, like the real one.
+    posting = { post: jest.fn(async (postings: Posting[]) => postings.map((p) => ({ ...p, status: 'SUCCESS' }))) };
+    transactions = { findOne: jest.fn().mockResolvedValue(null) };
     paystack = {
       resolveAccount: jest.fn().mockResolvedValue({ data: { account_name: 'MARVELLOUS EZEMBA' } }),
       createTransferRecipient: jest.fn().mockResolvedValue({ recipient_code: 'RCP_abc' }),
@@ -35,9 +41,9 @@ describe('WithdrawalService: bank account numbers', () => {
       bankAccounts as unknown as BankAccountRepository,
       wallets as unknown as WalletService,
       paystack as unknown as PaystackService,
-      {} as WalletPostingService,
+      posting as unknown as WalletPostingService,
       {} as SettingsService,
-      {} as TransactionRepository,
+      transactions as unknown as TransactionRepository,
     );
   });
 
@@ -76,7 +82,104 @@ describe('WithdrawalService: bank account numbers', () => {
     const result = await service.withdrawFunds(userId.toString(), 200_000);
 
     expect(paystack.initiateTransfer).toHaveBeenCalledWith(200_000, 'RCP_abc', expect.stringMatching(/^WITHDRAWAL_/), 'Withdrawal');
-    expect(wallets.debitWallet.mock.calls[0][4]).toEqual(expect.objectContaining({ accountNumber: '******3411' }));
-    expect(result.bankAccount.accountNumber).toBe('******3411');
+    expect((posting.post.mock.calls[0][0] as Posting[])[0].metadata).toEqual(expect.objectContaining({ accountNumber: '******3411' }));
+    expect(result.bankAccount?.accountNumber).toBe('******3411');
+  });
+});
+
+describe('WithdrawalService: double spending and repeated requests', () => {
+  const userId = new Types.ObjectId().toString();
+  const walletId = new Types.ObjectId();
+  const bankId = new Types.ObjectId();
+  const KEY = 'tap-6f1c2b9e-0a4d';
+  let posting: { post: jest.Mock };
+  let transactions: { findOne: jest.Mock };
+  let paystack: { initiateTransfer: jest.Mock };
+  let wallets: { getWalletByUserId: jest.Mock; debitWallet: jest.Mock };
+  let service: WithdrawalService;
+
+  beforeEach(() => {
+    posting = { post: jest.fn(async (postings: Posting[]) => postings.map((p) => ({ ...p, status: 'SUCCESS' }))) };
+    transactions = { findOne: jest.fn().mockResolvedValue(null) };
+    paystack = { initiateTransfer: jest.fn().mockResolvedValue({ status: 'pending' }) };
+    wallets = {
+      getWalletByUserId: jest.fn().mockResolvedValue({ _id: walletId, balance: 20_888_000 }),
+      debitWallet: jest.fn(),
+    };
+    const bankAccounts = {
+      findOne: jest.fn().mockResolvedValue({ _id: bankId, accountNumber: '******3411', bankName: 'Guaranty Trust Bank', accountName: 'M E', paystackRecipientCode: 'RCP_abc' }),
+    };
+    service = new WithdrawalService(
+      bankAccounts as unknown as BankAccountRepository,
+      wallets as unknown as WalletService,
+      paystack as unknown as PaystackService,
+      posting as unknown as WalletPostingService,
+      {} as SettingsService,
+      transactions as unknown as TransactionRepository,
+    );
+  });
+
+  const firstRow = (overrides: Record<string, unknown> = {}) => ({
+    reference: withdrawalReference(userId, KEY),
+    amount: 200_000,
+    metadata: { attemptId: 'first', bankAccountId: bankId.toString(), accountNumber: '******3411', bankName: 'Guaranty Trust Bank', transferStatus: 'SUCCESS' },
+    ...overrides,
+  });
+
+  it('an owner withdrawal is checked by the posting write (≥ amount), with no earnings change', async () => {
+    await service.withdrawFunds(userId, 200_000, undefined, undefined, true);
+
+    const [p] = posting.post.mock.calls[0][0] as Posting[];
+    expect(p).toEqual(expect.objectContaining({ walletId, type: 'DEBIT', amount: 200_000, source: 'WITHDRAWAL' }));
+    expect(p.earnings).toBeUndefined();
+    expect(wallets.debitWallet).not.toHaveBeenCalled();
+  });
+
+  it('the same key always gives the same reference, per user', () => {
+    expect(withdrawalReference(userId, KEY)).toBe(withdrawalReference(userId, KEY));
+    expect(withdrawalReference(userId, KEY)).toMatch(/^WITHDRAWAL_[0-9a-f]{32}$/);
+    expect(withdrawalReference(new Types.ObjectId().toString(), KEY)).not.toBe(withdrawalReference(userId, KEY));
+    expect(withdrawalReference(userId)).not.toBe(withdrawalReference(userId));
+  });
+
+  it('a key seen before → the first withdrawal, no debit and no transfer (even with the balance now lower)', async () => {
+    transactions.findOne.mockResolvedValue(firstRow());
+    wallets.getWalletByUserId.mockResolvedValue({ _id: walletId, balance: 0 });
+
+    const result = await service.withdrawFunds(userId, 200_000, undefined, undefined, true, KEY);
+
+    expect(result).toEqual(expect.objectContaining({ reference: withdrawalReference(userId, KEY), status: 'SUCCESS', replayed: true }));
+    expect(posting.post).not.toHaveBeenCalled();
+    expect(paystack.initiateTransfer).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a different amount', 300_000, undefined],
+    ['a different bank account', 200_000, new Types.ObjectId().toString()],
+  ])('the same key for %s → 409 IDEMPOTENCY_KEY_REUSED', async (_label, amount, bankAccountId) => {
+    transactions.findOne.mockResolvedValue(firstRow());
+
+    await expect(service.withdrawFunds(userId, amount, bankAccountId, undefined, true, KEY)).rejects.toMatchObject({
+      status: 409,
+      response: expect.objectContaining({ details: expect.objectContaining({ code: 'IDEMPOTENCY_KEY_REUSED' }) }),
+    });
+    expect(posting.post).not.toHaveBeenCalled();
+  });
+
+  it('a twin request committed first → answered with its row, no second transfer', async () => {
+    posting.post.mockResolvedValue([firstRow({ metadata: { ...firstRow().metadata, transferStatus: 'PENDING' } })]);
+
+    const result = await service.withdrawFunds(userId, 200_000, undefined, undefined, true, KEY);
+
+    expect(result).toEqual(expect.objectContaining({ replayed: true, status: 'PENDING' }));
+    expect(paystack.initiateTransfer).not.toHaveBeenCalled();
+  });
+
+  it('a new key makes a new withdrawal and starts the transfer with the derived reference', async () => {
+    const result = await service.withdrawFunds(userId, 200_000, undefined, undefined, true, KEY);
+
+    expect(paystack.initiateTransfer).toHaveBeenCalledWith(200_000, 'RCP_abc', withdrawalReference(userId, KEY), 'Withdrawal');
+    expect(result).toEqual(expect.objectContaining({ status: 'PENDING', reference: withdrawalReference(userId, KEY) }));
+    expect((result as { replayed?: boolean }).replayed).toBeUndefined();
   });
 });

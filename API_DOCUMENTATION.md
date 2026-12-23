@@ -3992,6 +3992,8 @@ Withdraw funds to a bank account.
 
 **Auth required**: Yes (JWT cookie; owner, or organiser with entry fees)
 
+**Headers** (optional, recommended): `Idempotency-Key: <8–100 letters, digits, - or _>`. Make **one key per withdrawal the user confirms** (e.g. a UUID when they tap Confirm), and send the **same key** if that request is retried after a timeout or a double tap. The same key again returns the first withdrawal as it stands now, with `"replayed": true`: no second debit, no second transfer. Without the header every request is a new withdrawal, as before.
+
 **Request Body**:
 ```json
 {
@@ -4003,7 +4005,7 @@ Withdraw funds to a bank account.
 
 **Field Notes**:
 - `bankAccountId`: optional — if omitted, uses the default bank account
-- Owners: amount must be ≤ wallet balance
+- Owners: amount must be ≤ wallet balance. Checked again inside the database write, so two withdrawals at the same moment can never take more than the balance: the second gets `402 INSUFFICIENT_BALANCE`
 - Organisers: amount ≥ ₦1,000 and ≤ `withdrawable`
 
 **What happens to the money:** it leaves the wallet as soon as the withdrawal starts and is sent to the bank by Paystack. If the transfer fails or Paystack reverses it, **the whole amount comes back to the wallet automatically** (once — a transaction `WITHDRAWAL_RETURNED_<reference>`), and for an organiser it can be withdrawn again. Each withdrawal's transaction carries `metadata.transferStatus`: `PENDING` (on its way) → `SUCCESS` | `FAILED` | `REVERSED` (the last two: money returned). A withdrawal Paystack hasn't settled after 15 minutes is checked with Paystack every 10 minutes.
@@ -4015,9 +4017,19 @@ Withdraw funds to a bank account.
 ```
 If Paystack couldn't be reached to confirm the transfer started, `message` says it's being confirmed with the bank and `transferData` is absent; the money comes back by itself if it doesn't go through.
 
+**Repeated request** (same `Idempotency-Key`) `201 Created`: the first withdrawal, with its current status:
+```json
+{ "message": "Withdrawal already submitted", "reference": "WITHDRAWAL_…", "amount": 5000000, "status": "SUCCESS",
+  "bankAccount": { "accountNumber": "******6789", "bankName": "GTB" }, "replayed": true }
+```
+`status` is `PENDING` | `SUCCESS` | `FAILED` | `REVERSED`.
+
 **Error Responses**:
 - `400 WITHDRAWAL_FAILED` `{ reference }` — Paystack refused the transfer and nothing was sent: the money is **already back in the wallet**; try again later.
 - `400` — insufficient balance (owners)
+- `400 INVALID_IDEMPOTENCY_KEY` — the `Idempotency-Key` header isn't 8–100 letters, digits, `-` or `_`
+- `402 INSUFFICIENT_BALANCE` `{ shortfall }` — another withdrawal or payment took the money at the same moment; nothing was taken for this one
+- `409 IDEMPOTENCY_KEY_REUSED` `{ reference }` — that key was already used for a withdrawal with a different amount or bank account; make a new key for a new withdrawal
 - `400 WITHDRAWAL_TOO_SMALL` `{ min }` / `400 MORE_THAN_WITHDRAWABLE` `{ available }` (organisers)
 - `403` — not an owner or organiser with entry fees
 - `404` — no default bank account found
