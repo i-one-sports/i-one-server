@@ -12,7 +12,7 @@ import { WalletService } from './wallet.service';
 import { PaystackService } from '@app/common/providers/paystack.service';
 import { Types } from 'mongoose';
 import { TransactionSource } from '@app/common/schemas/transaction.schema';
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 
 // Where a withdrawal's bank transfer is (Transaction.metadata.transferStatus).
 // The wallet is debited when the withdrawal starts; FAILED and REVERSED mean
@@ -29,6 +29,18 @@ const CHECK_AFTER_MS = 15 * 60 * 1000;
 // …and flagged for a person after this long.
 const STUCK_AFTER_MS = 24 * 60 * 60 * 1000;
 const naira = (kobo: number) => `₦${(kobo / 100).toLocaleString('en-NG')}`;
+
+// What the app may send as Idempotency-Key: one per withdrawal it means to
+// make (e.g. a UUID made when the user confirms), reused on retries.
+export const IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9_-]{8,100}$/;
+
+// The withdrawal's reference — also Paystack's transfer reference. With a key
+// it's derived from it (per user), so a repeat of the same request finds the
+// first withdrawal; without one it's random, as before.
+export function withdrawalReference(userId: string, idempotencyKey?: string): string {
+  if (!idempotencyKey) return `WITHDRAWAL_${randomUUID()}`;
+  return `WITHDRAWAL_${createHash('sha256').update(`${userId}:${idempotencyKey}`).digest('hex').slice(0, 32)}`;
+}
 
 @Injectable()
 export class WithdrawalService {
@@ -201,8 +213,17 @@ export class WithdrawalService {
     bankAccountId?: string,
     reason?: string,
     isOwner = true,
+    idempotencyKey?: string,
   ) {
     this.logger.log(`Processing withdrawal for user: ${userId}, amount: ${amount}`);
+
+    // Same key again (a retry or a double tap): answer with the first
+    // withdrawal, before any balance check — never a second debit or transfer.
+    const reference = withdrawalReference(userId, idempotencyKey);
+    if (idempotencyKey) {
+      const existing = await this.withdrawal(reference);
+      if (existing) return this.replay(existing, amount, bankAccountId);
+    }
 
     const wallet = await this.walletService.getWalletByUserId(userId);
     const earningsOnly = !isOwner && wallet.kind !== WALLET_KIND.OWNER;
@@ -243,8 +264,11 @@ export class WithdrawalService {
       throw new BadRequestException('Bank account is not properly configured');
     }
 
-    const reference = `WITHDRAWAL_${randomUUID()}`;
+    // Marks this attempt's row: if a twin request with the same key commits
+    // first, post() hands us its row and we must not start a second transfer.
+    const attemptId = randomUUID();
     const meta = {
+      attemptId,
       bankAccountId: bankAccount._id.toString(),
       accountNumber: bankAccount.accountNumber,
       bankName: bankAccount.bankName,
@@ -253,23 +277,24 @@ export class WithdrawalService {
     };
     const bankView = { accountNumber: bankAccount.accountNumber, bankName: bankAccount.bankName, accountName: bankAccount.accountName };
 
-    // The money is set aside first (taken from the wallet), then sent.
-    if (earningsOnly) {
-      // Earnings and balance both checked inside the same write.
-      await this.posting.post([
-        {
-          walletId: wallet._id as Types.ObjectId,
-          type: TransactionType.DEBIT,
-          amount,
-          source: TransactionSource.WITHDRAWAL,
-          reference,
-          earnings: -amount,
-          metadata: meta,
-          initiatedBy: new Types.ObjectId(userId),
-        },
-      ]);
-    } else {
-      await this.walletService.debitWallet(wallet._id, amount, TransactionSource.WITHDRAWAL, reference, meta, new Types.ObjectId(userId));
+    // The money is set aside first (taken from the wallet), then sent. The
+    // write itself checks there's still enough (and, for organisers, enough
+    // released earnings), so two withdrawals at once can't both spend it.
+    const [row] = await this.posting.post([
+      {
+        walletId: wallet._id as Types.ObjectId,
+        type: TransactionType.DEBIT,
+        amount,
+        source: TransactionSource.WITHDRAWAL,
+        reference,
+        ...(earningsOnly && { earnings: -amount }),
+        metadata: meta,
+        initiatedBy: new Types.ObjectId(userId),
+      },
+    ]);
+    if (row?.metadata?.attemptId !== attemptId) {
+      this.logger.warn(`Withdrawal ${reference} was already made by a twin request; answering with it`);
+      return this.replay(row, amount, bankAccountId);
     }
 
     try {
@@ -370,6 +395,26 @@ export class WithdrawalService {
         this.logger.warn(`Couldn't check withdrawal ${tx.reference} with Paystack: ${(error as Error)?.message}`);
       }
     }
+  }
+
+  // The answer to a repeated request: the first withdrawal as it stands now.
+  private replay(existing: Transaction, amount: number, bankAccountId?: string) {
+    const meta = existing.metadata ?? {};
+    if (existing.amount !== amount || (bankAccountId && meta.bankAccountId !== bankAccountId)) {
+      throw new CustomHttpException(
+        'This Idempotency-Key was already used for a different withdrawal — use a new key for a new withdrawal',
+        HttpStatus.CONFLICT,
+        { code: 'IDEMPOTENCY_KEY_REUSED', reference: existing.reference },
+      );
+    }
+    return {
+      message: 'Withdrawal already submitted',
+      reference: existing.reference,
+      amount: existing.amount,
+      status: (meta.transferStatus as TRANSFER_STATUS | undefined) ?? TRANSFER_STATUS.PENDING,
+      bankAccount: { accountNumber: meta.accountNumber, bankName: meta.bankName },
+      replayed: true,
+    };
   }
 
   private async withdrawal(reference: string): Promise<Transaction | null> {

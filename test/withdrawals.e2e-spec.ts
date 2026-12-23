@@ -2,6 +2,8 @@ import { createHmac } from 'crypto';
 import { Types } from 'mongoose';
 import { PLAYER_POSITION } from '@app/common';
 import { WithdrawalService } from '../src/billing/services/withdrawal.service';
+import { WalletPostingService } from '../src/billing/services/wallet-posting.service';
+import { TransactionSource, TransactionType } from '@app/common/schemas/transaction.schema';
 import { authCookie, createE2eTestApp, E2eTestApp, mockPaystackService } from './helpers/e2e-app';
 
 // Withdrawals whose transfer fails give the money back — once — over real
@@ -65,7 +67,11 @@ describe('withdrawals (e2e)', () => {
     const bank = (await ctx.agent.post('/i-one/wallet/bank-accounts').set('Cookie', p.cookie).send({ accountNumber: '0123456789', bankCode: '058', bankName: 'GTB' }).expect(201)).body;
     return { ...p, bankId: bank._id as string };
   };
-  const withdraw = (p: Player & { bankId: string }, amount: number) => ctx.agent.post('/i-one/wallet/withdraw').set('Cookie', p.cookie).send({ amount, bankAccountId: p.bankId });
+  const withdraw = (p: Player & { bankId: string }, amount: number, key?: string) => {
+    const req = ctx.agent.post('/i-one/wallet/withdraw').set('Cookie', p.cookie);
+    return (key ? req.set('Idempotency-Key', key) : req).send({ amount, bankAccountId: p.bankId });
+  };
+  const withdrawalRows = (p: Player) => ctx.connection.collection('transactions').countDocuments({ userId: new Types.ObjectId(p.id), source: 'WITHDRAWAL' });
 
   it('Paystack refuses and never created the transfer → 400, the money is back at once', async () => {
     const owner = await withMoney('Owner', true);
@@ -116,6 +122,67 @@ describe('withdrawals (e2e)', () => {
     await webhook(transferEvent('transfer.failed', res.reference)).expect(ok);
     expect((await wallet(owner))?.balance).toBe(10_000_000);
     expect(await returnedRows(res.reference)).toBe(1);
+  });
+
+  describe('double spending and repeated requests', () => {
+    it('two withdrawals at once that the balance only covers one of → exactly one goes through', async () => {
+      const owner = await withMoney('Racer', true); // ₦100,000
+      const results = await Promise.all([withdraw(owner, 8_000_000, 'race-key-one-1'), withdraw(owner, 8_000_000, 'race-key-two-2')]);
+
+      const statuses = results.map((r) => r.status).sort();
+      expect(statuses[0]).toBe(201);
+      expect([400, 402]).toContain(statuses[1]); // read the new balance first (400), or lost inside the write (402)
+      expect((await wallet(owner))?.balance).toBe(2_000_000);
+      expect(await withdrawalRows(owner)).toBe(1);
+      expect(mockPaystackService.initiateTransfer).toHaveBeenCalledTimes(1);
+    });
+
+    it('the same request sent twice at once (one Idempotency-Key) → one debit, one transfer, same answer', async () => {
+      const owner = await withMoney('DoubleTap', true);
+      const [a, b] = await Promise.all([withdraw(owner, 2_000_000, 'double-tap-key'), withdraw(owner, 2_000_000, 'double-tap-key')]);
+
+      expect(a.status).toBe(201);
+      expect(b.status).toBe(201);
+      expect(a.body.reference).toBe(b.body.reference);
+      expect([a.body.replayed, b.body.replayed].filter(Boolean)).toHaveLength(1);
+      expect((await wallet(owner))?.balance).toBe(8_000_000);
+      expect(await withdrawalRows(owner)).toBe(1);
+      expect(mockPaystackService.initiateTransfer).toHaveBeenCalledTimes(1);
+    });
+
+    it('a retry later with the same key → the first withdrawal as it stands, even once the money is gone', async () => {
+      const owner = await withMoney('Retrier', true);
+      const first = (await withdraw(owner, 10_000_000, 'retry-key-123').expect(201)).body;
+      await webhook(transferEvent('transfer.success', first.reference)).expect(ok);
+
+      const again = (await withdraw(owner, 10_000_000, 'retry-key-123').expect(201)).body;
+      expect(again).toMatchObject({ reference: first.reference, status: 'SUCCESS', replayed: true });
+      expect((await wallet(owner))?.balance).toBe(0);
+      expect(mockPaystackService.initiateTransfer).toHaveBeenCalledTimes(1);
+
+      const reused = await withdraw(owner, 5_000_000, 'retry-key-123').expect(409);
+      expect(reused.body.details).toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+    });
+
+    it('a malformed key → 400 and nothing moves', async () => {
+      const owner = await withMoney('BadKey', true);
+      const res = await withdraw(owner, 1_000_000, 'short').expect(400);
+      expect(res.body.details).toMatchObject({ code: 'INVALID_IDEMPOTENCY_KEY' });
+      expect((await wallet(owner))?.balance).toBe(10_000_000);
+    });
+
+    it("money landing in an owner's wallet during a withdrawal no longer makes it fail", async () => {
+      const owner = await withMoney('Busy', true);
+      const w = await wallet(owner);
+      const posting = ctx.app.get(WalletPostingService);
+      const credit = () =>
+        posting.post([{ walletId: w!._id as Types.ObjectId, type: TransactionType.CREDIT, amount: 1_000_000, source: TransactionSource.SESSION_PAYMENT, reference: `E2E_CREDIT_${new Types.ObjectId()}` }]);
+
+      const [res] = await Promise.all([withdraw(owner, 3_000_000, 'busy-wallet-key'), credit(), credit()]);
+
+      expect(res.status).toBe(201);
+      expect((await wallet(owner))?.balance).toBe(10_000_000 - 3_000_000 + 2_000_000);
+    });
   });
 
   it("an organiser's failed withdrawal gives back the balance and what they can withdraw", async () => {
