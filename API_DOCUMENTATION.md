@@ -3948,7 +3948,9 @@ Add a bank account for withdrawals. Account is verified via Paystack before savi
 }
 ```
 
-**Success Response** `201 Created`: Bank account document.
+**Success Response** `201 Created`: Bank account document. `accountNumber` comes back as the last 4 digits only (`"******3411"`): the full number goes to Paystack, which keeps it as the transfer recipient, and we don't store it.
+
+**Frontend note:** show `accountNumber` as it is, with `bankName` and `accountName` (e.g. "Guaranty Trust Bank ••3411, MARVELLOUS EZEMBA"). Don't validate it as a 10-digit number.
 
 ---
 
@@ -4009,7 +4011,7 @@ Withdraw funds to a bank account.
 **Success Response** `201 Created`:
 ```json
 { "message": "Withdrawal request submitted successfully", "reference": "WITHDRAWAL_…", "amount": 5000000, "status": "PENDING",
-  "bankAccount": { "accountNumber": "0123456789", "bankName": "GTB", "accountName": "…" }, "transferData": { … } }
+  "bankAccount": { "accountNumber": "******6789", "bankName": "GTB", "accountName": "…" }, "transferData": { … } }
 ```
 If Paystack couldn't be reached to confirm the transfer started, `message` says it's being confirmed with the bank and `transferData` is absent; the money comes back by itself if it doesn't go through.
 
@@ -5230,13 +5232,13 @@ interface LedgerEntry {
 interface BankAccount {
   _id: string;
   userId: string;
-  accountNumber: string;
+  accountNumber: string; // last 4 only, "******3411", once Paystack holds the account; the full number only while PENDING (owner awaiting KYC approval)
   bankCode: string;
   bankName: string;
   accountName: string;
   paystackRecipientCode: string;
   isDefault: boolean;
-  status: 'ACTIVE' | 'INACTIVE';
+  status: 'PENDING' | 'ACTIVE' | 'INACTIVE';
   createdAt: string;
   updatedAt: string;
 }

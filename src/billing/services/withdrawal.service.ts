@@ -1,7 +1,7 @@
 import { Injectable, Logger, NotFoundException, BadRequestException, ForbiddenException, HttpStatus } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { TransactionRepository } from '../repositories/transaction.repository';
-import { CustomHttpException } from '@app/common';
+import { CustomHttpException, maskAccountNumber } from '@app/common';
 import { Transaction, TransactionType } from '@app/common/schemas/transaction.schema';
 import { Wallet, WALLET_KIND } from '@app/common/schemas/wallet.schema';
 import { SettingsService } from '../../settings/settings.service';
@@ -94,9 +94,11 @@ export class WithdrawalService {
 
     const isFirstAccount = existingAccounts.length === 0;
 
+    // Paystack now holds the full number as the transfer recipient; we keep
+    // only the last 4 (transfers use the recipient code alone).
     const bankAccount = await this.bankAccountRepository.create({
       userId: new Types.ObjectId(userId),
-      accountNumber,
+      accountNumber: maskAccountNumber(accountNumber),
       bankCode,
       bankName,
       accountName,
@@ -160,6 +162,7 @@ export class WithdrawalService {
         { _id: account._id },
         {
           paystackRecipientCode: recipientData.recipient_code,
+          accountNumber: maskAccountNumber(account.accountNumber),
           isDefault: activeAccounts.length === 0 && index === 0,
           status: 'ACTIVE',
         },
