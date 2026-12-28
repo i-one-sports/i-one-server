@@ -8,6 +8,7 @@ import {
   Param,
   ParseEnumPipe,
   Patch,
+  Put,
   Post,
   Query,
   Sse,
@@ -18,7 +19,7 @@ import { filter, map } from 'rxjs/operators';
 import { JwtAuthGuard } from 'src/auth/guards/jwt.guard';
 import { SessionsService } from './sessions.service';
 import { CurrentUser, User } from '@app/common';
-import { BroadcastSessionMessageDto, createSessionRequest } from './dto/sessions.dto';
+import { BroadcastSessionMessageDto, CheckInDto, createSessionRequest } from './dto/sessions.dto';
 import { SessionPaymentService } from 'src/billing/services/session-payment.service';
 import {
   SessionPaymentEventService,
@@ -160,6 +161,23 @@ export class SessionsController {
     @CurrentUser() user: User,
   ) {
     return this.sessionsService.leaveSession(user._id.toString(), sessionId);
+  }
+
+  // Check-in ("I'm here"): only checked-in players get a team.
+  @Post(':sessionId/check-in')
+  async checkIn(@Param('sessionId') sessionId: string, @Body() data: CheckInDto, @CurrentUser() user: User) {
+    return this.sessionsService.checkIn(sessionId, user._id.toString(), data.location.coordinates);
+  }
+
+  // The captain or a deputy ticks a player in, or takes it back.
+  @Put(':sessionId/check-in/:userId')
+  async checkInFor(@Param('sessionId') sessionId: string, @Param('userId') userId: string, @CurrentUser() user: User) {
+    return this.sessionsService.checkInFor(sessionId, user._id.toString(), userId);
+  }
+
+  @Delete(':sessionId/check-in/:userId')
+  async undoCheckIn(@Param('sessionId') sessionId: string, @Param('userId') userId: string, @CurrentUser() user: User) {
+    return this.sessionsService.undoCheckIn(sessionId, user._id.toString(), userId);
   }
 
   @Post('end/:sessionId')

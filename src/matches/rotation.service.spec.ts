@@ -140,6 +140,15 @@ describe('RotationService', () => {
       });
     });
 
+    it('a team made mid-session (late arrivals) joins the back of the queue', () => {
+      // Team E was made from the bench during game 1.
+      expect(rotation.nextMatch(game(), won('B'), [...sets, 'E'], WINNER_STAYS)).toEqual({
+        teamOne: 'B',
+        teamTwo: 'C',
+        waiting: ['D', 'E', 'A'],
+      });
+    });
+
     it('4 teams: winner vs front of queue, loser to the back', () => {
       expect(rotation.nextMatch(game(), won('B'), sets, WINNER_STAYS)).toEqual({
         teamOne: 'B',

@@ -201,6 +201,12 @@ describe('Core backend flow (e2e)', () => {
       },
     );
 
+    // Teams can be made from the lock (20 min before kick-off): move kick-off to 10 min away.
+    await ctx.connection.collection('sessions').updateOne(
+      { _id: new Types.ObjectId(startResponse.body._id) },
+      { $set: { startTime: new Date(Date.now() + 10 * 60 * 1000), stopTime: new Date(Date.now() + 70 * 60 * 1000) } },
+    );
+
     const setsResponse = await ctx.agent
       .post(`/i-one/sets/create/${startResponse.body._id}`)
       .set('Cookie', ownerCookie)

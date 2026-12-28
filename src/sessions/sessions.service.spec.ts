@@ -63,7 +63,7 @@ describe('SessionsService', () => {
     refundPayment: jest.Mock;
   };
   let notificationService: { send: jest.Mock };
-  let setsService: { createSet: jest.Mock };
+  let setsService: { createSet: jest.Mock; makeTeamsIfDue: jest.Mock; addTeamFromBench: jest.Mock };
   let monthlyPassService: { onActivated: jest.Mock; findCoveringPass: jest.Mock; passOffer: jest.Mock };
 
   const userId = new Types.ObjectId();
@@ -112,7 +112,11 @@ describe('SessionsService', () => {
       refundPayment: jest.fn(),
     };
     notificationService = { send: jest.fn().mockResolvedValue(undefined) };
-    setsService = { createSet: jest.fn().mockResolvedValue([]) };
+    setsService = {
+      createSet: jest.fn().mockResolvedValue([]),
+      makeTeamsIfDue: jest.fn().mockResolvedValue(null),
+      addTeamFromBench: jest.fn().mockResolvedValue(null),
+    };
     monthlyPassService = {
       onActivated: jest.fn(),
       findCoveringPass: jest.fn().mockResolvedValue(null),
@@ -474,7 +478,7 @@ describe('SessionsService', () => {
       expect(setsService.createSet).not.toHaveBeenCalled();
     });
 
-    it('a free session makes its teams the moment it fills', async () => {
+    it('a free session that fills makes no teams yet: they come at kick-off from who checks in', async () => {
       const existingMember = new Types.ObjectId();
       sessionRepository.findOne.mockResolvedValue({
         _id: sessionId, location: locationId, members: [existingMember], maxNumber: 2, isFull: false, startTime: kickOff,
@@ -485,8 +489,7 @@ describe('SessionsService', () => {
 
       await service.joinSession(userId.toString(), sessionId.toString());
 
-      expect(setsService.createSet).toHaveBeenCalledTimes(1);
-      expect(setsService.createSet).toHaveBeenCalledWith(sessionId.toString());
+      expect(setsService.createSet).not.toHaveBeenCalled();
       expect(sessionPaymentService.initializeSessionPayments).not.toHaveBeenCalled();
     });
 
@@ -501,21 +504,6 @@ describe('SessionsService', () => {
       await service.joinSession(userId.toString(), sessionId.toString());
 
       expect(setsService.createSet).not.toHaveBeenCalled();
-    });
-
-    it('a failed team allocation never fails the join', async () => {
-      const existingMember = new Types.ObjectId();
-      sessionRepository.findOne.mockResolvedValue({
-        _id: sessionId, members: [existingMember], maxNumber: 2, isFull: false, startTime: kickOff,
-      });
-      sessionRepository.findOneAndUpdate
-        .mockResolvedValueOnce({ _id: sessionId, members: [existingMember, userId], maxNumber: 2, isFull: false, startTime: kickOff, paymentRequired: false })
-        .mockResolvedValueOnce({ _id: sessionId, members: [existingMember, userId], maxNumber: 2, isFull: true, startTime: kickOff, paymentRequired: false });
-      setsService.createSet.mockRejectedValue(new Error('db blip'));
-
-      await expect(service.joinSession(userId.toString(), sessionId.toString())).resolves.toMatchObject({
-        message: 'User successfully joined session',
-      });
     });
 
     const refusal = (promise: Promise<unknown>) =>
@@ -641,7 +629,7 @@ describe('SessionsService', () => {
   });
 
   describe('onSessionFull', () => {
-    it('a session whose pitch went free gets its teams straight away', async () => {
+    it('a session whose pitch went free needs no payment; its teams still wait for kick-off', async () => {
       locationRepository.findOne.mockResolvedValue({ _id: locationId, owner: ownerId, tier: LOCATION_TIER.FREE });
       sessionRepository.findOneAndUpdate.mockResolvedValue({ _id: sessionId });
 
@@ -658,7 +646,7 @@ describe('SessionsService', () => {
         { _id: sessionId },
         { paymentRequired: false, paymentStatus: 'COMPLETED', allPaymentsCompleted: true },
       );
-      expect(setsService.createSet).toHaveBeenCalledWith(sessionId.toString());
+      expect(setsService.createSet).not.toHaveBeenCalled();
     });
   });
 
@@ -1194,7 +1182,7 @@ describe('SessionsService', () => {
       });
     });
 
-    it('a pass session that fills gets its teams straight away and sends no bills', async () => {
+    it('a pass session that fills sends no bills; its teams wait for kick-off', async () => {
       sessionRepository.findOne.mockResolvedValue(passSession({ maxNumber: 2 }));
       monthlyPassService.findCoveringPass.mockResolvedValue({ _id: passId });
       const full = passSession({ maxNumber: 2, members: [new Types.ObjectId(), userId] });
@@ -1202,7 +1190,7 @@ describe('SessionsService', () => {
 
       await service.joinSession(userId.toString(), sessionId.toString());
 
-      expect(setsService.createSet).toHaveBeenCalledWith(sessionId.toString());
+      expect(setsService.createSet).not.toHaveBeenCalled();
       expect(sessionPaymentService.initializeSessionPayments).not.toHaveBeenCalled();
     });
 
@@ -1236,6 +1224,80 @@ describe('SessionsService', () => {
       const handler = monthlyPassService.onActivated.mock.calls[0][0] as (pass: unknown) => Promise<void>;
       sessionRepository.findOne.mockResolvedValue(passSession({ isFull: true }));
       await expect(handler({ _id: passId, userId, holdSessionId: sessionId })).resolves.toBeUndefined();
+    });
+  });
+
+  describe('check-in ("I\'m here")', () => {
+    const kickOff = new Date('2026-12-30T17:00:00.000Z');
+    const pitch: [number, number] = [3.4746, 6.4389];
+    const near: [number, number] = [3.4746, 6.4398]; // ~100 m north
+    const far: [number, number] = [3.4746, 6.4479]; // ~1 km north
+    const [deputy, member] = [new Types.ObjectId(), new Types.ObjectId()];
+    const repo = () => sessionRepository as unknown as Record<string, jest.Mock>;
+    const open = () => ({
+      _id: sessionId,
+      location: locationId,
+      captain: userId,
+      members: [userId, deputy, new Types.ObjectId(), member],
+      status: SESSION_STATUS.OPEN,
+      startTime: kickOff,
+      stopTime: new Date(kickOff.getTime() + 60 * 60_000),
+      checkIns: [],
+    });
+
+    beforeEach(() => {
+      pinClock(new Date(kickOff.getTime() - 10 * 60_000)); // 10 min before kick-off
+      sessionRepository.findOne.mockResolvedValue(open());
+      locationRepository.findOne.mockResolvedValue({ _id: locationId, owner: ownerId, location: { type: 'Point', coordinates: pitch } });
+      repo().findOneAndUpdate = jest.fn().mockResolvedValue({ ...open(), checkIns: [{ userId: member }] });
+    });
+
+    it('a member at the pitch checks in once; open screens are told; teams are tried', async () => {
+      await expect(service.checkIn(sessionId.toString(), member.toString(), near)).resolves.toMatchObject({ message: 'Checked in' });
+
+      expect(repo().findOneAndUpdate).toHaveBeenCalledWith(
+        { _id: sessionId, members: member, 'checkIns.userId': { $ne: member } },
+        { $push: { checkIns: expect.objectContaining({ userId: member, by: member, method: 'SELF' }) } },
+      );
+      expect(sessionPaymentService.publishSessionUpdate).toHaveBeenCalledWith(sessionId.toString(), 'checked_in');
+      expect(setsService.makeTeamsIfDue).toHaveBeenCalledWith(sessionId.toString(), expect.any(Date));
+    });
+
+    it('more than 300 m from the pitch: TOO_FAR, nothing saved', async () => {
+      await expect(service.checkIn(sessionId.toString(), member.toString(), far)).rejects.toMatchObject({
+        status: HttpStatus.BAD_REQUEST,
+        response: expect.objectContaining({ details: expect.objectContaining({ code: 'TOO_FAR', radiusMeters: 300 }) }),
+      });
+      expect(repo().findOneAndUpdate).not.toHaveBeenCalled();
+    });
+
+    it('more than 30 min before kick-off: CHECK_IN_NOT_OPEN', async () => {
+      pinClock(new Date(kickOff.getTime() - 31 * 60_000));
+      await expect(service.checkIn(sessionId.toString(), member.toString(), near)).rejects.toMatchObject({
+        response: expect.objectContaining({ details: { code: 'CHECK_IN_NOT_OPEN' } }),
+      });
+    });
+
+    it('checking in twice is harmless', async () => {
+      repo().findOneAndUpdate.mockResolvedValue(null); // already there
+      await expect(service.checkIn(sessionId.toString(), member.toString(), near)).resolves.toMatchObject({ message: 'Already checked in' });
+      expect(sessionPaymentService.publishSessionUpdate).not.toHaveBeenCalled();
+    });
+
+    it('a deputy can tick a player in by hand; a plain member cannot', async () => {
+      await expect(service.checkInFor(sessionId.toString(), deputy.toString(), member.toString())).resolves.toMatchObject({ message: 'Checked in' });
+      expect(repo().findOneAndUpdate).toHaveBeenCalledWith(
+        expect.anything(),
+        { $push: { checkIns: expect.objectContaining({ userId: member, by: deputy, method: 'CAPTAIN' }) } },
+      );
+      await expect(service.checkInFor(sessionId.toString(), member.toString(), deputy.toString())).rejects.toMatchObject({ status: HttpStatus.FORBIDDEN });
+    });
+
+    it('a late check-in once teams exist: if the bench is now a full team, it is added and screens are told', async () => {
+      setsService.addTeamFromBench.mockResolvedValue({ name: 'Team 4' });
+      await service.checkIn(sessionId.toString(), member.toString(), near);
+      expect(setsService.addTeamFromBench).toHaveBeenCalledWith(sessionId.toString(), expect.any(Date));
+      expect(sessionPaymentService.publishSessionUpdate).toHaveBeenCalledWith(sessionId.toString(), 'team_added');
     });
   });
 

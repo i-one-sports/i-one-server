@@ -31,7 +31,7 @@ import { Location } from '@app/common/schemas/location.schema';
 import { SettingsService } from '../../settings/settings.service';
 import { PlatformCommissionRepository } from '../repositories/platform-commission.repository';
 import { SetsService } from '../../sets/sets.service';
-import { lockShare } from '../../sessions/session-window';
+import { lockShare, NO_SHOW_POLICY } from '../../sessions/session-window';
 import {
   MemberPaymentState,
   PoolSnapshot,
@@ -944,10 +944,7 @@ export class SessionPaymentService {
 
     if (updated) {
       this.logger.log(`Pool fully funded for session ${sessionId}`);
-      this.setsService
-        .createSet(sessionId.toString())
-        .then(() => this.publishSessionUpdate(sessionId.toString(), 'teams_ready'))
-        .catch((err) => this.logger.error(`Auto set-allocation failed for session ${sessionId}: ${err.message}`));
+      this.teamsIfKickedOff(sessionId.toString());
     }
   }
 
@@ -1107,6 +1104,8 @@ export class SessionPaymentService {
       // What each owes once it locks (20 min before kick-off): the price
       // split between everyone in — ₦40,000 ÷ 15 players = ₦2,667.
       share: lockShare(target, members.length),
+      // Show before paying (an agreement the player accepts).
+      noShowPolicy: NO_SHOW_POLICY,
       minContribution: await this.settingsService.getMinContributionAmount(),
       fullyFunded: session.paymentStatus === 'COMPLETED' || (target > 0 && paid >= target),
       contributors,
@@ -1264,19 +1263,19 @@ export class SessionPaymentService {
       { _id: sessionId, status: SESSION_STATUS.OPEN },
       { $set: { paymentStatus: 'COMPLETED', allPaymentsCompleted: true } },
     );
-    // Only the update that actually flips PENDING -> COMPLETED should
-    // allocate sets (guards against a cancelled/already-completed session,
-    // and against firing twice if this ever races). Fire-and-forget with a
-    // logged failure — a set-allocation error must never fail the payment
-    // confirmation that triggered it. createSet() is itself idempotent
-    // (throws if sets already exist for this session), so a rare double
-    // trigger is harmless.
-    if (updated) {
-      this.setsService
-        .createSet(sessionId.toString())
-        .then(() => this.publishSessionUpdate(sessionId.toString(), 'teams_ready'))
-        .catch((err) => this.logger.error(`Auto set-allocation failed for session ${sessionId}: ${err.message}`));
-    }
+    if (updated) this.teamsIfKickedOff(sessionId.toString());
+  }
+
+  // Teams are made at kick-off from the checked-in players (the lifecycle
+  // job). A payment that completes the session after kick-off (say a deputy
+  // covering the gap at T+3) makes them straight away instead of waiting
+  // for the next minute. Before kick-off this does nothing. Fire-and-forget:
+  // it must never fail the payment confirmation that triggered it.
+  private teamsIfKickedOff(sessionId: string): void {
+    this.setsService
+      .makeTeamsIfDue(sessionId)
+      .then((made) => (made ? this.publishSessionUpdate(sessionId, 'teams_ready') : undefined))
+      .catch((err: unknown) => this.logger.error(`Making teams for session ${sessionId} failed: ${errorMessage(err)}`));
   }
 
   // "Is this session paid for?" — used to gate match start. A POOL session

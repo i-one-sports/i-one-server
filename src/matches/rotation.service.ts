@@ -105,7 +105,11 @@ export class RotationService {
       return this.roundRobinGame(setIds, game.sequence);
     }
 
-    const { teamOne, teamTwo, waiting } = game;
+    const { teamOne, teamTwo } = game;
+    // A team made mid-session (late arrivals off the bench) joins the back
+    // of the queue.
+    const known = [teamOne, teamTwo, ...game.waiting];
+    const waiting = [...game.waiting, ...setIds.filter((id) => !known.includes(id))];
 
     if (result.winner) {
       const loser = result.winner === teamOne ? teamTwo : teamOne;

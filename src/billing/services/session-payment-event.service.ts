@@ -24,6 +24,7 @@ export interface PoolSnapshot {
   available: number;
   fairShare: number;
   share: number;
+  noShowPolicy: string;
   minContribution: number;
   fullyFunded: boolean;
   contributors: PoolContributor[];

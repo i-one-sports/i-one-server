@@ -32,27 +32,52 @@ import { PaymentStatus } from '@app/common/schemas/session-payment.schema';
 import { NotificationService } from 'src/notifications/notification.service';
 import { NOTIFICATION_CHANNEL, NOTIFICATION_TYPE } from 'src/notifications/notification.types';
 import { CacheService } from 'src/cache/cache.service';
-import { SetsService } from 'src/sets/sets.service';
+import { checkedInMembers, SetsService } from 'src/sets/sets.service';
 import { SessionEmailInput, sessionEmailDetails, sessionWhen } from './session-email-details';
-import { isLocked, LOCK_BEFORE_KICKOFF_MS, lockTime, PhaseFields, SESSION_WHEN, sessionPhase, sessionWhenFilter, withPhase } from './session-window';
+import {
+  CHECK_IN_RADIUS_M,
+  checkInOpen,
+  distanceMeters,
+  isLocked,
+  LOCK_BEFORE_KICKOFF_MS,
+  lockTime,
+  PhaseFields,
+  SESSION_WHEN,
+  sessionPhase,
+  sessionWhenFilter,
+  withPhase,
+} from './session-window';
 import { isSessionDeputy, sessionDeputies } from './session-roles';
 import { OpeningHours, withinOpeningHours } from 'src/locations/opening-hours';
 import { TournamentRepository } from 'src/tournaments/tournaments.repository';
 
 import { PitchAvailabilityService } from 'src/locations/availability/pitch-availability.service';
 
+const CLOSED_STATUSES: string[] = [SESSION_STATUS.CANCELLED, SESSION_STATUS.REFUNDED, SESSION_STATUS.COMPLETED];
+
 // A match from the nearby-sessions aggregation, with its session joined in.
 type NearbyMatch = Record<string, unknown> & { session?: PhaseFields & Record<string, unknown> };
 
 // What every session response adds: its phase, whether joining has closed
-// (`locked`, 20 min before kick-off, at `lockAt`), and the captain's deputies.
-function withSessionState<T extends PhaseFields & { captain?: unknown; members?: unknown[] }>(session: T, now: Date) {
+// (`locked`, 20 min before kick-off, at `lockAt`), the captain's deputies,
+// and who has checked in (in check-in order).
+function withSessionState<T extends PhaseFields & { captain?: unknown; members?: unknown[]; checkIns?: Array<{ userId: unknown }> }>(
+  session: T,
+  now: Date,
+) {
   return {
     ...withPhase(session, now),
     locked: isLocked(session, now),
     lockAt: session.startTime ? lockTime(session.startTime) : null,
     deputies: sessionDeputies(session as Parameters<typeof sessionDeputies>[0]),
+    checkedIn: (session.checkIns ?? []).map((c) => idString(c.userId)),
   };
+}
+
+// A user id that may be populated ({ _id, … }) or a bare ObjectId/string.
+function idString(ref: unknown): string {
+  if (ref && typeof ref === 'object' && '_id' in ref) return String((ref as { _id: unknown })._id);
+  return String(ref);
 }
 
 @Injectable()
@@ -665,6 +690,97 @@ export class SessionsService implements OnModuleInit {
     return { message: 'Broadcast sent to all session members' };
   }
 
+  // ---- Check-in ("I'm here", Session Testing Fix 2) ----
+  // Only checked-in players get a team. A player checks in themselves at the
+  // pitch (within 300 m, from 30 min before kick-off until the end); the
+  // captain or a deputy can tick or untick anyone in the session.
+
+  async checkIn(sessionId: string, userId: string, coordinates: [number, number], now = new Date()) {
+    const session = await this.openSessionForCheckIn(sessionId, now);
+    if (!(session.members ?? []).map(String).includes(userId)) {
+      throw new CustomHttpException('You are not a member of this session', HttpStatus.FORBIDDEN);
+    }
+    const location: Location | null = await this.locationRepository.findOne({ _id: session.location });
+    const pitch = location?.location?.coordinates as [number, number] | undefined;
+    // A pitch saved without a position ([0, 0]) can't be checked: allow it.
+    if (pitch && (pitch[0] !== 0 || pitch[1] !== 0)) {
+      const distance = Math.round(distanceMeters(coordinates, pitch));
+      if (distance > CHECK_IN_RADIUS_M) {
+        throw new CustomHttpException(`You need to be at the pitch to check in (you're ${distance} m away)`, HttpStatus.BAD_REQUEST, {
+          code: 'TOO_FAR',
+          distanceMeters: distance,
+          radiusMeters: CHECK_IN_RADIUS_M,
+        });
+      }
+    }
+    return this.recordCheckIn(session, userId, userId, 'SELF', now);
+  }
+
+  async checkInFor(sessionId: string, leaderId: string, userId: string, now = new Date()) {
+    const session = await this.openSessionForCheckIn(sessionId, now);
+    await this.verifyCaptainOrOwner(session, leaderId, 'check players in for', undefined, { allowDeputies: true });
+    if (!(session.members ?? []).map(String).includes(userId)) {
+      throw new CustomHttpException('That player is not in this session', HttpStatus.BAD_REQUEST);
+    }
+    return this.recordCheckIn(session, userId, leaderId, 'CAPTAIN', now);
+  }
+
+  // Takes a check-in back. A player already in a team stays there (moving
+  // players between teams is a separate action); they just stop counting
+  // for teams not yet made and for the bench.
+  async undoCheckIn(sessionId: string, leaderId: string, userId: string) {
+    const session: Session | null = await this.sessionRepository.findOne({ _id: sessionId });
+    if (!session) throw new CustomHttpException('Session not found', HttpStatus.NOT_FOUND);
+    await this.verifyCaptainOrOwner(session, leaderId, 'check players in for', undefined, { allowDeputies: true });
+    const updated: Session | null = await this.sessionRepository.findOneAndUpdate(
+      { _id: session._id },
+      { $pull: { checkIns: { userId: new Types.ObjectId(userId) } } },
+    );
+    await this.sessionPaymentService.publishSessionUpdate(sessionId, 'checked_in');
+    return { message: 'Check-in removed', checkedIn: checkedInMembers(updated ?? session) };
+  }
+
+  private async openSessionForCheckIn(sessionId: string, now: Date): Promise<Session> {
+    const session: Session | null = await this.sessionRepository.findOne({ _id: sessionId });
+    if (!session) throw new CustomHttpException('Session not found', HttpStatus.NOT_FOUND);
+    if (CLOSED_STATUSES.includes(session.status) || session.finished) {
+      throw new CustomHttpException('Session is no longer open', HttpStatus.BAD_REQUEST);
+    }
+    if (!checkInOpen(session, now)) {
+      throw new CustomHttpException('Check-in opens 30 minutes before kick-off', HttpStatus.BAD_REQUEST, { code: 'CHECK_IN_NOT_OPEN' });
+    }
+    return session;
+  }
+
+  // Adds the check-in once (a repeat is a no-op), tells open screens, then
+  // makes the teams if it's time, or — when teams exist — turns a full
+  // bench into the next team.
+  private async recordCheckIn(session: Session, userId: string, by: string, method: 'SELF' | 'CAPTAIN', now: Date) {
+    const sessionId = session._id.toString();
+    const user = new Types.ObjectId(userId);
+    const added: Session | null = await this.sessionRepository.findOneAndUpdate(
+      { _id: session._id, members: user, 'checkIns.userId': { $ne: user } },
+      { $push: { checkIns: { userId: user, at: now, by: new Types.ObjectId(by), method } } },
+    );
+    if (added) {
+      await this.sessionPaymentService.publishSessionUpdate(sessionId, 'checked_in');
+      const madeTeams = await this.makeTeamsIfDue(sessionId, now);
+      if (!madeTeams) {
+        try {
+          const team = await this.setsService.addTeamFromBench(sessionId, now);
+          if (team) await this.sessionPaymentService.publishSessionUpdate(sessionId, 'team_added');
+        } catch (error: unknown) {
+          this.logger.error(`Adding a team from the bench for session ${sessionId} failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+    }
+    const fresh: Session | null = await this.sessionRepository.findOne({ _id: session._id });
+    return {
+      message: added ? 'Checked in' : 'Already checked in',
+      checkedIn: checkedInMembers(fresh ?? session),
+    };
+  }
+
   async endSession(sessionId: string, userId: string) {
     const session: Session = await this.sessionRepository.findOne({
       _id: sessionId,
@@ -808,11 +924,9 @@ export class SessionsService implements OnModuleInit {
       );
       if (filled) {
         updatedSession = filled;
-        if (filled.paymentRequired) {
-          await this.onSessionFull(filled);
-        } else {
-          this.allocateTeams(sessionId);
-        }
+        // Paid: the pot opens. Free: nothing yet — teams are made at
+        // kick-off from the players who check in.
+        if (filled.paymentRequired) await this.onSessionFull(filled);
       }
     }
 
@@ -1268,33 +1382,29 @@ export class SessionsService implements OnModuleInit {
     }
   }
 
-  // Free sessions and pass sessions (monthly pitches) have no payment to
-  // wait for, so their teams are made the moment they fill (paid sessions get theirs when the last payment lands, in
-  // SessionPaymentService). Fire-and-forget like the paid path: a failure
-  // must never fail the join, and POST /sets/create/:sessionId is the manual
-  // fallback. createSet refuses if teams already exist, so a repeat is harmless.
-  private allocateTeams(sessionId: string): void {
-    this.setsService
-      .createSet(sessionId)
-      .then(() => this.sessionPaymentService.publishSessionUpdate(sessionId, 'teams_ready'))
-      .catch((error: unknown) =>
-        this.logger.error(
-          `Auto set-allocation failed for unpaid session ${sessionId}: ${error instanceof Error ? error.message : String(error)}`,
-        ),
-      );
+  // Teams are made at kick-off from the players who checked in (Session
+  // Testing, Fix 2), by the lifecycle job, a check-in or a payment landing
+  // after kick-off — whichever comes first once everything is ready. Tells
+  // open screens. Never throws: it must not fail the check-in or payment
+  // that called it.
+  async makeTeamsIfDue(sessionId: string, now = new Date()): Promise<boolean> {
+    try {
+      const made = await this.setsService.makeTeamsIfDue(sessionId, now);
+      if (!made) return false;
+      await this.sessionPaymentService.publishSessionUpdate(sessionId, 'teams_ready');
+      return true;
+    } catch (error: unknown) {
+      this.logger.error(`Making teams for session ${sessionId} failed: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
   }
 
   // Joining closed 20 min before kick-off with enough players for two teams
-  // (the lifecycle job checks that first). Whoever is in plays: a paid
-  // session opens its pot as if it had filled up; a free one gets its teams.
+  // (the lifecycle job checks that first). A paid session opens its pot as if
+  // it had filled up. Teams wait for kick-off and check-in, paid or free.
   async onSessionLocked(sessionId: Types.ObjectId) {
     const session: Session | null = await this.sessionRepository.findOne({ _id: sessionId });
-    if (!session) return;
-    if (session.paymentRequired) {
-      await this.onSessionFull(session);
-    } else {
-      this.allocateTeams(sessionId.toString());
-    }
+    if (session?.paymentRequired) await this.onSessionFull(session);
   }
 
   async onSessionFull(session: Session) {
@@ -1307,13 +1417,12 @@ export class SessionsService implements OnModuleInit {
     }
 
     if (location.tier !== LOCATION_TIER.PAID) {
-      // The pitch went free after this session was booked: nothing to pay,
-      // so it gets its teams straight away like any free session.
+      // The pitch went free after this session was booked: nothing to pay.
+      // Its teams come at kick-off like any free session's.
       await this.sessionRepository.findOneAndUpdate(
         { _id: session._id },
         { paymentRequired: false, paymentStatus: 'COMPLETED', allPaymentsCompleted: true },
       );
-      this.allocateTeams(session._id.toString());
       return;
     }
 

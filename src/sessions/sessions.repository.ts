@@ -156,6 +156,27 @@ export class SessionRepository extends AbstractRepository<Session> {
     ]);
   }
 
+  // Kicked off and not over, ready to play (free, or paid in full), with no
+  // teams yet: the kick-off job makes their teams from the checked-in players.
+  async findDueForTeams(now: Date, limit: number): Promise<Array<{ _id: Types.ObjectId }>> {
+    return this.model.aggregate<{ _id: Types.ObjectId }>([
+      {
+        $match: {
+          ...STILL_OPEN,
+          finished: { $ne: true },
+          startTime: { $lte: now },
+          stopTime: { $gt: now },
+          $or: [{ paymentRequired: { $ne: true } }, { paymentStatus: 'COMPLETED' }],
+        },
+      },
+      { $sort: { startTime: 1 } },
+      { $lookup: { from: 'sets', localField: '_id', foreignField: 'session', as: 'teams', pipeline: [{ $limit: 1 }, { $project: { _id: 1 } }] } },
+      { $match: { teams: { $size: 0 } } },
+      { $limit: limit },
+      { $project: { _id: 1 } },
+    ]);
+  }
+
   // Pot sessions open but not full, kicking off in `(after, upTo]`.
   async findShortPots(after: Date, upTo: Date, limit: number): Promise<ShortPotSession[]> {
     return this.model

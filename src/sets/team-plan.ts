@@ -1,10 +1,11 @@
-// How a session's players are split into teams. A full session gets every
-// team (`setNumber` of them) with everyone in, as before. A session locked
-// 20 min before kick-off with fewer players gets as many full teams as it
-// can — players ÷ players per team, rounded down — and the rest sit on the
-// bench (subs).
+// How a session's players are split into teams: as many full teams as there
+// are players for — players ÷ players per team, rounded down, at most
+// `setNumber` when the session has one — and the rest sit on the bench.
+// Sessions from before players-per-team existed (`playersPerTeam` 0) deal
+// everyone into `setNumber` teams, as they always did.
 //
-// Players are dealt in join order, one per team in turn:
+// Players are dealt in the order given (check-in order, or join order when
+// nobody checked in), one per team in turn:
 // 15 players at 4-a-side → Teams 1–3 of 4, 3 on the bench.
 export const MIN_TEAMS = 2;
 
@@ -13,14 +14,13 @@ export interface TeamPlan {
   bench: string[];
 }
 
-export function planTeams(
-  members: string[],
-  { full, playersPerTeam, setNumber }: { full: boolean; playersPerTeam: number; setNumber: number },
-): TeamPlan {
-  const teamCount = full ? setNumber : Math.min(setNumber, Math.floor(members.length / Math.max(playersPerTeam || 0, 1)));
-  if (teamCount <= 0) return { teams: [], bench: members };
-  const playing = full ? members : members.slice(0, teamCount * playersPerTeam);
+export function planTeams(players: string[], { playersPerTeam, setNumber }: { playersPerTeam: number; setNumber: number }): TeamPlan {
+  const legacy = !(playersPerTeam > 0);
+  const fits = legacy ? setNumber : Math.floor(players.length / playersPerTeam);
+  const teamCount = setNumber > 0 ? Math.min(setNumber, fits) : fits;
+  if (!(teamCount > 0)) return { teams: [], bench: players };
+  const playing = legacy ? players : players.slice(0, teamCount * playersPerTeam);
   const teams: string[][] = Array.from({ length: teamCount }, () => []);
   playing.forEach((player, i) => teams[i % teamCount].push(player));
-  return { teams, bench: members.slice(playing.length) };
+  return { teams, bench: players.slice(playing.length) };
 }
