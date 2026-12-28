@@ -60,6 +60,18 @@ export class SessionsService implements OnModuleInit {
   private readonly logger = new Logger(SessionsService.name);
 
   // See withinOpeningHours (shared with tournament pitch bookings).
+  // Joining closes 20 min before kick-off, so a session starting sooner
+  // (or in the past) could never be joined: refuse it up front.
+  private assertStartsAfterLock(startTime: Date, now = new Date()) {
+    if (Number.isNaN(startTime.getTime()) || isLocked({ startTime }, now)) {
+      throw new CustomHttpException(
+        'A session must start at least 20 minutes from now',
+        HttpStatus.BAD_REQUEST,
+        { code: 'START_TOO_SOON' },
+      );
+    }
+  }
+
   private validateSessionWithinOperatingHours(location: OpeningHours | null, startTime: Date, stopTime: Date) {
     if (withinOpeningHours(location, startTime, stopTime)) {
       return;
@@ -502,6 +514,8 @@ export class SessionsService implements OnModuleInit {
         HttpStatus.UNAUTHORIZED,
       );
     }
+
+    this.assertStartsAfterLock(new Date(startTime));
 
     const addedStopTime = new Date(
       new Date(startTime).getTime() + timeDuration * 60000,
@@ -1171,6 +1185,7 @@ export class SessionsService implements OnModuleInit {
     }
 
     await this.verifyCaptainOrOwner(session, userId, 'reschedule', location);
+    this.assertStartsAfterLock(new Date(startTime));
 
     this.validateSessionWithinOperatingHours(location, new Date(startTime), addedStopTime);
     const paymentConfig = this.buildPaymentConfig(location, timeDuration);
