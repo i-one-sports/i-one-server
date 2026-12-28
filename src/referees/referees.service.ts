@@ -18,6 +18,7 @@ import { MatchRepository } from 'src/matches/matches.repository';
 import { CaptainsService } from 'src/captains/captains.service';
 import { NotificationOutboxService } from 'src/notifications/notification-outbox.service';
 import { NOTIFICATION_TYPE } from 'src/notifications/notification.types';
+import { isSessionDeputy } from 'src/sessions/session-roles';
 
 const CLOSED_SESSION_STATUSES = [SESSION_STATUS.CANCELLED, SESSION_STATUS.COMPLETED, SESSION_STATUS.REFUNDED];
 
@@ -186,8 +187,11 @@ export class RefereesService {
     return this.refereeRepository.findRaw().distinct('_id', { user: entry.user });
   }
 
+  // Picking and changing referees is a game-day job: the session captain,
+  // their two deputies, or a team captain (CaptainsService).
   async isCaptain(session: any, userId: string): Promise<boolean> {
     if (session.captain?.toString() === userId) return true;
+    if (isSessionDeputy(session, userId)) return true;
     return this.captainsService.isCaptain(userId, session._id.toString());
   }
 

@@ -328,6 +328,21 @@ describe('SessionsService', () => {
     const kickOff = new Date('2026-12-01T17:00:00.000Z');
     beforeEach(() => pinClock(now));
 
+    it('refuses a join once the session has locked, 20 min before kick-off (SESSION_LOCKED)', async () => {
+      sessionRepository.findOne.mockResolvedValue({
+        _id: sessionId,
+        members: [new Types.ObjectId()],
+        maxNumber: 4,
+        isFull: false,
+        startTime: new Date(now.getTime() + 19 * 60 * 1000), // kick-off in 19 min
+      });
+      await expect(service.joinSession(userId.toString(), sessionId.toString())).rejects.toMatchObject({
+        status: HttpStatus.BAD_REQUEST,
+        response: expect.objectContaining({ details: { code: 'SESSION_LOCKED' } }),
+      });
+      expect(sessionRepository.findOneAndUpdate).not.toHaveBeenCalled();
+    });
+
     it('adds a user, updates currentSession, and leaves payment untouched while not full', async () => {
       const existingMember = new Types.ObjectId();
       sessionRepository.findOne.mockResolvedValue({
@@ -352,10 +367,10 @@ describe('SessionsService', () => {
       expect(sessionRepository.findOneAndUpdate).toHaveBeenCalledWith(
         {
           _id: sessionId.toString(),
-          // still open and not kicked off yet, in the same write
+          // still open and not locked yet (20 min before kick-off), in the same write
           status: { $nin: [SESSION_STATUS.CANCELLED, SESSION_STATUS.REFUNDED, SESSION_STATUS.COMPLETED] },
           finished: { $ne: true },
-          startTime: { $gt: now },
+          startTime: { $gt: new Date(now.getTime() + 20 * 60 * 1000) },
           isFull: { $ne: true },
           members: { $ne: userId.toString() },
           // room = members + other players' unexpired buy-to-join holds < maxNumber
@@ -1248,6 +1263,39 @@ describe('SessionsService', () => {
       sessionRepository.findOne.mockResolvedValue({ ...openSession(), captain: new Types.ObjectId() });
       await expect(service.endSession(sessionId.toString(), new Types.ObjectId().toString())).rejects.toMatchObject({ status: HttpStatus.FORBIDDEN });
       expect(repo().markEndedIfOpen).not.toHaveBeenCalled();
+    });
+
+    describe('deputies (the first two to join after the captain)', () => {
+      const deputy1 = new Types.ObjectId();
+      const deputy2 = new Types.ObjectId();
+      const fourth = new Types.ObjectId();
+      const withDeputies = () => ({ ...openSession(), members: [userId, deputy1, deputy2, fourth] });
+
+      it.each([
+        ['deputy 1', deputy1],
+        ['deputy 2', deputy2],
+      ])('%s can end the session', async (_label, deputy) => {
+        sessionRepository.findOne.mockResolvedValue(withDeputies());
+        repo().markEndedIfOpen.mockResolvedValue({ ...withDeputies(), status: 'COMPLETED' });
+        await service.endSession(sessionId.toString(), deputy.toString());
+        expect(repo().markEndedIfOpen).toHaveBeenCalledWith(sessionId);
+      });
+
+      it('the 4th player to join is not a deputy and cannot end it', async () => {
+        sessionRepository.findOne.mockResolvedValue(withDeputies());
+        await expect(service.endSession(sessionId.toString(), fourth.toString())).rejects.toMatchObject({ status: HttpStatus.FORBIDDEN });
+      });
+
+      it('a deputy cannot cancel the session (captain or owner only)', async () => {
+        sessionRepository.findOne.mockResolvedValue(withDeputies());
+        await expect(service.cancelSession(sessionId.toString(), deputy1.toString())).rejects.toMatchObject({ status: HttpStatus.FORBIDDEN });
+        expect(repo().cancelIfOpen).not.toHaveBeenCalled();
+      });
+
+      it('a deputy cannot delete the session (captain or owner only)', async () => {
+        sessionRepository.findOne.mockResolvedValue(withDeputies());
+        await expect(service.deleteSession(sessionId.toString(), deputy1.toString())).rejects.toMatchObject({ status: HttpStatus.FORBIDDEN });
+      });
     });
 
     it('my current session comes from the sessions themselves, not the stored pointer', async () => {

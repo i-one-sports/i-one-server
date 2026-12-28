@@ -31,6 +31,7 @@ import { Location } from '@app/common/schemas/location.schema';
 import { SettingsService } from '../../settings/settings.service';
 import { PlatformCommissionRepository } from '../repositories/platform-commission.repository';
 import { SetsService } from '../../sets/sets.service';
+import { lockShare } from '../../sessions/session-window';
 import {
   MemberPaymentState,
   PoolSnapshot,
@@ -1103,6 +1104,9 @@ export class SessionPaymentService {
       remaining,
       available: Math.max(0, remaining - reserved),
       fairShare: Math.ceil(remaining / divisor),
+      // What each owes once it locks (20 min before kick-off): the price
+      // split between everyone in — ₦40,000 ÷ 15 players = ₦2,667.
+      share: lockShare(target, members.length),
       minContribution: await this.settingsService.getMinContributionAmount(),
       fullyFunded: session.paymentStatus === 'COMPLETED' || (target > 0 && paid >= target),
       contributors,

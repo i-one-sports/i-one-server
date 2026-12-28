@@ -34,7 +34,8 @@ import { NOTIFICATION_CHANNEL, NOTIFICATION_TYPE } from 'src/notifications/notif
 import { CacheService } from 'src/cache/cache.service';
 import { SetsService } from 'src/sets/sets.service';
 import { SessionEmailInput, sessionEmailDetails, sessionWhen } from './session-email-details';
-import { PhaseFields, SESSION_WHEN, sessionPhase, sessionWhenFilter, withPhase } from './session-window';
+import { isLocked, LOCK_BEFORE_KICKOFF_MS, lockTime, PhaseFields, SESSION_WHEN, sessionPhase, sessionWhenFilter, withPhase } from './session-window';
+import { isSessionDeputy, sessionDeputies } from './session-roles';
 import { OpeningHours, withinOpeningHours } from 'src/locations/opening-hours';
 import { TournamentRepository } from 'src/tournaments/tournaments.repository';
 
@@ -42,6 +43,17 @@ import { PitchAvailabilityService } from 'src/locations/availability/pitch-avail
 
 // A match from the nearby-sessions aggregation, with its session joined in.
 type NearbyMatch = Record<string, unknown> & { session?: PhaseFields & Record<string, unknown> };
+
+// What every session response adds: its phase, whether joining has closed
+// (`locked`, 20 min before kick-off, at `lockAt`), and the captain's deputies.
+function withSessionState<T extends PhaseFields & { captain?: unknown; members?: unknown[] }>(session: T, now: Date) {
+  return {
+    ...withPhase(session, now),
+    locked: isLocked(session, now),
+    lockAt: session.startTime ? lockTime(session.startTime) : null,
+    deputies: sessionDeputies(session as Parameters<typeof sessionDeputies>[0]),
+  };
+}
 
 @Injectable()
 export class SessionsService implements OnModuleInit {
@@ -248,7 +260,11 @@ export class SessionsService implements OnModuleInit {
   private whyNotJoinable(session: PhaseFields, now: Date): CustomHttpException | null {
     switch (sessionPhase(session, now)) {
       case 'upcoming':
-        return null;
+        // Joining closes 20 minutes before kick-off: the price is split and
+        // teams are made from whoever is in by then.
+        return isLocked(session, now)
+          ? new CustomHttpException('Joining closed 20 minutes before kick-off', HttpStatus.BAD_REQUEST, { code: 'SESSION_LOCKED' })
+          : null;
       case null:
         return new CustomHttpException('Session has not been configured yet', HttpStatus.BAD_REQUEST);
       case 'live':
@@ -573,18 +589,24 @@ export class SessionsService implements OnModuleInit {
   // `location` can be passed in when the caller already fetched it (e.g.
   // recheduleSession, which needs it for other checks too) to avoid a
   // redundant lookup; otherwise it's fetched here.
+  // `allowDeputies`: the game-day jobs (broadcast, end) the captain's two
+  // deputies share. Delete, cancel and reschedule stay captain-or-owner.
   private async verifyCaptainOrOwner(
     session: Session,
     userId: string,
     actionLabel: string,
     location?: Location | null,
+    { allowDeputies = false }: { allowDeputies?: boolean } = {},
   ): Promise<void> {
-    const loc = location !== undefined ? location : await this.locationRepository.findOne({ _id: session.location });
     const isCaptain = session.captain?.toString() === userId;
+    if (isCaptain || (allowDeputies && isSessionDeputy(session, userId))) return;
+    const loc = location !== undefined ? location : await this.locationRepository.findOne({ _id: session.location });
     const isOwner = loc?.owner?.toString() === userId;
-    if (!isCaptain && !isOwner) {
+    if (!isOwner) {
       throw new CustomHttpException(
-        `Only the captain or location owner can ${actionLabel} this session`,
+        allowDeputies
+          ? `Only the captain, their deputies or the location owner can ${actionLabel} this session`
+          : `Only the captain or location owner can ${actionLabel} this session`,
         HttpStatus.FORBIDDEN,
       );
     }
@@ -599,7 +621,7 @@ export class SessionsService implements OnModuleInit {
     const session = await this.sessionRepository.findOne({ _id: sessionId });
     if (!session) throw new CustomHttpException('Session not found', HttpStatus.NOT_FOUND);
 
-    await this.verifyCaptainOrOwner(session, userId, 'send a broadcast for');
+    await this.verifyCaptainOrOwner(session, userId, 'send a broadcast for', undefined, { allowDeputies: true });
 
     const cooldownKey = `broadcast-cooldown:${sessionId}`;
     if (await this.cacheService.get(cooldownKey)) {
@@ -636,7 +658,7 @@ export class SessionsService implements OnModuleInit {
     if (!session)
       throw new CustomHttpException('Session not found', HttpStatus.NOT_FOUND);
 
-    await this.verifyCaptainOrOwner(session, userId, 'end');
+    await this.verifyCaptainOrOwner(session, userId, 'end', undefined, { allowDeputies: true });
     await this.markEnded(new Types.ObjectId(session._id.toString()));
 
     return { message: 'Session ended successfully', session };
@@ -737,6 +759,8 @@ export class SessionsService implements OnModuleInit {
       {
         _id: sessionId,
         ...sessionWhenFilter(SESSION_WHEN.UPCOMING, joinedAt),
+        // Not locked yet (more than 20 min to kick-off), in the same write.
+        startTime: { $gt: new Date(joinedAt.getTime() + LOCK_BEFORE_KICKOFF_MS) },
         isFull: { $ne: true },
         members: { $ne: userId },
         $expr: roomForExpr(userObjectId, joinedAt),
@@ -935,7 +959,7 @@ export class SessionsService implements OnModuleInit {
       }));
     }
 
-    return withPhase(session, new Date());
+    return withSessionState(session, new Date());
   }
 
   async getSessionsByLocationAndDate(locationId: string, date: string, when: SESSION_WHEN = SESSION_WHEN.UPCOMING) {
@@ -963,7 +987,7 @@ export class SessionsService implements OnModuleInit {
       .sort({ startTime: 1 })
       .lean<Session[]>();
 
-    return sessions.map((session) => withPhase(session, now));
+    return sessions.map((session) => withSessionState(session, now));
   }
 
   async viewAllSessions(page: number = 1, limit: number = 6, when: SESSION_WHEN = SESSION_WHEN.UPCOMING) {
@@ -988,7 +1012,7 @@ export class SessionsService implements OnModuleInit {
     ]);
 
     return {
-      sessions: sessions.map((session) => withPhase(session, now)),
+      sessions: sessions.map((session) => withSessionState(session, now)),
       pagination: {
         page: pageNum,
         limit: limitNum,
@@ -1243,6 +1267,19 @@ export class SessionsService implements OnModuleInit {
           `Auto set-allocation failed for unpaid session ${sessionId}: ${error instanceof Error ? error.message : String(error)}`,
         ),
       );
+  }
+
+  // Joining closed 20 min before kick-off with enough players for two teams
+  // (the lifecycle job checks that first). Whoever is in plays: a paid
+  // session opens its pot as if it had filled up; a free one gets its teams.
+  async onSessionLocked(sessionId: Types.ObjectId) {
+    const session: Session | null = await this.sessionRepository.findOne({ _id: sessionId });
+    if (!session) return;
+    if (session.paymentRequired) {
+      await this.onSessionFull(session);
+    } else {
+      this.allocateTeams(sessionId.toString());
+    }
   }
 
   async onSessionFull(session: Session) {

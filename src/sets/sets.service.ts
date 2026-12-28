@@ -4,6 +4,8 @@ import { SessionRepository } from '../sessions/sessions.repository';
 import { CustomHttpException } from '@app/common';
 import { Set, Session } from '@app/common';
 import { Types } from 'mongoose';
+import { isLocked } from '../sessions/session-window';
+import { MIN_TEAMS, planTeams } from './team-plan';
 
 @Injectable()
 export class SetsService {
@@ -11,30 +13,6 @@ export class SetsService {
     private readonly setRepository: SetRepository,
     private readonly sessionRepository: SessionRepository,
   ) {}
-
-  private async allocateMembers(
-  session: Session,
-  createdSets: Set[],
-): Promise<void> {
-  const members = session.members || [];
-  const pickedMembers = createdSets.flatMap((set) => (set.players || [])).map(String);
-  const availablePlayers = members
-    .map(String)
-    .filter((m) => !pickedMembers.includes(m));
-
-  if (availablePlayers.length === 0) return;
-
-  const ops = availablePlayers.map((player, i) => ({
-    updateOne: {
-      filter: { _id: createdSets[i % createdSets.length]._id },
-      update: { $addToSet: { players: new Types.ObjectId(player) } } as any,
-    },
-  }));  
-
-  if (ops.length > 0) {
-    await this.setRepository.findRaw().bulkWrite(ops, { ordered: false });
-  }
-}
 
   // Called by the controller — same as createSet but first verifies the
   // caller is actually a member of the session. This is exposed as a
@@ -85,24 +63,36 @@ export class SetsService {
         );
       }
 
-      if (!session.isFull) {
+      // Full, or locked (joining closed 20 min before kick-off): teams are
+      // made from whoever is in.
+      if (!session.isFull && !isLocked(session, new Date())) {
         throw new CustomHttpException(
           'Session is not full yet',
           HttpStatus.BAD_REQUEST,
         );
       }
 
-      const setData = Array(session.setNumber)
-        .fill(null)
-        .map((_, index) => ({
-          _id: new Types.ObjectId(),
-          session: new Types.ObjectId(sessionId),
-          name: `Team ${index + 1}`,
-          players: [],
-        }));
+      const plan = planTeams((session.members || []).map(String), {
+        full: session.isFull,
+        playersPerTeam: session.playersPerTeam,
+        setNumber: session.setNumber,
+      });
+      if (!session.isFull && plan.teams.length < MIN_TEAMS) {
+        throw new CustomHttpException(
+          `At least ${MIN_TEAMS * session.playersPerTeam} players are needed to make ${MIN_TEAMS} teams`,
+          HttpStatus.BAD_REQUEST,
+          { code: 'NOT_ENOUGH_PLAYERS' },
+        );
+      }
 
-      const createdSets = await this.setRepository.insertMany(setData);
-      await this.allocateMembers(session, createdSets);
+      const setData = plan.teams.map((players, index) => ({
+        _id: new Types.ObjectId(),
+        session: new Types.ObjectId(sessionId),
+        name: `Team ${index + 1}`,
+        players, // ids; the schema stores them as ObjectIds
+      }));
+
+      await this.setRepository.insertMany(setData);
 
       const updatedSets = await this.setRepository.findAndPopulate(
         { session: new Types.ObjectId(sessionId) },
@@ -112,6 +102,8 @@ export class SetsService {
       return {
         message: 'Sets created successfully',
         sets: updatedSets,
+        // Players not in a team: subs.
+        bench: plan.bench,
       };
     } catch (error: any) {
       console.error('Error creating sets:', error);
