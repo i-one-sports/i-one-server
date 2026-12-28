@@ -11,7 +11,7 @@ import { LifecycleSession, LockSession, SessionRepository, ShortPotSession } fro
 import { SessionsService } from './sessions.service';
 import { naira } from './session-email-details';
 import { sessionDeputies } from './session-roles';
-import { LOCK_BEFORE_KICKOFF_MS, lockShare } from './session-window';
+import { LOCK_BEFORE_KICKOFF_MS, lockShare, NO_SHOW_POLICY } from './session-window';
 import { MIN_TEAMS } from 'src/sets/team-plan';
 
 const MINUTE = 60 * 1000;
@@ -48,10 +48,12 @@ const errorMessage = (error: unknown) => (error instanceof Error ? error.message
 //   • kick-off − 20 min (lock)             → joining is closed; too few for
 //                                            two teams → cancel + refund;
 //                                            otherwise open the pot and send
-//                                            each player their share (paid),
-//                                            or make the teams (free)
+//                                            each player their share (paid)
 //   • pot not full at T−5 / T / T+5        → ask the captain / deputy 1 /
 //                                            deputy 2 to cover the gap
+//   • kick-off, ready to play, no teams    → teams from the checked-in
+//                                            players (everyone, if nobody
+//                                            checked in)
 //   • paid, not ready at kick-off + 7 min  → warn every member (push + email)
 //   • paid, not ready at kick-off + 10 min → cancel, refund, tell everyone
 //   • over for 30 min, nobody tapped End   → mark completed
@@ -99,6 +101,7 @@ export class SessionLifecycleService implements OnModuleInit {
     const steps: Array<[string, () => Promise<number>]> = [
       ['locked', () => this.lock(now)],
       ['gap notices', () => this.chaseGap(now)],
+      ['teams made', () => this.makeTeams(now)],
       ['warned', () => this.warnAtRisk(now)],
       ['auto-cancelled', () => this.autoCancel(now)],
       ['closed out', () => this.closeOut(now)],
@@ -158,7 +161,7 @@ export class SessionLifecycleService implements OnModuleInit {
           type: NOTIFICATION_TYPE.SESSION_LOCKED_SHARE,
           targetUserId: userId,
           title: `Your share is ${naira(share)}`,
-          body: `Joining has closed for your ${where}. ${members.length} players are in, so each pays ${naira(share)} (${naira(session.paymentTarget)} ÷ ${members.length}). Pay before kick-off.`,
+          body: `Joining has closed for your ${where}. ${members.length} players are in, so each pays ${naira(share)} (${naira(session.paymentTarget)} ÷ ${members.length}). Pay before kick-off. ${NO_SHOW_POLICY}`,
           payload: { sessionId, share, startTime: startTime.toISOString() },
         },
         options: {
@@ -255,6 +258,18 @@ export class SessionLifecycleService implements OnModuleInit {
     const ids = [...new Set(sessions.map((s) => s.location.toString()))].map((id) => new Types.ObjectId(id));
     const pitches = await this.locations.findRaw().find({ _id: { $in: ids } }).select('name').lean<Array<{ _id: Types.ObjectId; name?: string }>>();
     return new Map(pitches.map((p) => [p._id.toString(), p.name || 'your pitch']));
+  }
+
+  // From kick-off: teams from the checked-in players, for every session that
+  // is ready to play and has none yet. One that hasn't got two teams' worth
+  // checked in is tried again next minute (and on every check-in).
+  async makeTeams(now: Date): Promise<number> {
+    const due = await this.sessions.findDueForTeams(now, BULK_LIMIT);
+    let made = 0;
+    for (const { _id } of due) {
+      if (await this.sessionsService.makeTeamsIfDue(_id.toString(), now)) made++;
+    }
+    return made;
   }
 
   // Paid sessions still not ready 7–10 minutes after kick-off.

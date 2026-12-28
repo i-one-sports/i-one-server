@@ -19,6 +19,17 @@ export enum SESSION_CANCEL_REASON {
   NOT_ENOUGH_PLAYERS = 'NOT_ENOUGH_PLAYERS',
 }
 
+// A member who is at the pitch: tapped "I'm here" (SELF) or was ticked by
+// the captain or a deputy (CAPTAIN). Only checked-in players get a team.
+export const CHECK_IN_METHODS = ['SELF', 'CAPTAIN'] as const;
+export type CheckInMethod = (typeof CHECK_IN_METHODS)[number];
+export interface CheckIn {
+  userId: Types.ObjectId;
+  at: Date;
+  by: Types.ObjectId;
+  method: CheckInMethod;
+}
+
 // A spot held for a player who is buying a pass to join (MP-5). Counts
 // against capacity until `expiresAt`; released when the checkout lapses.
 export interface PassHold extends PassHolder {
@@ -151,6 +162,20 @@ export class Session extends AbstractDocument {
     default: [],
   })
   passHolds: PassHold[];
+
+  // Who is at the pitch, in the order they checked in. Empty on sessions
+  // from before check-in existed, and when nobody has checked in.
+  @Prop({
+    type: [{
+      _id: false,
+      userId: { type: SchemaTypes.ObjectId, ref: 'User' },
+      at: Date,
+      by: { type: SchemaTypes.ObjectId, ref: 'User' },
+      method: { type: String, enum: CHECK_IN_METHODS },
+    }],
+    default: [],
+  })
+  checkIns: CheckIn[];
 
   // Set when the lifecycle job cancelled the session (see SESSION_CANCEL_REASON).
   @Prop({ type: String, enum: Object.values(SESSION_CANCEL_REASON), required: false })

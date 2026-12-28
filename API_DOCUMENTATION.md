@@ -204,7 +204,9 @@ function onSession(msg) {
     case 'joined':        return toast('A player joined');
     case 'member_left':   return toast('A player left');
     case 'paid':          return toast('A player paid');
+    case 'checked_in':    return refreshCheckIns(); // session view's checkedIn
     case 'teams_ready':   return openTeams(); // GET /sets/:sessionId
+    case 'team_added':    return openTeams(); // a late team joined the queue
     case 'cancelled':     return showCancelled();
   }
 }
@@ -1311,13 +1313,13 @@ Update the pitch condition for a location. Owner only.
 All session endpoints require authentication, except the guest-readable `GET`s marked below.
 
 ### Lock, shares and deputies
-**Joining closes 20 minutes before kick-off** (the session *locks*), for every session, free or paid. Whoever has joined by then plays: the price is split between them and the teams are made from them.
+**Joining closes 20 minutes before kick-off** (the session *locks*), for every session, free or paid. The price is split between everyone who joined by then. Teams come later: **at kick-off, from the players who checked in** (see [Check-in and teams at kick-off](#check-in-and-teams-at-kick-off)).
 
 - **A session can't be booked or moved to start less than 20 minutes from now** (`400 START_TOO_SOON`), since nobody could join it.
 - **Lock time** = `startTime − 20 min`. Session views return `locked` (boolean) and `lockAt` (ISO time, `null` with no `startTime`). A join after it gets `400` with `details.code: "SESSION_LOCKED"`.
 - **Too few for two teams** at lock (fewer than `2 × playersPerTeam`, e.g. 7 at 4-a-side) → the session is cancelled with `cancelReason: "NOT_ENOUGH_PLAYERS"`, anything paid is refunded, and every member gets a push + email (`SESSION_AUTO_CANCELLED`, `payload.reason: "NOT_ENOUGH_PLAYERS"`). This applies to free and monthly-pass sessions too.
-- **Paid pot (POOL) not full at lock**: the pot opens as if it had filled up, and every member gets a push (`SESSION_LOCKED_SHARE`, `payload: { sessionId, share, startTime }`) with their **share** = the price ÷ the players in, rounded up to a whole naira. Example: ₦40,000 pitch, 15 joined → ₦2,667 each. The pot works as before: anyone can pay more or less; the share is a guide, shown as `pool.share`.
-- **Free session not full at lock**: its teams are made straight away (see [Sets](#sets)). Extra players beyond full teams are the **bench**.
+- **Paid pot (POOL) not full at lock**: the pot opens as if it had filled up, and every member gets a push (`SESSION_LOCKED_SHARE`, `payload: { sessionId, share, startTime }`) with their **share** = the price ÷ the players in, rounded up to a whole naira, and the no-show rule. Example: ₦40,000 pitch, 15 joined → ₦2,667 each. The pot works as before: anyone can pay more or less; the share is a guide, shown as `pool.share`.
+- **Paid no-shows don't play and aren't refunded.** Show `pool.noShowPolicy` as an agreement the player accepts before paying; the share push repeats it.
 - **Deputies** are the first two players to join after the captain, in join order. They're never stored: if one leaves, the next joiner moves up. Session views return `deputies: [deputy1Id, deputy2Id]` (fewer if the session has fewer players).
 
 **Who can do what**
@@ -1325,7 +1327,9 @@ All session endpoints require authentication, except the guest-readable `GET`s m
 | Action | Captain | Deputies | Pitch owner | Other members |
 |---|---|---|---|---|
 | Send a broadcast (`POST /sessions/notify`), end (`POST /sessions/end`), pick and change referees | ✓ | ✓ | ✓ | — |
-| Make teams (`POST /sets/create`) | ✓ | ✓ | — | ✓ |
+| Tick a player in or out (`PUT`/`DELETE /sessions/:id/check-in/:userId`) | ✓ | ✓ | ✓ | — |
+| Make teams early (`POST /sets/create`, from the lock until kick-off) | ✓ | ✓ | — | — |
+| Make teams from kick-off (the retry button) | ✓ | ✓ | — | ✓ |
 | Delete, cancel, reschedule | ✓ | — | ✓ | — |
 
 **Covering the gap.** If the pot still isn't full near kick-off (someone didn't pay their share), people are asked to cover what's left, in order. Covering it is an ordinary pot payment (`POST /wallet/session/:sessionId/pay`). Each person is asked once per step, and nobody is asked once the pot fills.
@@ -1342,12 +1346,44 @@ All of these are push only, with `payload: { sessionId, startTime }`. The amount
 
 **For the app**: show a countdown to `lockAt` while joining is open, then "Joining closed" when `locked` is true. Show the share from `pool.share`. Show a "Deputy" badge on the members in `deputies`, and the End / Broadcast / Referee buttons to them too.
 
+### Check-in and teams at kick-off
+**Only players who checked in get a team**, and teams are made **at kick-off** (Session Testing, Fix 2). A paid session must be paid in full first (the pot is full); once it is, everyone in the session counts as paid, including anyone the captain covered.
+
+| When (kick-off T) | What happens |
+|---|---|
+| T−30 to the end | Check-in is open: a player taps "I'm here" within 300 m of the pitch, or the captain or a deputy ticks them |
+| T−20 to T | The captain or a deputy can tap "Make teams" early, from whoever has checked in |
+| T | Teams are made automatically from the checked-in players, if there are at least 2 teams' worth (and the pot is full). Otherwise they're made the moment enough check in, or the pot fills |
+| After teams are made | A late check-in goes to the **bench**. When the bench has a full team's worth, it becomes the next team, at the back of the queue (winner-stays only; in round-robin, late arrivals stay subs) |
+
+- Teams: as many full teams as there are checked-in players for (players ÷ `playersPerTeam`, rounded down, at most `setNumber`). The rest of the checked-in players are the bench. Players are dealt in check-in order.
+- **Nobody checked in** (an app version without check-in): teams are made from everyone who joined, as before.
+- **Too few checked in** at kick-off: nothing is cancelled. Teams wait until enough check in.
+- A paid player who never checks in doesn't play and isn't refunded (`pool.noShowPolicy`).
+- Session views return `checkedIn: [userId]`, in check-in order. Every change sends `session_update` with `reason: "checked_in"`; a new team from the bench sends `reason: "team_added"`.
+
+#### POST /sessions/:sessionId/check-in
+"I'm here". **Auth**: a member of the session.
+
+```json
+{ "location": { "type": "Point", "coordinates": [3.4746, 6.4398] } }
+```
+- `location` — the phone's position, `[lng, lat]`. Must be within 300 m of the pitch (not checked for a pitch saved without a position).
+
+**Success** `201`: `{ "message": "Checked in" | "Already checked in", "checkedIn": ["507f…", …] }`. Checking in twice is harmless.
+
+**Errors**: `400 CHECK_IN_NOT_OPEN` (more than 30 min before kick-off, or the session has ended) · `400 TOO_FAR` (`details: { distanceMeters, radiusMeters: 300 }`) · `400` session no longer open · `403` not a member.
+
+#### PUT /sessions/:sessionId/check-in/:userId · DELETE /sessions/:sessionId/check-in/:userId
+The captain, a deputy or the pitch owner ticks a member in (`PUT`, same window as above) or takes a check-in back (`DELETE`). Taking it back doesn't move a player who is already in a team. **Success**: `{ "message", "checkedIn": [...] }`. **Errors**: `403` not the captain, a deputy or the owner · `400` that player isn't in the session · `400 CHECK_IN_NOT_OPEN`.
+
 ### How sessions end on their own
 A job runs every minute so no session is left hanging. **Players are never removed from a session by it**; only the session's state changes.
 
 | When | What happens |
 |---|---|
-| **20 min before kick-off** (the lock) | Too few for two teams → cancelled (`cancelReason: "NOT_ENOUGH_PLAYERS"`) and refunded. Otherwise a paid pot opens and everyone gets their share, or a free session gets its teams. See [Lock, shares and deputies](#lock-shares-and-deputies) |
+| **20 min before kick-off** (the lock) | Too few for two teams → cancelled (`cancelReason: "NOT_ENOUGH_PLAYERS"`) and refunded. Otherwise a paid pot opens and everyone gets their share. See [Lock, shares and deputies](#lock-shares-and-deputies) |
+| **Kick-off** | Teams are made from the checked-in players, once the session is paid (or free) and at least 2 teams' worth have checked in. See [Check-in and teams at kick-off](#check-in-and-teams-at-kick-off) |
 | A **paid** session isn't ready **7 min after kick-off** (never filled, or not fully paid) | Every member gets a push + email: "…will be cancelled in 3 minutes because it isn't fully paid. Pay now to keep it." (`SESSION_AT_RISK`) |
 | Still not ready **10 min after kick-off** | Cancelled: `status: "CANCELLED"`, `cancelReason: "NOT_READY"`. Every payment is refunded (same as a manual cancel; a payment landing afterwards is refunded too). Every member gets a push + email (`SESSION_AUTO_CANCELLED`). A payment that completes in the same instant wins: the session isn't cancelled |
 | **30 min after the end time** (`stopTime`) and nobody tapped End | Marked over, exactly as `POST /sessions/end` does (`status: "COMPLETED"`, `finished: true`) |
@@ -1538,7 +1574,7 @@ Join an existing session as a member.
   ```
   `price` is `null` (and the message says so) when the pitch isn't selling passes right now. To offer "Buy pass & join", call `POST /location/:locationId/monthly-pass/checkout` with `{ "holdSessionId": "<this session>" }`. The player's spot is held while they pay (30 min), and they're added automatically once the payment is confirmed.
 - **Held spots count as taken.** Spots held for players buying a pass to join (`passHolds`) count toward `maxNumber` until they expire, so another player can be told `Session is full` while there are still fewer members than `maxNumber`.
-- If this join fills a **free** session or a **monthly-pitch** session (`paymentRequired: false`), its teams are created straight away. See [Sets](#sets).
+- Filling a session doesn't make its teams: they're made at kick-off from the players who check in. See [Check-in and teams at kick-off](#check-in-and-teams-at-kick-off).
 - If this join fills the session (`members.length === maxNumber`) **and** `paymentRequired` is true, payment opens:
   - **POOL** (hourly): the pot opens (`paymentStatus: "PENDING"`). No per-player payment records are created — members contribute through `POST /wallet/session/:sessionId/pay` with an `amount`. A pot that's already open or full is not reopened if the session fills again after someone leaves.
   - **PER_PERSON** (sessions created before pooling): a payment record is created for every member at the session's own `paymentAmount`
@@ -1665,7 +1701,9 @@ Each member's `payment`:
 | `billing_opened` | The session filled and bills went out (never sent for monthly-pitch sessions, which have no bill) |
 | `paid` | A payment was confirmed by Paystack |
 | `refund_requested` / `refunded` | A refund was started / returned the money |
+| `checked_in` | A player checked in, was ticked in, or had a check-in taken back (`checkedIn` on the session view) |
 | `teams_ready` | The teams were made — load them with `GET /sets/:sessionId` |
+| `team_added` | Late arrivals on the bench became a new team at the back of the queue — reload `GET /sets/:sessionId` |
 | `cancelled` | The session was cancelled |
 | `pool_opened`, `reserved`, `reservation_released`, `recomputed` | Pool sessions: the pot opened, a checkout is holding part of it, a hold ran out, or the pot was recounted |
 
@@ -1843,24 +1881,17 @@ Send a free-text push notification to every member of a session (e.g. "pitch clo
 
 ## Sets
 
-Sets (teams) are normally created **automatically**:
-- **free session** (`paymentRequired: false`): the moment the session fills (the join that takes the last spot), or at the [lock](#lock-shares-and-deputies) 20 minutes before kick-off if it never filled;
-- **paid session**: the moment every member's payment is confirmed (pool: the pot is full);
-- **monthly-pitch session** (`requiresPass: true`, no bill): the moment it fills, like a free session.
+Sets (teams) are made **automatically at kick-off from the players who checked in**, for every kind of session (free, paid once the pot is full, monthly-pitch). See [Check-in and teams at kick-off](#check-in-and-teams-at-kick-off). The job runs every minute, and a check-in or a payment after kick-off also makes them straight away. The captain or a deputy can make them early with `POST /sets/create/:sessionId`, from the lock (T−20) on.
 
-Either way the server allocates players into balanced teams on its own (fire-and-forget, so it never blocks or delays the join or the payment confirmation). In practice this lands well under a second later, but it's not instant, and — much more rarely — it can fail outright (e.g. an unexpected error) with nothing server-side to retry it automatically. `POST /sets/create/:sessionId` below is both the internal mechanism for that and the **manual fallback** the client should call if auto-allocation doesn't show up in time.
-
-**Waiting for the teams** once the session is full and paid:
+**Waiting for the teams** at kick-off:
 1. Show a brief "Finalizing teams..." state while the session stream (`GET /sessions/:sessionId/stream`) is open.
 2. When a `session_update` with `reason: "teams_ready"` arrives, load `GET /sets/:sessionId` and show the teams. No polling.
 3. If it hasn't arrived after **~5 seconds**, call `GET /sets/:sessionId` once (the event may have been missed during a reconnect). Still empty → show a "Taking longer than expected" state with a **manual retry** button that calls `POST /sets/create/:sessionId` — this is the same endpoint auto-allocation uses internally, so retrying is safe and won't create duplicates (see error responses below).
 
 ### POST /sets/create/:sessionId
-Create team sets for a session. Team names are auto-assigned and players are dealt into teams in join order.
-- **Full session**: `setNumber` teams, everyone in a team.
-- **Locked, not full** (20 minutes before kick-off): as many full teams as there are players for — players ÷ `playersPerTeam`, rounded down, at most `setNumber`, at least 2. The rest are the **bench** (subs). Example: 15 players at 4-a-side → 3 teams of 4 and 3 on the bench. Normally triggered automatically (see above) — call this directly only as the manual retry fallback.
+"Make teams". Teams come from the checked-in players (everyone who joined, if nobody checked in): as many full teams as there are players for — players ÷ `playersPerTeam`, rounded down, at most `setNumber`, at least 2 — dealt in check-in order. The rest are the **bench** (subs). Example: 15 checked in at 4-a-side → 3 teams of 4 and 3 on the bench.
 
-**Auth required**: Yes (JWT cookie, caller must be a member of the session)
+**Auth required**: Yes (JWT cookie). From the lock (T−20) until kick-off: the captain or a deputy. From kick-off: any member (the retry button).
 
 **Path Parameters**:
 - `sessionId` — session ID
@@ -1873,13 +1904,14 @@ Create team sets for a session. Team names are auto-assigned and players are dea
   "bench": ["507f...", "507f..."]
 }
 ```
-- `bench` — ids of members not in a team (empty for a full session). Returned only by this call; `GET /sets/:sessionId` returns the teams, and the bench is every member not in one.
+- `bench` — ids of checked-in members not in a team. Returned only by this call; `GET /sets/:sessionId` returns the teams, and the bench is every checked-in member (`checkedIn` on the session) not in one.
 
 **Error Responses**:
-- `403` — caller is not a member of this session
+- `403` — caller is not a member of this session, or it's before kick-off and the caller isn't the captain or a deputy
 - `402` — the session requires payment and isn't fully paid yet. Teams are made once it is (the pot is full, or every member has paid), the same as the automatic path
-- `400` — sets already exist for this session (safe to ignore if retrying after a slow auto-allocation — just call `GET /sets/:sessionId` instead), session has no `setNumber` configured, or session is not yet full and not yet locked
-- `400` `details.code: "NOT_ENOUGH_PLAYERS"` — locked with too few players for two teams
+- `400` — sets already exist for this session (safe to ignore when retrying — just call `GET /sets/:sessionId` instead), or the session has no team size
+- `400` `details.code: "TEAMS_NOT_YET"` — before the lock (20 min before kick-off)
+- `400` `details.code: "NOT_ENOUGH_PLAYERS"` — fewer than two teams' worth of checked-in players
 - `404` — session not found
 
 ---
@@ -3825,6 +3857,7 @@ For a **POOL** session, the counts are of contribution rows, `allCompleted` mean
     "available": 600000,
     "fairShare": 100000,
     "share": 200000,
+    "noShowPolicy": "If you don't turn up and check in, you don't play and your share isn't refunded.",
     "minContribution": 50000,
     "fullyFunded": false,
     "contributors": [
@@ -3843,6 +3876,7 @@ Pool fields (all **kobo**, base amounts before commission):
 - `available` — `remaining − reserved`, the most anyone can start paying right now
 - `fairShare` — suggestion only: `remaining` split across members who haven't contributed yet
 - `share` — each player's share once the session locks: `target` ÷ members, rounded up to a whole naira (₦40,000 ÷ 15 = ₦2,667). A guide, like `fairShare`
+- `noShowPolicy` — the no-show rule to show as an agreement before paying: a paid player who doesn't check in doesn't play and isn't refunded
 - `minContribution` — smallest allowed contribution, unless it exactly clears what's left
 - `fullyFunded` — pot is covered
 

@@ -97,17 +97,12 @@ describe('session lock, shares and deputies (e2e)', () => {
       data: { reference: checkout.reference, amount: checkout.amount, fees: 1_000, status: 'success', channel: 'card', metadata: call?.[3] },
     }).expect(ok);
   };
+  // "I'm here", from beside the test pitches.
+  const checkIn = (p: Player, sessionId: string) =>
+    ctx.agent.post(`/i-one/sessions/${sessionId}/check-in`).set('Cookie', p.cookie).send({ location: { type: 'Point', coordinates: [3.3792, 6.5245] } }).expect(201);
+  const teamsOf = (sessionId: string) => ctx.connection.collection('sets').find({ session: new Types.ObjectId(sessionId) }).sort({ name: 1 }).toArray();
   const pool = async (p: Player, sessionId: string) =>
     (await ctx.agent.get(`/i-one/wallet/session/${sessionId}/payment-status`).set('Cookie', p.cookie).expect(200)).body.pool;
-
-  const waitFor = async <T>(read: () => Promise<T>, done: (v: T) => boolean, what: string): Promise<T> => {
-    for (let i = 0; i < 50; i++) {
-      const v = await read();
-      if (done(v)) return v;
-      await new Promise((r) => setTimeout(r, 100));
-    }
-    throw new Error(`timed out waiting for ${what}`);
-  };
 
   let freePitchId: string | null = null;
   const freePitch = async () => {
@@ -142,7 +137,7 @@ describe('session lock, shares and deputies (e2e)', () => {
     await ctx?.close();
   });
 
-  it('7 in a ₦40,000 pot: locks, shares ₦5,715, 6 pay, the captain covers the gap, 2 teams of 3 + 1 on the bench', async () => {
+  it('7 in a ₦40,000 pot: locks, shares ₦5,715, 6 pay, the captain covers the gap, 6 check in, 2 teams of 3 at kick-off', async () => {
     const [captain, d1, d2, ...rest] = await registerAll(['Cap', 'Dep1', 'Dep2', 'P4', 'P5', 'P6', 'P7']);
     const sessionId = await potSession(captain, [d1, d2, ...rest]);
     expect((await session(sessionId))?.paymentStatus).toBe('NOT_INITIATED'); // 7 of 9: the pot hasn't opened
@@ -184,18 +179,26 @@ describe('session lock, shares and deputies (e2e)', () => {
     await ctx.agent.post(`/i-one/sessions/cancel/${sessionId}`).set('Cookie', d2.cookie).expect(403);
     await ctx.agent.post(`/i-one/sessions/notify/${sessionId}`).set('Cookie', rest[0].cookie).send({ title: 'x', body: 'y' }).expect(403);
 
-    // The captain covers the gap: the pot is full and the teams are made.
+    // The captain covers the gap: the pot is full, but teams wait for kick-off.
     await pay(captain, sessionId, 4_000_000 - 6 * 571_500);
     expect((await session(sessionId))?.paymentStatus).toBe('COMPLETED');
-    const teams = await waitFor(
-      () => ctx.connection.collection('sets').find({ session: new Types.ObjectId(sessionId) }).toArray(),
-      (t) => t.length > 0,
-      'teams',
-    );
+    expect((await pool(captain, sessionId)).noShowPolicy).toContain("isn't refunded");
+
+    // 6 turn up: 5 tap "I'm here", deputy 1 ticks the 6th in. P7 never shows.
+    for (const p of [captain, d1, d2, rest[0], rest[1]]) await checkIn(p, sessionId);
+    await ctx.agent.put(`/i-one/sessions/${sessionId}/check-in/${rest[2].id}`).set('Cookie', d1.cookie).expect(ok);
+    await ctx.agent.put(`/i-one/sessions/${sessionId}/check-in/${d1.id}`).set('Cookie', rest[0].cookie).expect(403); // a plain member can't
+    const far = await ctx.agent.post(`/i-one/sessions/${sessionId}/check-in`).set('Cookie', rest[3].cookie).send({ location: { type: 'Point', coordinates: [3.3792, 6.54] } }).expect(400);
+    expect(far.body.details).toMatchObject({ code: 'TOO_FAR', radiusMeters: 300 });
+    const viewed = (await ctx.agent.get(`/i-one/sessions/${sessionId}`).set('Cookie', captain.cookie).expect(200)).body;
+    expect(viewed.checkedIn).toEqual([captain, d1, d2, rest[0], rest[1], rest[2]].map((p) => p.id));
+    expect(await teamsOf(sessionId)).toHaveLength(0); // before kick-off: no teams yet
+
+    // Kick-off: teams from the 6 who checked in. P7 doesn't play.
+    await lifecycle.makeTeams(kickOff);
+    const teams = await teamsOf(sessionId);
     expect(teams.map((t) => t.players.length)).toEqual([3, 3]);
-    const inTeams = new Set(teams.flatMap((t) => t.players.map(String)));
-    const bench = [captain, d1, d2, ...rest].filter((p) => !inTeams.has(p.id));
-    expect(bench.map((p) => p.id)).toEqual([rest[3].id]); // the last to join sits out
+    expect(teams.flatMap((t) => t.players.map(String))).not.toContain(rest[3].id);
 
     // Once full, nobody else is asked.
     await lifecycle.chaseGap(new Date(kickOff.getTime() + 5 * MIN));
@@ -229,16 +232,33 @@ describe('session lock, shares and deputies (e2e)', () => {
     expect(await pushedTo(sessionId, 'SESSION_AUTO_CANCELLED')).toHaveLength(5);
   });
 
-  it('a free session not full at the lock gets its teams from whoever is in', async () => {
+  it('a free session where nobody checks in (an old app) gets its teams at kick-off from everyone who joined', async () => {
     const [captain, ...others] = await registerAll(['Cap4', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7']);
     const sessionId = await potSession(captain, others, LOCATION_TIER.FREE);
-    await kickOffIn(sessionId, 19);
+    const kickOff = await kickOffIn(sessionId, 19);
     await lifecycle.lock(new Date());
-    const teams = await waitFor(
-      () => ctx.connection.collection('sets').find({ session: new Types.ObjectId(sessionId) }).toArray(),
-      (t) => t.length > 0,
-      'teams',
-    );
-    expect(teams.map((t) => t.players.length)).toEqual([3, 3]); // 7 at 3-a-side: 2 teams, 1 on the bench
+    expect(await teamsOf(sessionId)).toHaveLength(0); // not at the lock any more
+    await lifecycle.makeTeams(kickOff);
+    expect((await teamsOf(sessionId)).map((t) => t.players.length)).toEqual([3, 3]); // 7 at 3-a-side: 2 teams, 1 on the bench
+  });
+
+  it('a full free session: 7 check in → 2 teams + 1 on the bench; 2 late arrivals make Team 3', async () => {
+    const players = await registerAll(['Cap5', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'T8', 'T9']);
+    const [captain, d1] = players;
+    const sessionId = await potSession(captain, players.slice(1), LOCATION_TIER.FREE);
+    expect(await teamsOf(sessionId)).toHaveLength(0); // filling up no longer makes teams
+
+    await kickOffIn(sessionId, -1); // kicked off a minute ago
+    for (const p of players.slice(0, 6)) await checkIn(p, sessionId);
+    expect(await teamsOf(sessionId)).toHaveLength(2); // the 6th check-in made 2 teams of 3
+    await checkIn(players[6], sessionId); // on the bench
+    expect((await teamsOf(sessionId)).map((t) => t.players.length)).toEqual([3, 3]);
+
+    // Two late arrivals: the bench has a team's worth.
+    await checkIn(players[7], sessionId);
+    await ctx.agent.put(`/i-one/sessions/${sessionId}/check-in/${players[8].id}`).set('Cookie', d1.cookie).expect(ok);
+    const teams = await teamsOf(sessionId);
+    expect(teams.map((t) => t.name)).toEqual(['Team 1', 'Team 2', 'Team 3']);
+    expect(teams[2].players.map(String)).toEqual([players[6], players[7], players[8]].map((p) => p.id));
   });
 });

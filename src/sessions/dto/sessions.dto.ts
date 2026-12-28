@@ -1,4 +1,5 @@
-import { IsDate, IsDateString, IsEnum, IsNotEmpty, IsNumber, IsOptional, IsString } from 'class-validator';
+import { IsDate, IsDateString, IsEnum, IsNotEmpty, IsNumber, IsOptional, IsString, Validate } from 'class-validator';
+import { IsGeoPoint } from 'src/users/dto/user.dto';
 import { ROTATION_FORMAT, WINNING_DECIDER } from '@app/common';
 
 export class createSessionRequest {
@@ -38,4 +39,10 @@ export class BroadcastSessionMessageDto {
   @IsNotEmpty()
   @IsString()
   body: string;
+}
+
+// "I'm here": the phone's position, checked against the pitch (within 300 m).
+export class CheckInDto {
+  @Validate(IsGeoPoint)
+  location: { type?: 'Point'; coordinates: [number, number] };
 }

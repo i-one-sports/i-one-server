@@ -54,6 +54,33 @@ export function lockShare(targetKobo: number, players: number): number {
   return Math.ceil(targetKobo / Math.max(players, 1) / 100) * 100;
 }
 
+// Check-in ("I'm here") opens 30 min before kick-off and stays open until
+// the session ends; a player checks in themselves only within 300 m of the
+// pitch (the captain or a deputy can tick anyone).
+export const CHECK_IN_OPENS_BEFORE_KICKOFF_MS = 30 * 60 * 1000;
+export const CHECK_IN_RADIUS_M = 300;
+
+export function checkInOpen(session: { startTime?: Date | string | null; stopTime?: Date | string | null }, now: Date): boolean {
+  if (!session.startTime) return false;
+  const opens = new Date(session.startTime).getTime() - CHECK_IN_OPENS_BEFORE_KICKOFF_MS;
+  const closes = session.stopTime ? new Date(session.stopTime).getTime() : Infinity;
+  return now.getTime() >= opens && now.getTime() < closes;
+}
+
+// Great-circle distance in metres between two [lng, lat] points.
+export function distanceMeters([lng1, lat1]: [number, number], [lng2, lat2]: [number, number]): number {
+  const rad = (d: number) => (d * Math.PI) / 180;
+  const a =
+    Math.sin(rad(lat2 - lat1) / 2) ** 2 +
+    Math.cos(rad(lat1)) * Math.cos(rad(lat2)) * Math.sin(rad(lng2 - lng1) / 2) ** 2;
+  return 2 * 6_371_000 * Math.asin(Math.sqrt(a));
+}
+
+// Shown before paying and in the "your share" message (Session Testing,
+// 15 Dec): a paid player who doesn't turn up doesn't play and isn't refunded.
+export const NO_SHOW_POLICY =
+  "If you don't turn up and check in, you don't play and your share isn't refunded.";
+
 export function isLocked(session: { startTime?: Date | string | null }, now: Date): boolean {
   return !!session.startTime && now >= lockTime(session.startTime);
 }

@@ -49,7 +49,7 @@ describe('SessionPaymentService', () => {
   let eventService: { emitPoolUpdate: jest.Mock; emitSessionUpdate: jest.Mock };
   let idempotencyKeys: { findOpen: jest.Mock; create: jest.Mock; complete: jest.Mock; close: jest.Mock; closeByReference: jest.Mock };
   let setsService: {
-    createSet: jest.Mock;
+    makeTeamsIfDue: jest.Mock;
   };
 
   const sessionId = new Types.ObjectId();
@@ -122,7 +122,7 @@ describe('SessionPaymentService', () => {
       closeByReference: jest.fn().mockResolvedValue(undefined),
     };
     setsService = {
-      createSet: jest.fn().mockResolvedValue(undefined),
+      makeTeamsIfDue: jest.fn().mockResolvedValue(null), // before kick-off: not time for teams yet
     };
 
     service = new SessionPaymentService(
@@ -454,7 +454,7 @@ describe('SessionPaymentService', () => {
         { _id: sessionId, status: SESSION_STATUS.OPEN },
         { $set: { paymentStatus: 'COMPLETED', allPaymentsCompleted: true } },
       );
-      expect(setsService.createSet).toHaveBeenCalledWith(sessionId.toString());
+      expect(setsService.makeTeamsIfDue).toHaveBeenCalledWith(sessionId.toString());
     });
 
     it('does not allocate sets when the session was not actually OPEN (already cancelled, or a duplicate race)', async () => {
@@ -474,7 +474,7 @@ describe('SessionPaymentService', () => {
       await service.confirmSessionPayment(sessionId, userOne, 'PAYSTACK_REF', 3000);
       await new Promise(process.nextTick);
 
-      expect(setsService.createSet).not.toHaveBeenCalled();
+      expect(setsService.makeTeamsIfDue).not.toHaveBeenCalled();
     });
 
     it('does not let a set-allocation failure propagate out of payment confirmation', async () => {
@@ -490,7 +490,7 @@ describe('SessionPaymentService', () => {
       const countDocuments = jest.fn().mockResolvedValueOnce(3).mockResolvedValueOnce(0);
       sessionPaymentRepository.findRaw.mockReturnValue({ countDocuments });
       sessionModel.findOneAndUpdate.mockResolvedValue({ _id: sessionId });
-      setsService.createSet.mockRejectedValue(new Error('Set already created'));
+      setsService.makeTeamsIfDue.mockRejectedValue(new Error('Set already created'));
 
       await expect(
         service.confirmSessionPayment(sessionId, userOne, 'PAYSTACK_REF', 3000),
@@ -513,7 +513,7 @@ describe('SessionPaymentService', () => {
       await service.confirmSessionPayment(sessionId, userOne, 'PAYSTACK_REF', 3000);
 
       expect(sessionModel.findOneAndUpdate).not.toHaveBeenCalled();
-      expect(setsService.createSet).not.toHaveBeenCalled();
+      expect(setsService.makeTeamsIfDue).not.toHaveBeenCalled();
     });
   });
 
@@ -799,7 +799,7 @@ describe('SessionPaymentService', () => {
           expect.objectContaining({ _id: sessionId, paymentStatus: { $ne: 'COMPLETED' } }),
           { $set: { paymentStatus: 'COMPLETED', allPaymentsCompleted: true } },
         );
-        expect(setsService.createSet).toHaveBeenCalledWith(sessionId.toString());
+        expect(setsService.makeTeamsIfDue).toHaveBeenCalledWith(sessionId.toString());
         expect(paystackService.refundTransaction).not.toHaveBeenCalled();
       });
 
@@ -851,7 +851,7 @@ describe('SessionPaymentService', () => {
         expect(walletService.creditWallet).toHaveBeenCalled();
         expect(paystackService.refundTransaction).toHaveBeenCalledWith('POOL_REF', row.amount, 'Session was already fully paid');
         expect(sessionModel.updateOne).toHaveBeenCalledWith({ _id: sessionId }, { $inc: { amountPaid: -1000000 } });
-        expect(setsService.createSet).not.toHaveBeenCalled();
+        expect(setsService.makeTeamsIfDue).not.toHaveBeenCalled();
       });
 
       it('refunds a payment from someone who is no longer in the session', async () => {

@@ -45,6 +45,7 @@ describe('SessionLifecycleService', () => {
       findPaidNotReady: jest.fn().mockResolvedValue([]),
       findDueForLock: jest.fn().mockResolvedValue([]),
       findShortPots: jest.fn().mockResolvedValue([]),
+      findDueForTeams: jest.fn().mockResolvedValue([]),
       findOverdueForCloseOut: jest.fn().mockResolvedValue([]),
       findStaleDrafts: jest.fn().mockResolvedValue([]),
       markEndedManyIfOpen: jest.fn().mockResolvedValue(0),
@@ -54,6 +55,7 @@ describe('SessionLifecycleService', () => {
     sessionsService = {
       cancelAndRefund: jest.fn(),
       onSessionLocked: jest.fn().mockResolvedValue(undefined),
+      makeTeamsIfDue: jest.fn().mockResolvedValue(true),
       clearCurrentSessionPointers: jest.fn().mockResolvedValue(undefined),
     };
     users = {
@@ -332,6 +334,20 @@ describe('SessionLifecycleService', () => {
       const check = outbox.registerRelevanceCheck.mock.calls.find(([type]) => type === NOTIFICATION_TYPE.SESSION_GAP_DEPUTY)?.[1];
       sessions.isPaidNotReady.mockResolvedValue(false);
       await expect(check({ payload: { sessionId: new Types.ObjectId().toString() } })).resolves.toBe(false);
+    });
+  });
+
+  describe('teams at kick-off', () => {
+    it('tries every session that has kicked off with no teams, and counts the ones made', async () => {
+      const [made, waiting] = [new Types.ObjectId(), new Types.ObjectId()];
+      sessions.findDueForTeams.mockResolvedValue([{ _id: made }, { _id: waiting }]);
+      sessionsService.makeTeamsIfDue.mockResolvedValueOnce(true).mockResolvedValueOnce(false); // not enough checked in yet
+
+      await expect(service.makeTeams(now)).resolves.toBe(1);
+
+      expect(sessions.findDueForTeams).toHaveBeenCalledWith(now, 200);
+      expect(sessionsService.makeTeamsIfDue).toHaveBeenCalledWith(made.toString(), now);
+      expect(sessionsService.makeTeamsIfDue).toHaveBeenCalledWith(waiting.toString(), now);
     });
   });
 
