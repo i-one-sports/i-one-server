@@ -277,7 +277,7 @@ function sessionAtRiskTemplate(vars: MailVariables): RenderedTemplate {
 }
 
 function sessionAutoCancelledTemplate(vars: MailVariables): RenderedTemplate {
-  const intro = `Hi ${vars.firstName}, your ${vars.startTimeLabel} game at ${vars.pitchName} was cancelled because it wasn't fully paid by kick-off.`;
+  const intro = `Hi ${vars.firstName}, your ${vars.startTimeLabel} game at ${vars.pitchName} was cancelled ${vars.reasonText}.`;
   const body = `
     <h1 style="margin:0 0 12px; font-size:20px; line-height:1.3; font-weight:700; color:${TEXT_PRIMARY}; text-align:center;">Game cancelled</h1>
     <p style="margin:0 0 20px; color:${TEXT_SECONDARY}; text-align:center;">${intro}</p>

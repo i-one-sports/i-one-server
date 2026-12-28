@@ -15,6 +15,8 @@ export enum SESSION_CANCEL_REASON {
   NOT_READY = 'NOT_READY',
   // Started but never given a date and time, for 24 hours.
   NEVER_CONFIGURED = 'NEVER_CONFIGURED',
+  // Fewer than two teams' worth of players when it locked (20 min before kick-off).
+  NOT_ENOUGH_PLAYERS = 'NOT_ENOUGH_PLAYERS',
 }
 
 // A spot held for a player who is buying a pass to join (MP-5). Counts

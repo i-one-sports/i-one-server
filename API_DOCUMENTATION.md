@@ -1310,17 +1310,49 @@ Update the pitch condition for a location. Owner only.
 
 All session endpoints require authentication, except the guest-readable `GET`s marked below.
 
+### Lock, shares and deputies
+**Joining closes 20 minutes before kick-off** (the session *locks*), for every session, free or paid. Whoever has joined by then plays: the price is split between them and the teams are made from them.
+
+- **Lock time** = `startTime − 20 min`. Session views return `locked` (boolean) and `lockAt` (ISO time, `null` with no `startTime`). A join after it gets `400` with `details.code: "SESSION_LOCKED"`.
+- **Too few for two teams** at lock (fewer than `2 × playersPerTeam`, e.g. 7 at 4-a-side) → the session is cancelled with `cancelReason: "NOT_ENOUGH_PLAYERS"`, anything paid is refunded, and every member gets a push + email (`SESSION_AUTO_CANCELLED`, `payload.reason: "NOT_ENOUGH_PLAYERS"`). This applies to free and monthly-pass sessions too.
+- **Paid pot (POOL) not full at lock**: the pot opens as if it had filled up, and every member gets a push (`SESSION_LOCKED_SHARE`, `payload: { sessionId, share, startTime }`) with their **share** = the price ÷ the players in, rounded up to a whole naira. Example: ₦40,000 pitch, 15 joined → ₦2,667 each. The pot works as before: anyone can pay more or less; the share is a guide, shown as `pool.share`.
+- **Free session not full at lock**: its teams are made straight away (see [Sets](#sets)). Extra players beyond full teams are the **bench**.
+- **Deputies** are the first two players to join after the captain, in join order. They're never stored: if one leaves, the next joiner moves up. Session views return `deputies: [deputy1Id, deputy2Id]` (fewer if the session has fewer players).
+
+**Who can do what**
+
+| Action | Captain | Deputies | Pitch owner | Other members |
+|---|---|---|---|---|
+| Send a broadcast (`POST /sessions/notify`), end (`POST /sessions/end`), pick and change referees | ✓ | ✓ | ✓ | — |
+| Make teams (`POST /sets/create`) | ✓ | ✓ | — | ✓ |
+| Delete, cancel, reschedule | ✓ | — | ✓ | — |
+
+**Covering the gap.** If the pot still isn't full near kick-off (someone didn't pay their share), people are asked to cover what's left, in order. Covering it is an ordinary pot payment (`POST /wallet/session/:sessionId/pay`). Each person is asked once per step, and nobody is asked once the pot fills.
+
+| When (kick-off T) | Who is asked |
+|---|---|
+| T−20 | Everyone: "your share is ₦2,667" (`SESSION_LOCKED_SHARE`) |
+| T−5 | The **captain** (`SESSION_GAP_CAPTAIN`) |
+| T | **Deputy 1** (`SESSION_GAP_DEPUTY`); the captain is reminded |
+| T+5 | **Deputy 2** (`SESSION_GAP_DEPUTY`) |
+| T+7 / T+10 | The existing at-risk warning, then cancel and refund everyone (below) |
+
+All of these are push only, with `payload: { sessionId, startTime }`. The amount short is in the message.
+
+**For the app**: show a countdown to `lockAt` while joining is open, then "Joining closed" when `locked` is true. Show the share from `pool.share`. Show a "Deputy" badge on the members in `deputies`, and the End / Broadcast / Referee buttons to them too.
+
 ### How sessions end on their own
 A job runs every minute so no session is left hanging. **Players are never removed from a session by it**; only the session's state changes.
 
 | When | What happens |
 |---|---|
+| **20 min before kick-off** (the lock) | Too few for two teams → cancelled (`cancelReason: "NOT_ENOUGH_PLAYERS"`) and refunded. Otherwise a paid pot opens and everyone gets their share, or a free session gets its teams. See [Lock, shares and deputies](#lock-shares-and-deputies) |
 | A **paid** session isn't ready **7 min after kick-off** (never filled, or not fully paid) | Every member gets a push + email: "…will be cancelled in 3 minutes because it isn't fully paid. Pay now to keep it." (`SESSION_AT_RISK`) |
 | Still not ready **10 min after kick-off** | Cancelled: `status: "CANCELLED"`, `cancelReason: "NOT_READY"`. Every payment is refunded (same as a manual cancel; a payment landing afterwards is refunded too). Every member gets a push + email (`SESSION_AUTO_CANCELLED`). A payment that completes in the same instant wins: the session isn't cancelled |
 | **30 min after the end time** (`stopTime`) and nobody tapped End | Marked over, exactly as `POST /sessions/end` does (`status: "COMPLETED"`, `finished: true`) |
 | A session **started but never given a date** for **24 hours** | Cancelled: `cancelReason: "NEVER_CONFIGURED"` (no money is ever involved) |
 
-**Free and monthly-pass sessions are never auto-cancelled**, however few players join; they're just closed out after the end time. The session stream sends `cancelled` for automatic cancels too, so open screens update.
+**Free and monthly-pass sessions are only auto-cancelled at the lock**, when there are too few for two teams; otherwise they're just closed out after the end time. The session stream sends `cancelled` for automatic cancels too, so open screens update.
 
 ### Upcoming, live and past sessions (`?when=` and `phase`)
 The session lists (`GET /sessions/all`, `GET /sessions/nearby-sessions`, `GET /sessions/by-location/:locationId`) take an optional `when` query parameter. **Leaving it out means `upcoming`**, so these lists never show sessions that have ended or been cancelled.
@@ -1484,7 +1516,7 @@ Join an existing session as a member.
 ```
 
 **Notes**:
-- **Only before kick-off.** A session can be joined only while it's still open (not completed, cancelled or refunded) and its `startTime` is in the future. This is checked in the same database write as the free spot, so a cancel or the kick-off landing at the same moment can't let a player in.
+- **Only until 20 minutes before kick-off** (the [lock](#lock-shares-and-deputies)). A session can be joined only while it's still open (not completed, cancelled or refunded) and its `startTime` is more than 20 minutes away. This is checked in the same database write as the free spot, so a cancel or the lock landing at the same moment can't let a player in.
 - **Players racing for the last spot are safe.** A player is only added if there's still room, checked in the same database write. If several tap Join at once, exactly enough get in and the rest get `400 Session is full`. Only the join that takes the last spot sets `isFull` and starts what happens next (below), so it runs once.
 - **Monthly pitch** (`requiresPass: true`): the player needs a [monthly pass](#monthly-passes) for this pitch covering the session's `startTime`. The pass used is recorded on the session (`passHolders: [{ userId, passId }]`) and never recomputed. Without one:
   ```json
@@ -1511,6 +1543,7 @@ Join an existing session as a member.
 
 **Error Responses**:
 - `400` `Session is full` — including when another player took the last spot at the same moment, or the remaining spots are held for players buying a pass
+- `400` `details.code: "SESSION_LOCKED"` — joining closed 20 minutes before kick-off
 - `400` `Session has already started` — kick-off has passed
 - `400` `Session is no longer open` — completed, cancelled or refunded
 - `400` `Session has not been configured yet` — no `maxNumber` or `startTime` yet
@@ -1531,7 +1564,7 @@ This is worked out from the sessions themselves, so it's right when a player is 
 ---
 
 ### GET /sessions/:sessionId
-Get a session with its members populated. If the session requires payment, each member includes a `paymentStatus` field for the paid/unpaid badge. Also has `phase` (`upcoming`, `live`, `ended` or `null`; see [Upcoming, live and past sessions](#upcoming-live-and-past-sessions-when-and-phase)).
+Get a session with its members populated. If the session requires payment, each member includes a `paymentStatus` field for the paid/unpaid badge. Also has `phase` (`upcoming`, `live`, `ended` or `null`; see [Upcoming, live and past sessions](#upcoming-live-and-past-sessions-when-and-phase)), and `locked`, `lockAt` and `deputies` (see [Lock, shares and deputies](#lock-shares-and-deputies)). `GET /sessions/all` and `GET /sessions/by-location/:locationId` return the same three fields.
 
 **Auth required**: Optional — signed out gets the guest view (see [Guest access](#guest-access-signed-out)); signed in gets the full response below.
 
@@ -1674,7 +1707,7 @@ End a session. Clears all member `currentSession` references and marks location 
 
 **Auth required**: Yes (JWT cookie)
 
-**Authorization**: Only the session captain or the location owner can end a session.
+**Authorization**: The session captain, their [deputies](#lock-shares-and-deputies) or the location owner.
 
 **Success Response** `200 OK`:
 ```json
@@ -1682,7 +1715,7 @@ End a session. Clears all member `currentSession` references and marks location 
 ```
 
 **Error Responses**:
-- `403` — caller is neither the captain nor the location owner
+- `403` — caller is not the captain, a deputy or the location owner
 
 ---
 
@@ -1691,7 +1724,7 @@ Delete a session entirely.
 
 **Auth required**: Yes (JWT cookie)
 
-**Authorization**: Only the session captain or the location owner can delete a session.
+**Authorization**: Only the session captain or the location owner can delete a session (not the deputies).
 
 **Success Response** `200 OK`:
 ```json
@@ -1709,7 +1742,7 @@ Cancel a session and automatically request Paystack refunds for every member who
 
 **Auth required**: Yes (JWT cookie)
 
-**Authorization**: Only the session captain or the location owner can cancel a session.
+**Authorization**: Only the session captain or the location owner can cancel a session (not the deputies).
 
 **Success Response** `200 OK`:
 ```json
@@ -1743,7 +1776,7 @@ Reschedule a session to a new time.
 
 **Auth required**: Yes (JWT cookie)
 
-**Authorization**: Only the session captain or the location owner can reschedule a session.
+**Authorization**: Only the session captain or the location owner can reschedule a session (not the deputies).
 
 **Path Parameters**:
 - `sessionId` — session ID
@@ -1776,7 +1809,7 @@ Send a free-text push notification to every member of a session (e.g. "pitch clo
 
 **Auth required**: Yes (JWT cookie)
 
-**Authorization**: Only the session captain or the location owner can send a broadcast.
+**Authorization**: The session captain, their [deputies](#lock-shares-and-deputies) or the location owner.
 
 **Path Parameters**:
 - `sessionId` — session ID
@@ -1799,7 +1832,7 @@ Send a free-text push notification to every member of a session (e.g. "pitch clo
 - Rate-limited to one broadcast per session every 5 minutes.
 
 **Error Responses**:
-- `403` — caller is neither the captain nor the location owner
+- `403` — caller is not the captain, a deputy or the location owner
 - `404` — session not found
 - `429` — a broadcast was already sent for this session recently
 
@@ -1808,7 +1841,7 @@ Send a free-text push notification to every member of a session (e.g. "pitch clo
 ## Sets
 
 Sets (teams) are normally created **automatically**:
-- **free session** (`paymentRequired: false`): the moment the session fills (the join that takes the last spot);
+- **free session** (`paymentRequired: false`): the moment the session fills (the join that takes the last spot), or at the [lock](#lock-shares-and-deputies) 20 minutes before kick-off if it never filled;
 - **paid session**: the moment every member's payment is confirmed (pool: the pot is full);
 - **monthly-pitch session** (`requiresPass: true`, no bill): the moment it fills, like a free session.
 
@@ -1820,7 +1853,9 @@ Either way the server allocates players into balanced teams on its own (fire-and
 3. If it hasn't arrived after **~5 seconds**, call `GET /sets/:sessionId` once (the event may have been missed during a reconnect). Still empty → show a "Taking longer than expected" state with a **manual retry** button that calls `POST /sets/create/:sessionId` — this is the same endpoint auto-allocation uses internally, so retrying is safe and won't create duplicates (see error responses below).
 
 ### POST /sets/create/:sessionId
-Create team sets for a session. The number of sets equals the session's `setNumber`, teams are auto-balanced from the session's members, team names are auto-assigned. Normally triggered automatically (see above) — call this directly only as the manual retry fallback.
+Create team sets for a session. Team names are auto-assigned and players are dealt into teams in join order.
+- **Full session**: `setNumber` teams, everyone in a team.
+- **Locked, not full** (20 minutes before kick-off): as many full teams as there are players for — players ÷ `playersPerTeam`, rounded down, at most `setNumber`, at least 2. The rest are the **bench** (subs). Example: 15 players at 4-a-side → 3 teams of 4 and 3 on the bench. Normally triggered automatically (see above) — call this directly only as the manual retry fallback.
 
 **Auth required**: Yes (JWT cookie, caller must be a member of the session)
 
@@ -1831,14 +1866,17 @@ Create team sets for a session. The number of sets equals the session's `setNumb
 ```json
 {
   "message": "Sets created successfully",
-  "sets": [ { "_id": "507f...", "session": "507f...", "name": "Team 1", "players": [...] }, ... ]
+  "sets": [ { "_id": "507f...", "session": "507f...", "name": "Team 1", "players": [...] }, ... ],
+  "bench": ["507f...", "507f..."]
 }
 ```
+- `bench` — ids of members not in a team (empty for a full session). Returned only by this call; `GET /sets/:sessionId` returns the teams, and the bench is every member not in one.
 
 **Error Responses**:
 - `403` — caller is not a member of this session
 - `402` — the session requires payment and isn't fully paid yet. Teams are made once it is (the pot is full, or every member has paid), the same as the automatic path
-- `400` — sets already exist for this session (safe to ignore if retrying after a slow auto-allocation — just call `GET /sets/:sessionId` instead), session has no `setNumber` configured, or session is not yet full
+- `400` — sets already exist for this session (safe to ignore if retrying after a slow auto-allocation — just call `GET /sets/:sessionId` instead), session has no `setNumber` configured, or session is not yet full and not yet locked
+- `400` `details.code: "NOT_ENOUGH_PLAYERS"` — locked with too few players for two teams
 - `404` — session not found
 
 ---
@@ -2230,7 +2268,7 @@ Get current SSE connection statistics.
 ### PUT /matches/:matchId/referee
 Assign a referee to a match before kick-off, or hand off to someone else mid-match. The new referee takes over recording straight away; the old one loses it.
 
-**Auth required**: Yes (JWT cookie). Any **session captain**, the **pitch owner**, or the **current referee** handing over.
+**Auth required**: Yes (JWT cookie). Any **session captain** (including the session captain's two [deputies](#lock-shares-and-deputies)), the **pitch owner**, or the **current referee** handing over.
 
 **Request Body**:
 ```json
@@ -2313,7 +2351,7 @@ Two ways to referee:
 ### POST /referees/:sessionId/invite
 Invite an i-One user to referee this session on their own phone. Sends them a `REFEREE_INVITE` push with `payload: { sessionId, refereeId }`. Someone who declined can be invited again.
 
-**Auth required**: Yes (JWT cookie, session captain)
+**Auth required**: Yes (JWT cookie, session captain or a [deputy](#lock-shares-and-deputies))
 
 **Request Body**:
 ```json
@@ -2346,7 +2384,7 @@ Answer a referee invite. The "you're at the pitch" check on the invite screen is
 ### POST /referees/:sessionId/device
 Start Referee mode on the captain's phone: add the referee by name and phone number. Accepted straight away, with `deviceOwner` set to the caller. Adding the same person again updates their entry instead of creating a second one.
 
-**Auth required**: Yes (JWT cookie, session captain)
+**Auth required**: Yes (JWT cookie, session captain or a [deputy](#lock-shares-and-deputies))
 
 **Request Body**:
 ```json
@@ -3783,6 +3821,7 @@ For a **POOL** session, the counts are of contribution rows, `allCompleted` mean
     "remaining": 800000,
     "available": 600000,
     "fairShare": 100000,
+    "share": 200000,
     "minContribution": 50000,
     "fullyFunded": false,
     "contributors": [
@@ -3800,6 +3839,7 @@ Pool fields (all **kobo**, base amounts before commission):
 - `remaining` — `target − paid`
 - `available` — `remaining − reserved`, the most anyone can start paying right now
 - `fairShare` — suggestion only: `remaining` split across members who haven't contributed yet
+- `share` — each player's share once the session locks: `target` ÷ members, rounded up to a whole naira (₦40,000 ÷ 15 = ₦2,667). A guide, like `fairShare`
 - `minContribution` — smallest allowed contribution, unless it exactly clears what's left
 - `fullyFunded` — pot is covered
 
@@ -5087,7 +5127,7 @@ interface Session {
   allPaymentsCompleted: boolean; // mirrors paymentStatus === 'COMPLETED'
   status: 'OPEN' | 'CANCELLED' | 'COMPLETED' | 'REFUNDED'; // lifecycle status, layered on top of finished/paymentStatus/isFull above — see POST /sessions/cancel. Absent on sessions created before this field existed until the backfill migration runs.
   allRefunded: boolean;        // true once every paid member's refund has been confirmed by Paystack
-  cancelReason?: 'NOT_READY' | 'NEVER_CONFIGURED'; // set when the session was cancelled automatically (see "How sessions end on their own"); unset for a manual cancel
+  cancelReason?: 'NOT_READY' | 'NEVER_CONFIGURED' | 'NOT_ENOUGH_PLAYERS'; // set when the session was cancelled automatically (see "How sessions end on their own"); unset for a manual cancel
   createdAt: string;
   updatedAt: string;
 }

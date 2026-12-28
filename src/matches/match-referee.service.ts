@@ -232,7 +232,7 @@ export class MatchRefereeService {
     return login?.toString() === userId;
   }
 
-  // Any session captain, the location owner, or the referee handing over.
+  // Any session captain (or their deputies), the location owner, or the referee handing over.
   private async assertCanManageReferee(match: any, userId: string): Promise<void> {
     const session = await this.sessionRepository.findOne({ _id: match.session });
     if (!session) throw new CustomHttpException('Session not found', HttpStatus.NOT_FOUND);

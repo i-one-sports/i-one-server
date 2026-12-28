@@ -92,6 +92,7 @@ describe('SetsService', () => {
       await expect(service.createSetForMember(sessionId, memberId)).resolves.toEqual({
         message: 'Sets created successfully',
         sets: createdSets,
+        bench: [],
       });
     });
 
@@ -116,7 +117,7 @@ describe('SetsService', () => {
       const result = await service.createSetForMember(sessionId, memberId);
 
       expect(setRepository.insertMany).toHaveBeenCalled();
-      expect(result).toEqual({ message: 'Sets created successfully', sets: createdSets });
+      expect(result).toEqual({ message: 'Sets created successfully', sets: createdSets, bench: [] });
     });
   });
 });

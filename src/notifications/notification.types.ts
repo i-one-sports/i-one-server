@@ -25,6 +25,12 @@ export enum NOTIFICATION_TYPE {
   SESSION_AT_RISK = 'SESSION_AT_RISK',
   // A paid session was cancelled automatically (not ready 10 min after kick-off).
   SESSION_AUTO_CANCELLED = 'SESSION_AUTO_CANCELLED',
+  // Joining closed 20 min before kick-off: here's your share of the pot.
+  SESSION_LOCKED_SHARE = 'SESSION_LOCKED_SHARE',
+  // The pot isn't full near kick-off: the captain, then deputy 1, then
+  // deputy 2 are asked to cover what's left.
+  SESSION_GAP_CAPTAIN = 'SESSION_GAP_CAPTAIN',
+  SESSION_GAP_DEPUTY = 'SESSION_GAP_DEPUTY',
   // Confirmation that the user's account was deleted (Apple 5.1.1(v)).
   ACCOUNT_DELETED = 'ACCOUNT_DELETED',
   // A tournament organiser asked to use the owner's pitch.

@@ -39,6 +39,12 @@ export type LifecycleSession = Pick<Session, 'members' | 'startTime' | 'paymentM
   location: Types.ObjectId;
 };
 
+// A session reaching its lock time (20 min before kick-off).
+export type LockSession = LifecycleSession & Pick<Session, 'playersPerTeam' | 'paymentRequired' | 'paymentTarget'>;
+
+// A pot session at kick-off whose pot isn't full: who to ask, and how much.
+export type ShortPotSession = LifecycleSession & Pick<Session, 'captain' | 'paymentTarget' | 'amountPaid'>;
+
 @Injectable()
 export class SessionRepository extends AbstractRepository<Session> {
   protected readonly logger = new Logger(SessionRepository.name);
@@ -124,6 +130,48 @@ export class SessionRepository extends AbstractRepository<Session> {
       .sort({ startTime: 1 })
       .limit(limit)
       .lean<LifecycleSession[]>();
+  }
+
+  // Sessions locking now (kick-off in `(now, lockUpTo]`) that haven't been
+  // dealt with: a paid one whose pot never opened, or a free one with no
+  // teams. A full session already has its pot open / its teams, so it's
+  // left out. Being handled moves a session out of this list, so repeated
+  // ticks don't act twice.
+  async findDueForLock(now: Date, lockUpTo: Date, limit: number): Promise<LockSession[]> {
+    return this.model.aggregate<LockSession>([
+      {
+        $match: {
+          ...STILL_OPEN,
+          finished: { $ne: true },
+          inProgress: { $ne: true },
+          startTime: { $gt: now, $lte: lockUpTo },
+          $or: [{ paymentRequired: true, paymentStatus: 'NOT_INITIATED' }, { paymentRequired: { $ne: true } }],
+        },
+      },
+      { $sort: { startTime: 1 } },
+      { $lookup: { from: 'sets', localField: '_id', foreignField: 'session', as: 'teams', pipeline: [{ $limit: 1 }, { $project: { _id: 1 } }] } },
+      { $match: { $or: [{ paymentRequired: true }, { teams: { $size: 0 } }] } },
+      { $limit: limit },
+      { $project: { location: 1, members: 1, startTime: 1, paymentMode: 1, playersPerTeam: 1, paymentRequired: 1, paymentTarget: 1 } },
+    ]);
+  }
+
+  // Pot sessions open but not full, kicking off in `(after, upTo]`.
+  async findShortPots(after: Date, upTo: Date, limit: number): Promise<ShortPotSession[]> {
+    return this.model
+      .find({
+        ...STILL_OPEN,
+        paymentRequired: true,
+        paymentMode: SESSION_PAYMENT_MODE.POOL,
+        paymentStatus: 'PENDING',
+        finished: { $ne: true },
+        inProgress: { $ne: true },
+        startTime: { $gt: after, $lte: upTo },
+      })
+      .select('_id location members startTime paymentMode captain paymentTarget amountPaid')
+      .sort({ startTime: 1 })
+      .limit(limit)
+      .lean<ShortPotSession[]>();
   }
 
   // Ended at or before `cutoff` but never closed (nobody tapped End). Paid

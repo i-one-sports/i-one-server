@@ -38,6 +38,26 @@ export function sessionWhenFilter(when: SESSION_WHEN, now: Date): FilterQuery<Se
   }
 }
 
+// Joining closes this long before kick-off: the session is "locked", the
+// pot's price is split between whoever joined, and teams are made from them.
+export const LOCK_BEFORE_KICKOFF_MS = 20 * 60 * 1000;
+
+export function lockTime(startTime: Date | string): Date {
+  return new Date(new Date(startTime).getTime() - LOCK_BEFORE_KICKOFF_MS);
+}
+
+// Locked: kick-off is 20 minutes away or less (or past). Drafts aren't.
+// Each player's share of the pot once it locks: the price split between
+// everyone in, rounded up to a whole naira so the pot is always covered.
+// ₦40,000 ÷ 15 = ₦2,667 (kobo in, kobo out).
+export function lockShare(targetKobo: number, players: number): number {
+  return Math.ceil(targetKobo / Math.max(players, 1) / 100) * 100;
+}
+
+export function isLocked(session: { startTime?: Date | string | null }, now: Date): boolean {
+  return !!session.startTime && now >= lockTime(session.startTime);
+}
+
 export type PhaseFields = {
   status?: SESSION_STATUS | string | null;
   finished?: boolean | null;
