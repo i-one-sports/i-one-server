@@ -1313,6 +1313,7 @@ All session endpoints require authentication, except the guest-readable `GET`s m
 ### Lock, shares and deputies
 **Joining closes 20 minutes before kick-off** (the session *locks*), for every session, free or paid. Whoever has joined by then plays: the price is split between them and the teams are made from them.
 
+- **A session can't be booked or moved to start less than 20 minutes from now** (`400 START_TOO_SOON`), since nobody could join it.
 - **Lock time** = `startTime − 20 min`. Session views return `locked` (boolean) and `lockAt` (ISO time, `null` with no `startTime`). A join after it gets `400` with `details.code: "SESSION_LOCKED"`.
 - **Too few for two teams** at lock (fewer than `2 × playersPerTeam`, e.g. 7 at 4-a-side) → the session is cancelled with `cancelReason: "NOT_ENOUGH_PLAYERS"`, anything paid is refunded, and every member gets a push + email (`SESSION_AUTO_CANCELLED`, `payload.reason: "NOT_ENOUGH_PLAYERS"`). This applies to free and monthly-pass sessions too.
 - **Paid pot (POOL) not full at lock**: the pot opens as if it had filled up, and every member gets a push (`SESSION_LOCKED_SHARE`, `payload: { sessionId, share, startTime }`) with their **share** = the price ÷ the players in, rounded up to a whole naira. Example: ₦40,000 pitch, 15 joined → ₦2,667 each. The pot works as before: anyone can pay more or less; the share is a guide, shown as `pool.share`.
@@ -1488,6 +1489,7 @@ Configure a session that was started. Only the session captain can call this.
 - `maxNumber` is computed as `setNumber × playersPerTeam`
 - Returns `409` if the time slot overlaps another session at the same pitch. Sessions at other pitches, and cancelled or refunded sessions, don't block the slot. Back-to-back sessions (one ends at 11:00, the next starts at 11:00) are fine. The check and the save happen as one atomic step per pitch, so if two captains book the same slot at the same moment, exactly one succeeds and the other gets this `409`.
 - Also `409` ("This pitch is booked for a tournament (…) at that time") if a tournament holds the pitch then — from the organiser's submit until the tournament ends, approved or still waiting for the owner. A draft or cancelled tournament doesn't block. Same atomic step, so a session and a tournament booking the same slot at once can't both win.
+- Returns `400` with `details.code: "START_TOO_SOON"` if `startTime` is less than 20 minutes from now (or in the past). Joining closes 20 minutes before kick-off (the [lock](#lock-shares-and-deputies)), so a sooner game could never be joined.
 - Returns `400` if the session doesn't fit inside the location's `openingHour`–`closingHour` window (Lagos time). Sessions can cross midnight when the pitch is open overnight or 24 hours.
 - `paymentRequired`, `paymentMode`, `paymentTarget` and `paymentAmount` are automatically derived from the location's `tier` and `pricingOption` — no need to pass them manually
 - For `hourly` pricing, `timeDuration` must be in full-hour blocks only (`60`, `120`, `180`, ...)
@@ -1800,6 +1802,7 @@ The pitch owner is told: a `SESSION_RESCHEDULED` push / in-app notification, and
 - `403` — caller is neither the captain nor the location owner
 - `409` — overlaps with another session, or a tournament holding the pitch, at the same pitch (same rules as configuring a session: other pitches and cancelled/refunded sessions don't count, and the session's own current slot doesn't block it). Concurrent reschedules into the same slot are atomic: one wins, the rest get `409`.
 - `409` — payment has already started for this session and the new duration would change the price (or would switch an older per-player session to pooled). Payment terms are frozen once payment opens: reschedule to the same duration, or cancel and create a new session. Rescheduling to the same duration keeps all payment state untouched.
+- `400` `details.code: "START_TOO_SOON"` — the new `startTime` is less than 20 minutes from now (or in the past)
 - `400` — new time doesn't fit inside the location's operating hours (Lagos time; crossing midnight is fine for overnight or 24-hour pitches)
 
 ---
