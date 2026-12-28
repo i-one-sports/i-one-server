@@ -35,6 +35,7 @@ import { toGuestMatch, toGuestStreamEvent } from 'src/guest/guest-views';
 import { EndMatchDto, RecordGoalScorerDto, ScoreChangeDto } from './dto/match.dto';
 import { AssignRefereeDto } from 'src/referees/dto/referees.dto';
 import { MatchRefereeService } from './match-referee.service';
+import { CanViewSessionPaymentsGuard } from 'src/billing/guards/can-view-session-payments.guard';
 
 @Controller('matches')
 @UseGuards(JwtAuthGuard)
@@ -49,7 +50,10 @@ export class MatchesController {
     this.logger.log('MatchesController initialized');
   }
 
+  // Only people in the session (members, the pitch owner, super-admin) can
+  // start its games; anyone else gets 403 (404 if the session doesn't exist).
   @Post('matchup/:sessionId')
+  @UseGuards(CanViewSessionPaymentsGuard)
   async matchUp(@Param('sessionId') sessionId: string) {
     return this.matchesService.matchUp(sessionId);
   }

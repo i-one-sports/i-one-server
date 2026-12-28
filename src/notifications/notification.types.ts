@@ -31,6 +31,9 @@ export enum NOTIFICATION_TYPE {
   TOURNAMENT_BOOKING_REQUEST = 'TOURNAMENT_BOOKING_REQUEST',
   // An owner approved or declined the organiser's pitch request.
   TOURNAMENT_BOOKING_DECIDED = 'TOURNAMENT_BOOKING_DECIDED',
+  // To a pitch owner: the organiser accepted or turned down their suggested
+  // hours, or withdrew the request.
+  TOURNAMENT_BOOKING_UPDATE = 'TOURNAMENT_BOOKING_UPDATE',
   // All pitches approved — the tournament is open for entries.
   TOURNAMENT_OPEN = 'TOURNAMENT_OPEN',
   // The organiser cancelled; owners' held slots are released.
@@ -38,6 +41,20 @@ export enum NOTIFICATION_TYPE {
   // Team entries and money: team ready / removed and refunded, entries
   // closed, money released to the organiser, cancelled with refunds (players).
   TOURNAMENT_ENTRY_UPDATE = 'TOURNAMENT_ENTRY_UPDATE',
+  // A player asks their captain to enter the team (to the captain), and the
+  // captain says "not this time" (to the players who asked).
+  TOURNAMENT_ENTRY_REQUEST = 'TOURNAMENT_ENTRY_REQUEST',
+  TOURNAMENT_ENTRY_REQUEST_DECLINED = 'TOURNAMENT_ENTRY_REQUEST_DECLINED',
+  // Team sheets: reminders to the captain; a sheet is in / changed / final;
+  // "you're starting / on the bench"; auto-filled at the deadline.
+  TOURNAMENT_LINEUP_REMINDER = 'TOURNAMENT_LINEUP_REMINDER',
+  TOURNAMENT_LINEUP = 'TOURNAMENT_LINEUP',
+  // The schedule is out: a player's first match (team, opponent, time, pitch).
+  TOURNAMENT_SCHEDULE = 'TOURNAMENT_SCHEDULE',
+  // Award voting opened / closes in 4 hours / results are in (players + referees).
+  TOURNAMENT_AWARDS_OPEN = 'TOURNAMENT_AWARDS_OPEN',
+  TOURNAMENT_AWARDS_REMINDER = 'TOURNAMENT_AWARDS_REMINDER',
+  TOURNAMENT_AWARDS_RESULT = 'TOURNAMENT_AWARDS_RESULT',
   // future types added here as new notifications are built
 }
 

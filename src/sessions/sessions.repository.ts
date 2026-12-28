@@ -58,6 +58,7 @@ export class SessionRepository extends AbstractRepository<Session> {
         requiresPass: true,
         status: SESSION_STATUS.OPEN,
         finished: { $ne: true },
+        startTime: { $gt: now }, // no joining after kick-off, so no holding a spot either
         isFull: { $ne: true },
         members: { $ne: userId },
         $expr: roomForExpr(userId, now),
@@ -244,20 +245,18 @@ export class SessionRepository extends AbstractRepository<Session> {
       .exec();
   }
 
-  // findSlotClash for many pitches and many time windows in one query (a
-  // tournament books every pitch for every day). Returns one clash, if any.
+  // findSlotClash for many (pitch, time window) pairs in one query (a
+  // tournament asks each pitch for its own days). Returns one clash, if any.
   async findAnyClash(
-    locationIds: Types.ObjectId[],
-    windows: Array<{ start: Date; stop: Date }>,
+    holds: Array<{ location: Types.ObjectId; start: Date; stop: Date }>,
     tx: ClientSession,
   ): Promise<{ location: Types.ObjectId; startTime: Date; stopTime: Date } | null> {
-    if (!locationIds.length || !windows.length) return null;
+    if (!holds.length) return null;
     return this.model
       .findOne(
         {
-          location: { $in: locationIds },
           status: { $nin: [SESSION_STATUS.CANCELLED, SESSION_STATUS.REFUNDED] },
-          $or: windows.map((w) => ({ startTime: { $lt: w.stop }, stopTime: { $gt: w.start } })),
+          $or: holds.map((h) => ({ location: h.location, startTime: { $lt: h.stop }, stopTime: { $gt: h.start } })),
         },
         { location: 1, startTime: 1, stopTime: 1 },
         { session: tx },

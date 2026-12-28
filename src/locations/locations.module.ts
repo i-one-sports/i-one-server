@@ -1,3 +1,4 @@
+import { PitchAvailabilityModule } from 'src/locations/availability/pitch-availability.module';
 import { Location, LocationSchema, User, UserSchema } from '@app/common';
 import { Session, SessionSchema } from '@app/common/schemas/session.schema';
 import { Match, MatchSchema } from '@app/common/schemas/match.schema';
@@ -14,6 +15,7 @@ import { BillingModule } from 'src/billing/billing.module';
 
 @Module({
   imports: [
+    PitchAvailabilityModule,
     MongooseModule.forFeature([
       { name: Location.name, schema: LocationSchema },
       { name: User.name, schema: UserSchema },

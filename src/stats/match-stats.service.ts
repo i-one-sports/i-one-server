@@ -6,6 +6,7 @@ import { PlayerMatchStatRepository } from './player-match-stat.repository';
 import { MatchRepository } from 'src/matches/matches.repository';
 import { SetRepository } from 'src/sets/sets.repository';
 import { UserRepository } from 'src/users/users.repository';
+import { TournamentPlayerStatRepository } from './tournament-player-stat.repository';
 
 // Keepers and defenders earn a clean sheet when their side concedes nothing.
 const CLEAN_SHEET_POSITIONS = new Set<PLAYER_POSITION | undefined>([PLAYER_POSITION.GOALKEEPER, PLAYER_POSITION.DEFENDER]);
@@ -31,6 +32,7 @@ export class MatchStatsService {
     private readonly matchRepository: MatchRepository,
     private readonly setRepository: SetRepository,
     private readonly userRepository: UserRepository,
+    private readonly tournamentStats: TournamentPlayerStatRepository,
   ) {}
 
   // Safe to call any number of times, from any server: rows are inserted
@@ -139,19 +141,24 @@ export class MatchStatsService {
   }
 
   // Totals for a profile, summed from non-void rows.
+  // Sessions and tournaments together (the same fields as before), and the
+  // tournament part on its own.
   async totals(userId: string, season?: number) {
-    const row = await this.statRepository.totalsFor(new Types.ObjectId(userId), season);
+    const user = new Types.ObjectId(userId);
+    const [row, t] = await Promise.all([this.statRepository.totalsFor(user, season), this.tournamentStats.totalsFor(user, season)]);
 
     return {
       userId,
       season: season ?? null,
-      totalMatches: row?.totalMatches ?? 0,
-      goals: row?.goals ?? 0,
-      assists: row?.assists ?? 0,
-      wins: row?.wins ?? 0,
-      draws: row?.draws ?? 0,
-      losses: row?.losses ?? 0,
-      cleanSheets: row?.cleanSheets ?? 0,
+      totalMatches: (row?.totalMatches ?? 0) + t.totalMatches,
+      goals: (row?.goals ?? 0) + t.goals,
+      assists: (row?.assists ?? 0) + t.assists,
+      wins: (row?.wins ?? 0) + t.wins,
+      draws: (row?.draws ?? 0) + t.draws,
+      losses: (row?.losses ?? 0) + t.losses,
+      cleanSheets: (row?.cleanSheets ?? 0) + t.cleanSheets,
+      tournaments: t,
     };
   }
+
 }

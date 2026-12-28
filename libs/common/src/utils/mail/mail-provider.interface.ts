@@ -23,6 +23,8 @@ export interface MailBatch {
 export interface MailBatchResult {
   sent: number;
   failed: number;
+  // The addresses that weren't sent (to retry exactly those).
+  failedRecipients: string[];
 }
 
 export interface MailProvider {

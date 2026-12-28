@@ -63,26 +63,29 @@ export class BrevoProvider implements MailProvider {
     const from = this.configService.get<string>('MAIL_FROM');
     if (!from || !this.configService.get<string>('MAIL_HOST')) {
       this.logger.warn('Brevo (SMTP) is not configured. Batch email was not sent.');
-      return { sent: 0, failed: batch.recipients.length };
+      return { sent: 0, failed: batch.recipients.length, failedRecipients: batch.recipients.map((r) => r.to) };
     }
     let sent = 0;
     let failed = 0;
+    const failedRecipients: string[] = [];
     for (let i = 0; i < batch.recipients.length; i += SMTP_BATCH_CONCURRENCY) {
+      const chunk = batch.recipients.slice(i, i + SMTP_BATCH_CONCURRENCY);
       const results = await Promise.allSettled(
-        batch.recipients.slice(i, i + SMTP_BATCH_CONCURRENCY).map(({ to, variables }) => {
+        chunk.map(({ to, variables }) => {
           const rendered = renderTemplate(batch.template, variables, escapeVariables(variables));
           if (!rendered) return Promise.reject(new Error(`No local template "${batch.template}"`));
           return this.transporter.sendMail({ from, to, subject: rendered.subject, text: rendered.text, html: rendered.html });
         }),
       );
-      for (const result of results) {
+      for (const [j, result] of results.entries()) {
         if (result.status === 'fulfilled') sent++;
         else {
           failed++;
+          failedRecipients.push(chunk[j].to);
           this.logger.error(`Batch "${batch.template}" email failed: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`);
         }
       }
     }
-    return { sent, failed };
+    return { sent, failed, failedRecipients };
   }
 }

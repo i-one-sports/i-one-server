@@ -11,6 +11,10 @@ describe('cityFromAddress', () => {
     ['Bodija, Ibadan', PITCH_CITY.IBADAN],
     ['Ugbowo, Benin City, Edo State', PITCH_CITY.BENIN_CITY],
     ['Sabon Gari, Kano', PITCH_CITY.KANO],
+    ['No 11, Trinity Estate, Awoyaya', PITCH_CITY.LAGOS],
+    ['7 Chris Okafor street okota', PITCH_CITY.LAGOS],
+    ['Arcadia groove estate eti osa', PITCH_CITY.LAGOS],
+    ['Eti-Osa LGA', PITCH_CITY.LAGOS],
   ])('%s → %s', (address, city) => {
     expect(cityFromAddress(address)).toBe(city);
   });

@@ -1,12 +1,13 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { AbstractRepository, Team, TeamRefunds, TournamentTeamStatus } from '@app/common';
+import { AbstractRepository, CLUB_MAX_PLAYERS, Team, TeamRefunds, TournamentTeamStatus } from '@app/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { ClientSession, Model, Types } from 'mongoose';
 
 const ACTIVE = { active: true };
 
 // Every rule that must hold under races is part of the write itself:
-// pool never over target, squad never over max, one active team per player
+// pool never over target, squad never over a team's 30 players (or under the
+// given minimum once entries have closed), one active team per player
 // (unique index), a team moves to READY / back to FORMING exactly once.
 @Injectable()
 export class TeamRepository extends AbstractRepository<Team> {
@@ -29,30 +30,47 @@ export class TeamRepository extends AbstractRepository<Team> {
     return this.model.find({ tournamentId, ...ACTIVE }).sort({ createdAt: 1 }).session(session ?? null).lean<Team[]>().exec();
   }
 
+  // In its squad, or its captain (a captain handed the club's captaincy
+  // before they were in the squad still runs the team).
   findActiveForPlayer(tournamentId: Types.ObjectId, userId: Types.ObjectId): Promise<Team | null> {
-    return this.model.findOne({ tournamentId, players: userId, ...ACTIVE }).lean<Team>().exec();
+    return this.model
+      .findOne({ tournamentId, ...ACTIVE, $or: [{ players: userId }, { captain: userId }] })
+      .lean<Team>()
+      .exec();
   }
 
   findByCode(code: string): Promise<Team | null> {
     return this.model.findOne({ code }).lean<Team>().exec();
   }
 
-  // Joins if the team is still forming or ready, has room, and the player
-  // isn't in another active team of this tournament (unique index → 11000).
-  addPlayer(teamId: Types.ObjectId, userId: Types.ObjectId): Promise<Team | null> {
+  // Joins if the team is still in, has room (squads have no fixed size: at
+  // most a team's 30 players), and the player isn't in another active team of
+  // this tournament (unique index → 11000).
+  addPlayer(teamId: Types.ObjectId, userId: Types.ObjectId, session?: ClientSession): Promise<Team | null> {
     return this.model
       .findOneAndUpdate(
-        { _id: teamId, ...ACTIVE, players: { $ne: userId }, $expr: { $lt: [{ $size: '$players' }, '$maxPlayers'] } },
+        { _id: teamId, ...ACTIVE, players: { $ne: userId }, $expr: { $lt: [{ $size: '$players' }, CLUB_MAX_PLAYERS] } },
         { $push: { players: userId } },
-        { new: true },
+        { new: true, session },
       )
       .lean<Team>()
       .exec();
   }
 
-  removePlayer(teamId: Types.ObjectId, userId: Types.ObjectId): Promise<Team | null> {
+  // `keepAtLeast`: refuse if the squad would drop below it (after entries close).
+  removePlayer(teamId: Types.ObjectId, userId: Types.ObjectId, keepAtLeast?: number): Promise<Team | null> {
     return this.model
-      .findOneAndUpdate({ _id: teamId, ...ACTIVE, captain: { $ne: userId }, players: userId }, { $pull: { players: userId } }, { new: true })
+      .findOneAndUpdate(
+        {
+          _id: teamId,
+          ...ACTIVE,
+          captain: { $ne: userId },
+          players: userId,
+          ...(keepAtLeast !== undefined && { $expr: { $gt: [{ $size: '$players' }, keepAtLeast] } }),
+        },
+        { $pull: { players: userId } },
+        { new: true },
+      )
       .lean<Team>()
       .exec();
   }

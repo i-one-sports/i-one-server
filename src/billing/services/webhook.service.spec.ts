@@ -12,6 +12,7 @@ describe('WebhookService', () => {
   let verifyWebhook: jest.SpyInstance;
   let orchestrator: { confirm: jest.Mock };
   let sessionPaymentService: { confirmSessionPayment: jest.Mock };
+  let withdrawals: { markSent: jest.Mock; returnToWallet: jest.Mock };
   let webhookEventRepository: { create: jest.Mock; findRaw: jest.Mock };
   let rawFindOneAndUpdate: jest.Mock;
   let rawUpdateOne: jest.Mock;
@@ -36,6 +37,7 @@ describe('WebhookService', () => {
     verifyWebhook = jest.spyOn(provider, 'verifyWebhook').mockReturnValue(true);
     orchestrator = { confirm: jest.fn().mockResolvedValue({ handled: false }) };
     sessionPaymentService = { confirmSessionPayment: jest.fn().mockResolvedValue({ status: 'PAID' }) };
+    withdrawals = { markSent: jest.fn().mockResolvedValue(undefined), returnToWallet: jest.fn().mockResolvedValue(true) };
     rawFindOneAndUpdate = jest.fn();
     rawUpdateOne = jest.fn().mockResolvedValue({});
     webhookEventRepository = {
@@ -52,7 +54,21 @@ describe('WebhookService', () => {
       {} as never,
       {} as never,
       { confirmPass: jest.fn(), handleRefundWebhookEvent: jest.fn() } as never,
+      withdrawals as never,
     );
+  });
+
+  it('transfer events settle the withdrawal: success → sent; failed / reversed → money back; a reversal is its own event', async () => {
+    const transfer = (event: string) => ({ event, data: { reference: 'WITHDRAWAL_1', amount: 5_000_000, status: event.split('.')[1] } });
+    await service.handleWebhook('paystack', headers, transfer('transfer.success'), 'raw');
+    expect(withdrawals.markSent).toHaveBeenCalledWith('WITHDRAWAL_1');
+    await service.handleWebhook('paystack', headers, transfer('transfer.reversed'), 'raw');
+    expect(withdrawals.returnToWallet).toHaveBeenCalledWith('WITHDRAWAL_1', 'REVERSED', expect.any(String));
+    // Stored under different ids: the reversal isn't taken for a repeat of the success.
+    const ids = webhookEventRepository.create.mock.calls.map(([doc]: [{ eventId: string }]) => doc.eventId);
+    expect(ids).toEqual(['WITHDRAWAL_1', 'transfer.reversed_WITHDRAWAL_1']);
+    await service.handleWebhook('paystack', headers, transfer('transfer.failed'), 'raw');
+    expect(withdrawals.returnToWallet).toHaveBeenLastCalledWith('WITHDRAWAL_1', 'FAILED', expect.any(String));
   });
 
   it('stores the event sanitised, processes it, and records what it did', async () => {

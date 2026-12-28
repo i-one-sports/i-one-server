@@ -7,6 +7,7 @@ export const CITY_ALIASES: Record<PITCH_CITY, string[]> = {
   [PITCH_CITY.LAGOS]: [
     'lagos', 'lekki', 'ikeja', 'ikoyi', 'victoria island', 'ajah', 'yaba', 'surulere', 'sangotedo', 'lakowe',
     'ikorodu', 'festac', 'gbagada', 'maryland', 'magodo', 'ogba', 'oshodi', 'apapa', 'ikota', 'chevron',
+    'awoyaya', 'okota', 'eti osa', 'eti-osa',
   ],
   [PITCH_CITY.ABUJA]: ['abuja', 'fct', 'wuse', 'garki', 'maitama', 'asokoro', 'gwarinpa', 'jabi', 'utako', 'kubwa', 'lugbe'],
   [PITCH_CITY.PORT_HARCOURT]: ['port harcourt', 'portharcourt', 'rivers state', 'gra phase', 'rumuokoro', 'trans amadi'],

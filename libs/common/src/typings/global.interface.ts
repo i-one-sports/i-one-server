@@ -94,6 +94,18 @@ export enum TournamentPitchStatus {
   DECLINED = 'DECLINED',
 }
 
+// One day of a pitch booking. SUGGESTED: the owner offered other hours and
+// the organiser hasn't answered yet.
+export enum TournamentPitchDayStatus {
+  PENDING = 'PENDING',
+  APPROVED = 'APPROVED',
+  DECLINED = 'DECLINED',
+  SUGGESTED = 'SUGGESTED',
+  // Was APPROVED; every match on it moved to another day (postpone), so the
+  // pitch is free for sessions again.
+  RELEASED = 'RELEASED',
+}
+
 export interface MatchScoreUpdateEvent {
   type?: 'score';
   matchId: string | Types.ObjectId;
@@ -178,7 +190,10 @@ export type TournamentEventType =
   | 'standings.updated'
   | 'bracket.updated'
   | 'schedule.shifted'
-  | 'awards.updated';
+  | 'schedule.postponed'
+  | 'awards.updated'
+  | 'lineup.updated'
+  | 'lineups.locked';
 
 // Broadcast over Redis pub/sub → SSE on the tournament channel. Every event
 // carries the full public snapshot (not a diff), so a viewer that missed

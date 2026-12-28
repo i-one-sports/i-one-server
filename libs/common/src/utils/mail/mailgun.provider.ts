@@ -69,9 +69,9 @@ export class MailgunProvider implements MailProvider {
     const from = this.configService.get<string>('MAILGUN_FROM') || this.configService.get<string>('MAIL_FROM');
     if (!domain || !from) {
       this.logger.warn('Mailgun is not configured. Batch email was not sent.');
-      return { sent: 0, failed: batch.recipients.length };
+      return { sent: 0, failed: batch.recipients.length, failedRecipients: batch.recipients.map((r) => r.to) };
     }
-    if (batch.recipients.length === 0) return { sent: 0, failed: 0 };
+    if (batch.recipients.length === 0) return { sent: 0, failed: 0, failedRecipients: [] };
 
     const keys = Object.keys(batch.recipients[0].variables);
     const placeholders = (suffix: string): MailVariables =>
@@ -79,11 +79,12 @@ export class MailgunProvider implements MailProvider {
     const rendered = renderTemplate(batch.template, placeholders(''), placeholders('_html'));
     if (!rendered) {
       this.logger.error(`No local template "${batch.template}" — batch not sent`);
-      return { sent: 0, failed: batch.recipients.length };
+      return { sent: 0, failed: batch.recipients.length, failedRecipients: batch.recipients.map((r) => r.to) };
     }
 
     let sent = 0;
     let failed = 0;
+    const failedRecipients: string[] = [];
     for (let i = 0; i < batch.recipients.length; i += MAILGUN_BATCH_LIMIT) {
       const chunk = batch.recipients.slice(i, i + MAILGUN_BATCH_LIMIT);
       const recipientVariables = Object.fromEntries(
@@ -112,12 +113,13 @@ export class MailgunProvider implements MailProvider {
         sent += chunk.length;
       } catch (error: unknown) {
         failed += chunk.length;
+        failedRecipients.push(...chunk.map((r) => r.to)); // one API call per chunk: all or nothing
         const reason = (error as { response?: { data?: { message?: string } }; message?: string });
         this.logger.error(`Batch "${batch.template}" to ${chunk.length} recipient(s) failed: ${reason.response?.data?.message || reason.message}`);
       }
     }
     this.logger.log(`Batch "${batch.template}": ${sent} sent, ${failed} failed`);
-    return { sent, failed };
+    return { sent, failed, failedRecipients };
   }
 }
 

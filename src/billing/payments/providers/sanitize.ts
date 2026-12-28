@@ -1,3 +1,5 @@
+import { maskAccountNumber } from '@app/common/utils/account-number';
+
 // Removes secrets and personal details from anything a payment provider sent
 // or received, before it is stored (Transaction.apiCalls, WebhookEvent.payload).
 // What's left is enough to debug a payment from the database: references,
@@ -9,6 +11,10 @@
 //   - bin, exp_month/exp_year: card number prefix and expiry
 //   - email, phone, names, ip address: the customer's contact details (we
 //     already have the user's id on the record)
+//
+// Masked (kept as the last 4 digits, e.g. "******3411"):
+//   - account_number / accountNumber: a payout bank account (transfer
+//     recipients); Paystack holds the full number
 
 export const REMOVED = '[removed]';
 
@@ -41,6 +47,8 @@ const SENSITIVE_KEYS = new Set(
 // harmless parts, drop the rest.
 const SAFE_AUTHORIZATION_KEYS = new Set(['last4', 'brand', 'card_type', 'bank', 'channel', 'country_code', 'reusable']);
 
+const ACCOUNT_NUMBER_KEYS = new Set(['account_number', 'accountnumber']);
+
 export type Sanitised = Record<string, unknown>;
 
 function clean(value: unknown, depth: number): unknown {
@@ -56,6 +64,8 @@ function clean(value: unknown, depth: number): unknown {
       out[key] = Object.fromEntries(
         Object.entries(child as Record<string, unknown>).map(([k, v]) => [k, SAFE_AUTHORIZATION_KEYS.has(k.toLowerCase()) ? v : REMOVED]),
       );
+    } else if (ACCOUNT_NUMBER_KEYS.has(lower) && (typeof child === 'string' || typeof child === 'number')) {
+      out[key] = maskAccountNumber(String(child));
     } else if (SENSITIVE_KEYS.has(lower)) {
       out[key] = REMOVED;
     } else {

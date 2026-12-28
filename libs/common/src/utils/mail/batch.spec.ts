@@ -22,7 +22,7 @@ describe('MailgunProvider.sendBatch', () => {
   const formOf = (call: number) => post.mock.calls[call][1] as URLSearchParams;
 
   it('sends one request with everyone in `to` and each person’s own values', async () => {
-    await expect(provider.sendBatch({ template: 'session-at-risk', recipients: recipients(3) })).resolves.toEqual({ sent: 3, failed: 0 });
+    await expect(provider.sendBatch({ template: 'session-at-risk', recipients: recipients(3) })).resolves.toEqual({ sent: 3, failed: 0, failedRecipients: [] });
 
     expect(post).toHaveBeenCalledTimes(1);
     const form = formOf(0);
@@ -36,7 +36,7 @@ describe('MailgunProvider.sendBatch', () => {
   });
 
   it('splits at 1,000 recipients per request', async () => {
-    await expect(provider.sendBatch({ template: 'session-at-risk', recipients: recipients(2_500) })).resolves.toEqual({ sent: 2_500, failed: 0 });
+    await expect(provider.sendBatch({ template: 'session-at-risk', recipients: recipients(2_500) })).resolves.toEqual({ sent: 2_500, failed: 0, failedRecipients: [] });
     expect(post).toHaveBeenCalledTimes(3);
     expect((formOf(2).get('to') as string).split(',')).toHaveLength(500);
   });
@@ -52,11 +52,11 @@ describe('MailgunProvider.sendBatch', () => {
 
   it('a failed request is counted, never thrown', async () => {
     post.mockRejectedValueOnce(new Error('503'));
-    await expect(provider.sendBatch({ template: 'session-at-risk', recipients: recipients(2) })).resolves.toEqual({ sent: 0, failed: 2 });
+    await expect(provider.sendBatch({ template: 'session-at-risk', recipients: recipients(2) })).resolves.toEqual({ sent: 0, failed: 2, failedRecipients: ['player0@example.com', 'player1@example.com'] });
   });
 
   it('an unknown template sends nothing', async () => {
-    await expect(provider.sendBatch({ template: 'nope', recipients: recipients(2) })).resolves.toEqual({ sent: 0, failed: 2 });
+    await expect(provider.sendBatch({ template: 'nope', recipients: recipients(2) })).resolves.toEqual({ sent: 0, failed: 2, failedRecipients: ['player0@example.com', 'player1@example.com'] });
     expect(post).not.toHaveBeenCalled();
   });
 });
@@ -76,11 +76,20 @@ describe('BrevoProvider.sendBatch', () => {
       return {};
     }) as never);
 
-    await expect(provider.sendBatch({ template: 'session-at-risk', recipients: recipients(12) })).resolves.toEqual({ sent: 12, failed: 0 });
+    await expect(provider.sendBatch({ template: 'session-at-risk', recipients: recipients(12) })).resolves.toEqual({ sent: 12, failed: 0, failedRecipients: [] });
 
     expect(peak).toBeLessThanOrEqual(5);
     const p3 = sent.find((m) => m.to === 'player3@example.com');
     expect(p3?.html).toContain('P3');
     expect(p3?.subject).toContain('Lekki Turf');
+  });
+
+  it('names exactly the addresses that failed', async () => {
+    const provider = new BrevoProvider(config({ MAIL_FROM: 'no-reply@i-one.example', MAIL_HOST: 'smtp.example' }));
+    jest.spyOn(provider['transporter'], 'sendMail').mockImplementation((async (mail: { to: string }) => {
+      if (mail.to === 'player1@example.com') throw new Error('mailbox full');
+      return {};
+    }) as never);
+    await expect(provider.sendBatch({ template: 'session-at-risk', recipients: recipients(3) })).resolves.toEqual({ sent: 2, failed: 1, failedRecipients: ['player1@example.com'] });
   });
 });

@@ -6,21 +6,26 @@ import {
   PUBLIC_USER_FIELDS,
   Tournament,
   TournamentPitch,
+  TournamentPitchDay,
+  TournamentPitchDayStatus,
   TournamentPrize,
   TournamentFormat,
   TournamentPitchStatus,
   TournamentStatus,
 } from '@app/common';
-import { lagosTimeLabel } from '@app/common/utils/lagos-time';
 import { LocationRepository } from 'src/locations/locations.repository';
 import { withinOpeningHours } from 'src/locations/opening-hours';
-import { SessionRepository } from 'src/sessions/sessions.repository';
 import { NOTIFICATION_TYPE } from 'src/notifications/notification.types';
 import { TournamentAnnouncer, whenLabel } from './tournament-announcer';
 import { TournamentEntriesService } from './tournament-entries.service';
 import { TeamRepository } from './teams.repository';
+import { TournamentMatchRepository } from './fixtures/tournament-match.repository';
 import { DayInput, DayWindow } from './schedule/days';
-import { estimate } from './schedule/estimate';
+import { estimate, formatProblem } from './schedule/estimate';
+import { bookingStatus, deriveDays, hireTotalOf, isHeld, tournamentTimes } from './schedule/pitch-days';
+import { fitShape, fitsOn, schedulePitches, toScheduleDays } from './fixtures/fits';
+import { SchedulePitch } from './fixtures/scheduler';
+import { PitchHoldsService } from './approvals/pitch-holds.service';
 import {
   CreateTournamentDto,
   EstimateTournamentDto,
@@ -29,7 +34,7 @@ import {
   UpdateTournamentDto,
 } from './dto/tournament.dto';
 import { SetupInput, setupProblem, timingProblem, windowsOrProblem } from './tournament-setup';
-import { TournamentSnapshot, toTournamentSnapshot } from './tournament-snapshot';
+import { bookingDaysView, fixturesPublished, TournamentSnapshot, toTournamentSnapshot } from './tournament-snapshot';
 import { TournamentStateService } from './tournament-state.service';
 import { HOLDING_STATUSES, TournamentRepository } from './tournaments.repository';
 
@@ -53,6 +58,17 @@ const toPrize = (prize: TournamentPrizeDto): TournamentPrize => ({
   description: prize.description?.trim() || undefined,
 });
 
+// One pitch and the days asked at it (Lagos wall clock).
+interface PitchRequest {
+  locationId: string;
+  days: DayInput[];
+}
+
+// A create/edit request with the pitches normalised to the per-pitch shape.
+type SetupRequest = Omit<CreateTournamentDto, 'pitches' | 'pitchIds' | 'days'> & { pitches: PitchRequest[] };
+
+const typed = ({ date, startTime, mustFinishBy }: DayInput): DayInput => ({ date, startTime, mustFinishBy });
+
 export interface TournamentDetail extends TournamentSnapshot {
   organizer: unknown;
   isOrganiser: boolean;
@@ -65,25 +81,36 @@ export class TournamentsService {
   constructor(
     private readonly tournaments: TournamentRepository,
     private readonly locations: LocationRepository,
-    private readonly sessions: SessionRepository,
     private readonly state: TournamentStateService,
     private readonly announcer: TournamentAnnouncer,
     private readonly entries: TournamentEntriesService,
     private readonly teams: TeamRepository,
+    private readonly matches: TournamentMatchRepository,
+    private readonly holds: PitchHoldsService,
     @InjectConnection() private readonly connection: Connection,
   ) {}
 
   // ─── Estimate (T03) ──────────────────────────────────────────────────────
+  // With `pitches` (each with its own days), pickedFits dry-runs the real
+  // scheduler on exactly those; the options still assume every pitch plays
+  // every day.
   estimate(dto: EstimateTournamentDto) {
-    const days = windowsOrProblem(dto.days);
-    if ('problem' in days) throw bad(days.problem);
-    const result = estimate({ ...dto, changeoverMin: dto.changeoverMin ?? 10, days: days.windows });
-    return { ...result, ...(dto.pitchCount && { pickedFits: result.options[dto.pitchCount - 1]?.fits ?? false }) };
+    const format = formatProblem(dto);
+    if (format) throw bad(format);
+    const perPitch = (dto.pitches ?? []).map((p) => this.windowsFrom(p.days.map(typed)));
+    const days = dto.days ? this.windowsFrom(dto.days.map(typed)) : this.windowsFrom(deriveDays(perPitch.flat()).map(typed));
+    const pitchCount = dto.pitchCount ?? dto.pitches?.length;
+    const result = estimate({ ...dto, changeoverMin: dto.changeoverMin ?? 10, days, pitchCount });
+    if (dto.pitches) {
+      const pitches = perPitch.map((windows, i): SchedulePitch => ({ bookingId: `${i}`, days: toScheduleDays(windows) }));
+      return { ...result, pickedFits: fitsOn(fitShape(dto), pitches) };
+    }
+    return { ...result, ...(pitchCount && { pickedFits: result.options[pitchCount - 1]?.fits ?? false }) };
   }
 
   // ─── Create / edit ───────────────────────────────────────────────────────
   async create(dto: CreateTournamentDto, organiserId: string): Promise<TournamentDetail> {
-    const fields = await this.buildSetup(dto, oid(organiserId));
+    const fields = await this.buildSetup({ ...dto, pitches: this.requestsFrom(dto) }, oid(organiserId));
     const created = await this.tournaments.create({
       ...fields,
       name: dto.name.trim(),
@@ -109,7 +136,7 @@ export class TournamentsService {
       }
     }
 
-    const merged: CreateTournamentDto = {
+    const merged: SetupRequest = {
       name: dto.name ?? current.name,
       description: dto.description ?? current.description,
       format: dto.format ?? current.format,
@@ -120,9 +147,8 @@ export class TournamentsService {
       playersPerSide: dto.playersPerSide ?? current.playersPerSide,
       matchLengthMin: dto.matchLengthMin ?? current.matchLengthMin,
       changeoverMin: dto.changeoverMin ?? current.changeoverMin,
-      days: dto.days ?? current.days.map(({ date, startTime, mustFinishBy }) => ({ date, startTime, mustFinishBy })),
       city: dto.city ?? current.city,
-      pitchIds: dto.pitchIds ?? current.pitches.map((p) => p.location.toString()),
+      pitches: this.mergedRequests(dto, current),
       entry: dto.entry ?? current.entry,
       prize: dto.prize ?? current.prize,
     };
@@ -156,66 +182,31 @@ export class TournamentsService {
   async submit(id: string, userId: string): Promise<TournamentDetail> {
     const current = await this.getOwnedByOrganiser(id, userId);
     if (current.status !== S.DRAFT) throw bad(`Only a draft can be sent for approval (this one is ${current.status})`);
-    if (current.pitches.some((p) => p.status === TournamentPitchStatus.DECLINED)) {
-      throw bad('Remove the pitches that were declined, or swap them for others, before sending again');
+    if (current.pitches.some((p) => (p.days ?? []).some((d) => d.status === TournamentPitchDayStatus.DECLINED))) {
+      throw bad('Remove the days that were declined, or ask another pitch for them, before sending again');
     }
 
     const now = new Date();
-    const windows = this.windowsFrom(current.days);
-    const timing = timingProblem(windows, new Date(current.entry.closesAt), now);
-    if (timing) throw bad(timing);
-
     // Prices, owners and hours as they are right now.
-    const fields = await this.buildSetup(this.toDto(current), current.organizer, current);
-    const plan = estimate({ ...current, days: windows, pitchCount: fields.pitches.length });
-    if (!plan.options[fields.pitches.length - 1]?.fits) {
-      throw bad(
-        plan.minPitches
-          ? `This needs at least ${plan.minPitches} pitches to finish on time — add a pitch, shorten matches or extend the finish time`
-          : "This can't finish in the time given — add a day, shorten matches or extend the finish time",
-      );
-    }
+    const fields = await this.buildSetup(this.requestOf(current), current.organizer, current);
+    const timing = timingProblem(fields.days, new Date(current.entry.closesAt), now);
+    if (timing) throw bad(timing);
+    if (!fitsOn(fitShape(current), schedulePitches(fields.pitches))) throw bad(this.notEnoughTime(current, fields.pitches));
 
     const allOwn = fields.pitches.every((p) => p.status === TournamentPitchStatus.APPROVED);
     const to = allOwn ? S.OPEN : S.PENDING_PITCH_APPROVAL;
 
-    // 3 operations however many pitches and days: bump every pitch at once
-    // (so concurrent bookings of any of them serialise, as in session
-    // booking), then one clash query against sessions and one against other
-    // tournaments, covering every pitch × every day.
-    const locationIds = fields.pitches.map((p) => p.location);
-    const ranges = windows.map((w) => ({ start: w.startsAt, stop: w.endsAt }));
-    const overlapping = (start: Date, stop: Date) => windows.find((w) => w.startsAt < stop && w.endsAt > start);
-    const pitchName = (location: Types.ObjectId) => fields.pitches.find((p) => p.location.equals(location))?.name ?? 'A pitch';
-
+    // Each pitch on its own held days, checked and held in one transaction.
+    const holds = fields.pitches.flatMap((p) => p.days.filter(isHeld).map((day) => ({ location: p.location, pitchName: p.name, day })));
     const submitted = await this.connection.transaction(async (tx) => {
-      await this.locations.findRaw().updateMany({ _id: { $in: locationIds } }, { $inc: { bookingVersion: 1 } }, { session: tx });
-
-      const session = await this.sessions.findAnyClash(locationIds, ranges, tx);
-      if (session) {
-        const day = overlapping(session.startTime, session.stopTime);
-        throw new CustomHttpException(
-          `${pitchName(session.location)} already has a session booked on ${day?.date} between ${day?.startTime} and ${day?.mustFinishBy}`,
-          HttpStatus.CONFLICT,
-        );
-      }
-      const other = await this.tournaments.findAnyClash(locationIds, ranges, tx, current._id);
-      if (other) {
-        const shared = other.pitches.find(
-          (p) => p.status !== TournamentPitchStatus.DECLINED && locationIds.some((id) => id.equals(p.location)),
-        );
-        const day = other.days.map((d) => overlapping(d.startsAt, d.endsAt)).find(Boolean);
-        throw new CustomHttpException(
-          `${shared ? pitchName(shared.location) : 'A pitch'} is held for another tournament (${other.name}) on ${day?.date}`,
-          HttpStatus.CONFLICT,
-        );
-      }
+      await this.holds.assertFree(holds, current._id, tx);
       return this.state.transition(current._id, S.DRAFT, to, {
         tx,
-        set: { pitches: fields.pitches, submittedAt: now },
+        set: { pitches: fields.pitches, days: fields.days, startsAt: fields.startsAt, endsAt: fields.endsAt, submittedAt: now },
       });
     });
 
+    await this.state.pitchesChanged(submitted); // now held: after the commit
     await this.state.publish(submitted, 'status.changed');
     await this.notifyOwnersOfRequest(submitted);
     return this.detail(id, userId);
@@ -235,6 +226,8 @@ export class TournamentsService {
           hirePerHour: p.hirePerHour,
           hireTotal: p.hireTotal,
           decidedAt: p.decidedAt ?? null,
+          // The days asked at this pitch, each with its own decision.
+          days: bookingDaysView(p.days ?? []),
           tournament: {
             _id: t._id.toString(),
             name: t.name,
@@ -244,86 +237,6 @@ export class TournamentsService {
           },
         })),
     );
-  }
-
-  async approveBooking(bookingId: string, ownerId: string) {
-    const { tournament, pitch } = await this.getBookingForOwner(bookingId, ownerId);
-    const now = new Date();
-
-    const updated = await this.tournaments
-      .findRaw()
-      .findOneAndUpdate(
-        {
-          _id: tournament._id,
-          status: S.PENDING_PITCH_APPROVAL,
-          pitches: { $elemMatch: { _id: pitch._id, status: TournamentPitchStatus.PENDING } },
-        },
-        { $set: { 'pitches.$.status': TournamentPitchStatus.APPROVED, 'pitches.$.decidedAt': now } },
-        { new: true, lean: true },
-      )
-      .exec();
-    if (!updated) throw this.bookingNoLongerPending();
-
-    // The last approval opens entries. Owners approving at the same moment
-    // both try; the condition lets exactly one of them move it.
-    let latest: Tournament = updated;
-    if (updated.pitches.every((p) => p.status === TournamentPitchStatus.APPROVED)) {
-      latest = await this.state
-        .transition(updated._id, S.PENDING_PITCH_APPROVAL, S.OPEN, {
-          where: { pitches: { $not: { $elemMatch: { status: { $ne: TournamentPitchStatus.APPROVED } } } } },
-        })
-        .catch(async () => (await this.tournaments.findRaw().findById(updated._id).lean<Tournament>()) ?? updated);
-      if (latest.status === S.OPEN) {
-        await this.announcer.announce(latest, [{
-          to: latest.organizer, type: NOTIFICATION_TYPE.TOURNAMENT_OPEN,
-          title: `${latest.name} is open for entries`, body: 'Every pitch owner approved. Teams can now register.',
-          key: `tournament-open:${latest._id}:${latest.submittedAt?.getTime()}`,
-        }]);
-      }
-    }
-    if (latest.status !== S.OPEN) await this.state.publish(latest, 'pitch.updated');
-
-    await this.announcer.announce(updated, [{
-      to: updated.organizer, type: NOTIFICATION_TYPE.TOURNAMENT_BOOKING_DECIDED,
-      title: `${pitch.name} approved`, body: `The owner approved your booking for ${updated.name}.`,
-      key: `tournament-booking-decided:${pitch._id}:${now.getTime()}`, pitch,
-      email: { decision: 'approved', nextLine: 'Entries open as soon as every pitch is approved.' },
-    }]);
-    return { bookingId, status: TournamentPitchStatus.APPROVED, tournamentStatus: latest.status };
-  }
-
-  // Declining sends the tournament back to DRAFT and releases every hold;
-  // the organiser swaps the pitch and sends it again.
-  async declineBooking(bookingId: string, ownerId: string, reason?: string) {
-    const { tournament, pitch } = await this.getBookingForOwner(bookingId, ownerId);
-    const now = new Date();
-
-    const updated = await this.state
-      .transition(tournament._id, S.PENDING_PITCH_APPROVAL, S.DRAFT, {
-        where: { pitches: { $elemMatch: { _id: pitch._id, status: TournamentPitchStatus.PENDING } } },
-        set: {
-          'pitches.$[booking].status': TournamentPitchStatus.DECLINED,
-          'pitches.$[booking].decidedAt': now,
-          ...(reason?.trim() && { 'pitches.$[booking].declineReason': reason.trim() }),
-        },
-        arrayFilters: [{ 'booking._id': pitch._id }],
-      })
-      .catch(() => {
-        throw this.bookingNoLongerPending();
-      });
-
-    await this.announcer.announce(updated, [{
-      to: updated.organizer, type: NOTIFICATION_TYPE.TOURNAMENT_BOOKING_DECIDED,
-      title: `${pitch.name} declined`,
-      body: `The owner declined your booking for ${updated.name}${reason?.trim() ? `: ${reason.trim()}` : ''}. Pick another pitch and send it again.`,
-      key: `tournament-booking-decided:${pitch._id}:${now.getTime()}`, pitch,
-      email: {
-        decision: 'declined',
-        reasonLine: reason?.trim() ? ` Reason: ${reason.trim()}` : '',
-        nextLine: 'Your tournament is back in draft. Pick another pitch in the i-One app and send it again.',
-      },
-    }]);
-    return { bookingId, status: TournamentPitchStatus.DECLINED, tournamentStatus: updated.status };
   }
 
   // ─── Cancel ──────────────────────────────────────────────────────────────
@@ -386,7 +299,12 @@ export class TournamentsService {
       throw new CustomHttpException('Tournament not found', HttpStatus.NOT_FOUND);
     }
     return {
-      ...toTournamentSnapshot({ ...tournament, organizer: tournament.organizer?._id } as Tournament, await this.teams.findActive(tournament._id)),
+      ...toTournamentSnapshot(
+        { ...tournament, organizer: tournament.organizer?._id } as Tournament,
+        await this.teams.findActive(tournament._id),
+        await this.publishedMatches(tournament._id, tournament.status),
+        await this.state.awardsFor(tournament),
+      ),
       organizer: tournament.organizer,
       isOrganiser: !!viewerId && organiserId === viewerId,
     };
@@ -396,7 +314,12 @@ export class TournamentsService {
   async publicSnapshot(id: string): Promise<TournamentSnapshot> {
     const tournament = await this.tournaments.findRaw().findById(oid(id)).lean<Tournament>().exec();
     if (!tournament || !this.canSee(tournament)) throw new CustomHttpException('Tournament not found', HttpStatus.NOT_FOUND);
-    return toTournamentSnapshot(tournament, await this.teams.findActive(tournament._id));
+    return toTournamentSnapshot(
+      tournament,
+      await this.teams.findActive(tournament._id),
+      await this.publishedMatches(tournament._id, tournament.status),
+      await this.state.awardsFor(tournament),
+    );
   }
 
   // Who may open the live stream: anyone who may see the tournament.
@@ -408,6 +331,11 @@ export class TournamentsService {
   }
 
   // ─── Helpers ─────────────────────────────────────────────────────────────
+  // Fixtures are part of the snapshot once published.
+  private async publishedMatches(id: Types.ObjectId, status: TournamentStatus) {
+    return fixturesPublished(status) ? this.matches.forTournament(id) : undefined;
+  }
+
   private canSee(t: Pick<Tournament, 'status' | 'pitches'>, viewerId?: string, organiserId?: string): boolean {
     if (viewerId && organiserId === viewerId) return true;
     if (t.status === S.DRAFT) return false;
@@ -424,27 +352,67 @@ export class TournamentsService {
     return tournament;
   }
 
-  private async getBookingForOwner(bookingId: string, ownerId: string) {
-    const tournament = await this.tournaments.findByBookingId(oid(bookingId));
-    const pitch = tournament?.pitches.find((p) => p._id.toString() === bookingId);
-    if (!tournament || !pitch) throw new CustomHttpException('Booking not found', HttpStatus.NOT_FOUND);
-    if (pitch.owner?.toString() !== ownerId) {
-      throw new CustomHttpException('Only the owner of this pitch can decide this booking', HttpStatus.FORBIDDEN);
-    }
-    return { tournament, pitch };
-  }
-
-  private bookingNoLongerPending() {
-    return new CustomHttpException('This booking has already been decided or withdrawn', HttpStatus.CONFLICT);
-  }
-
   private windowsFrom(days: DayInput[]): DayWindow[] {
-    const result = windowsOrProblem(days.map(({ date, startTime, mustFinishBy }) => ({ date, startTime, mustFinishBy })));
+    const result = windowsOrProblem(days.map(typed));
     if ('problem' in result) throw bad(result.problem);
     return result.windows;
   }
 
-  private setupInput(dto: CreateTournamentDto): SetupInput {
+  // The request's pitches in the per-pitch shape. The older pitchIds + days
+  // means every pitch on every day.
+  private requestsFrom(dto: Pick<CreateTournamentDto, 'pitches' | 'pitchIds' | 'days'>): PitchRequest[] {
+    if (dto.pitches && (dto.pitchIds || dto.days)) throw bad('Send pitches (each with its days), or pitchIds with days — not both');
+    if (dto.pitches) return dto.pitches.map((p) => ({ locationId: p.locationId, days: p.days.map(typed) }));
+    if (!dto.pitchIds?.length || !dto.days?.length) throw bad('Pick at least one pitch and one day');
+    const days = dto.days.map(typed);
+    return dto.pitchIds.map((locationId) => ({ locationId, days }));
+  }
+
+  // An edit: pitches replace the bookings; pitchIds and/or days alone (older
+  // shape) put every pitch on every day; neither keeps what was asked.
+  private mergedRequests(dto: UpdateTournamentDto, current: Tournament): PitchRequest[] {
+    if (dto.pitches) return this.requestsFrom(dto);
+    if (dto.pitchIds || dto.days) {
+      return this.requestsFrom({
+        pitchIds: dto.pitchIds ?? current.pitches.map((p) => p.location.toString()),
+        days: dto.days ?? current.days.map(typed),
+      });
+    }
+    return this.requestOf(current).pitches;
+  }
+
+  // What the organiser asked at each pitch (the asked hours, not an owner's
+  // suggestion).
+  private requestOf(t: Tournament): SetupRequest {
+    return {
+      ...this.toDto(t),
+      pitches: t.pitches.map((p) => ({
+        locationId: p.location.toString(),
+        days: (p.days ?? []).map((d) => ({
+          date: d.date,
+          startTime: d.askedStartTime ?? d.startTime,
+          mustFinishBy: d.askedMustFinishBy ?? d.mustFinishBy,
+        })),
+      })),
+    };
+  }
+
+  // Why the matches don't fit. When every pitch has the same days the
+  // estimate can say how many pitches it would take.
+  private notEnoughTime(t: Tournament, pitches: TournamentPitch[]): string {
+    const key = (p: TournamentPitch) => p.days.filter(isHeld).map((d) => `${d.date} ${d.startTime} ${d.mustFinishBy}`).join();
+    const shared = pitches.every((p) => key(p) === key(pitches[0]));
+    if (shared) {
+      const days = this.windowsFrom(pitches[0].days.filter(isHeld));
+      const plan = estimate({ ...t, days, pitchCount: pitches.length });
+      if (plan.minPitches && plan.minPitches > pitches.length) {
+        return `This needs at least ${plan.minPitches} pitches to finish on time — add a pitch, shorten matches or extend the finish time`;
+      }
+    }
+    return "Every match doesn't fit on these pitches and days — add a pitch or a day, shorten matches or extend the hours";
+  }
+
+  private setupInput(dto: SetupRequest): SetupInput {
     return {
       format: dto.format,
       teamCount: dto.teamCount,
@@ -454,13 +422,13 @@ export class TournamentsService {
       playersPerSide: dto.playersPerSide,
       matchLengthMin: dto.matchLengthMin,
       changeoverMin: dto.changeoverMin ?? 10,
-      days: dto.days,
+      pitchDays: dto.pitches.map((p) => p.days),
       entry: { mode: dto.entry.mode, amount: dto.entry.amount, closesAt: new Date(dto.entry.closesAt) },
       prize: dto.prize,
     };
   }
 
-  private toDto(t: Tournament): CreateTournamentDto {
+  private toDto(t: Tournament): Omit<SetupRequest, 'pitches'> {
     return {
       name: t.name,
       description: t.description,
@@ -472,25 +440,26 @@ export class TournamentsService {
       playersPerSide: t.playersPerSide,
       matchLengthMin: t.matchLengthMin,
       changeoverMin: t.changeoverMin,
-      days: t.days.map(({ date, startTime, mustFinishBy }) => ({ date, startTime, mustFinishBy })),
       city: t.city,
-      pitchIds: t.pitches.map((p) => p.location.toString()),
       entry: t.entry,
       prize: t.prize,
     };
   }
 
-  // Validates the settings and builds the stored fields: day windows, pitch
-  // requests with the owners' current prices (if set), and the city check.
-  // Approvals already given survive an edit only if the pitch and days are
-  // unchanged; the organiser's own pitches never need approval.
-  private async buildSetup(dto: CreateTournamentDto, organiser: Types.ObjectId, previous?: Tournament) {
+  // Validates the settings and builds the stored fields: each pitch's days,
+  // the booking with the owner's current price (if set), the city check, and
+  // the tournament's days worked out from the bookings. A decision already
+  // given survives an edit per day, if that pitch, date and asked hours are
+  // unchanged; the organiser's own pitches (or ownerless ones) never need
+  // approval.
+  private async buildSetup(dto: SetupRequest, organiser: Types.ObjectId, previous?: Tournament) {
     const input = this.setupInput(dto);
     const problem = setupProblem(input);
     if (problem) throw bad(problem);
-    const windows = this.windowsFrom(input.days);
+    const windowsByPitch = dto.pitches.map((p) => this.windowsFrom(p.days));
 
-    const ids = dto.pitchIds.map(oid);
+    const ids = dto.pitches.map((p) => oid(p.locationId));
+    if (new Set(ids.map(String)).size !== ids.length) throw bad('A pitch is picked twice — list each pitch once with all its days');
     const found = await this.locations.findListed(ids);
     if (found.length !== ids.length) throw bad('Some of these pitches are not listed on i-One');
 
@@ -498,46 +467,43 @@ export class TournamentsService {
     const elsewhere = found.find((p) => p.city && p.city !== dto.city);
     if (elsewhere) throw bad(`${elsewhere.name} is in ${elsewhere.city}, not ${dto.city}`);
 
-    for (const location of found) {
-      const outside = windows.find((w) => !withinOpeningHours(location, w.startsAt, w.endsAt));
-      if (outside) {
-        throw bad(`${location.name} isn't open ${outside.startTime}–${outside.mustFinishBy} (hours ${location.openingHour}–${location.closingHour})`);
-      }
-    }
-
-    const sameDays =
-      !!previous &&
-      previous.days.map((d) => `${d.date} ${d.startTime} ${d.mustFinishBy}`).join() ===
-        windows.map((d) => `${d.date} ${d.startTime} ${d.mustFinishBy}`).join();
-    const totalHours = windows.reduce((sum, w) => sum + w.minutes, 0) / 60;
-
-    const pitches: TournamentPitch[] = ids.map((id) => {
+    const now = new Date();
+    const pitches: TournamentPitch[] = ids.map((id, i) => {
       const location = found.find((p) => p._id.equals(id))!;
+      const outside = windowsByPitch[i].find((w) => !withinOpeningHours(location, w.startsAt, w.endsAt));
+      if (outside) {
+        throw bad(`${location.name} isn't open ${outside.startTime}–${outside.mustFinishBy} on ${outside.date} (hours ${location.openingHour}–${location.closingHour})`);
+      }
       const before = previous?.pitches.find((p) => p.location.equals(id));
       // Nobody to ask (no owner), or it's the organiser's own: approved.
       const own = !location.owner || location.owner.equals(organiser);
-      const keepApproval = sameDays && before?.status === TournamentPitchStatus.APPROVED;
-      // A decline stands for the same dates (the organiser must remove or
-      // swap that pitch); new dates are a new request.
-      const keepDecline = sameDays && before?.status === TournamentPitchStatus.DECLINED;
-      const status =
-        own || keepApproval
-          ? TournamentPitchStatus.APPROVED
-          : keepDecline
-            ? TournamentPitchStatus.DECLINED
-            : TournamentPitchStatus.PENDING;
+      const days: TournamentPitchDay[] = windowsByPitch[i].map(({ date, startTime, mustFinishBy, startsAt, endsAt }) => {
+        const asked = { date, startTime, mustFinishBy, startsAt, endsAt };
+        const prev = before?.days?.find(
+          (d) => d.date === date && (d.askedStartTime ?? d.startTime) === startTime && (d.askedMustFinishBy ?? d.mustFinishBy) === mustFinishBy,
+        );
+        if (own) return { ...asked, status: TournamentPitchDayStatus.APPROVED, decidedAt: prev?.decidedAt ?? now };
+        // An approval or a decline stands for the same day and hours (a
+        // declined day must be removed or changed before sending again).
+        if (prev && (prev.status === TournamentPitchDayStatus.APPROVED || prev.status === TournamentPitchDayStatus.DECLINED)) return { ...prev };
+        return { ...asked, status: TournamentPitchDayStatus.PENDING };
+      });
+      const status = bookingStatus(days);
       return {
         _id: before?._id ?? new Types.ObjectId(),
         location: location._id as Types.ObjectId,
         ...(location.owner && { owner: location.owner }),
         name: location.name,
         hirePerHour: location.tournamentHirePerHour ?? null,
-        hireTotal: location.tournamentHirePerHour ? Math.round(location.tournamentHirePerHour * totalHours) : null,
+        hireTotal: hireTotalOf(location.tournamentHirePerHour, days.filter(isHeld)),
+        days,
         status,
-        ...(status !== TournamentPitchStatus.PENDING && { decidedAt: before?.decidedAt ?? new Date() }),
-        ...(keepDecline && before?.declineReason && { declineReason: before.declineReason }),
+        ...(status !== TournamentPitchStatus.PENDING && { decidedAt: before?.decidedAt ?? now }),
+        ...(status === TournamentPitchStatus.DECLINED && before?.declineReason && { declineReason: before.declineReason }),
       };
     });
+
+    const { days, startsAt, endsAt } = tournamentTimes(pitches);
 
     return {
       format: dto.format,
@@ -548,9 +514,9 @@ export class TournamentsService {
       playersPerSide: dto.playersPerSide,
       matchLengthMin: dto.matchLengthMin,
       changeoverMin: dto.changeoverMin ?? 10,
-      days: windows.map(({ date, startTime, mustFinishBy, startsAt, endsAt }) => ({ date, startTime, mustFinishBy, startsAt, endsAt })),
-      startsAt: windows[0].startsAt,
-      endsAt: windows[windows.length - 1].endsAt,
+      days,
+      startsAt,
+      endsAt,
       pitches,
       city: dto.city,
       entry: { mode: dto.entry.mode, amount: dto.entry.amount, closesAt: new Date(dto.entry.closesAt) },
@@ -566,7 +532,7 @@ export class TournamentsService {
         .map((pitch) => ({
           to: pitch.owner!, type: NOTIFICATION_TYPE.TOURNAMENT_BOOKING_REQUEST,
           title: `Tournament booking request: ${pitch.name}`,
-          body: `${t.name} wants your pitch ${whenLabel(t)}. Tap to approve or decline.`,
+          body: `${t.name} wants your pitch ${whenLabel({ days: pitch.days.filter(isHeld) })}. Tap to approve or decline.`,
           key: `tournament-booking-request:${pitch._id}:${t.submittedAt?.getTime()}`, pitch,
           payload: { bookingId: pitch._id.toString() },
         })),

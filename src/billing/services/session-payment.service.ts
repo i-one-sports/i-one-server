@@ -1277,6 +1277,8 @@ export class SessionPaymentService {
 
   // "Is this session paid for?" — used to gate match start. A POOL session
   // is paid once the pot is full, regardless of how many members chipped in.
+  // PER_PERSON: every member's row is paid. No rows means payment never
+  // opened, which is NOT paid: money checks fail closed.
   async areAllPaymentsCompleted(sessionId: Types.ObjectId): Promise<boolean> {
     const session: any = await this.sessionModel.findById(sessionId).select('paymentMode paymentStatus').lean();
     if (this.isPoolSession(session)) {
@@ -1290,7 +1292,7 @@ export class SessionPaymentService {
         .countDocuments({ sessionId, ...NOT_EXTRA_CHARGE, status: { $ne: PaymentStatus.PAID } }),
     ]);
 
-    return total === 0 || unpaid === 0;
+    return total > 0 && unpaid === 0;
   }
 
   async getSessionPaymentStatus(sessionId: string) {

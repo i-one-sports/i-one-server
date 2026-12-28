@@ -6,8 +6,9 @@
 //
 // Only pitches without a city are touched, and only when the address points
 // to exactly one of our cities (src/locations/pitch-city.ts). The rest are
-// listed so their owners can set it (PATCH /location/:locationId/city) — a
-// pitch without a city can't take tournament bookings. Safe to re-run.
+// listed so their owners can set it (PATCH /location/:locationId/city). A
+// pitch without a city can still be picked for any tournament; it just isn't
+// matched to one city until it has one. Safe to re-run.
 import 'dotenv/config';
 import mongoose, { model, Schema } from 'mongoose';
 import { Location, LocationSchema } from '@app/common';

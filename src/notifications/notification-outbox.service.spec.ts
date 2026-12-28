@@ -5,10 +5,11 @@ import { NotificationOutboxService } from './notification-outbox.service';
 
 describe('NotificationOutboxService', () => {
   let service: NotificationOutboxService;
-  let model: { create: jest.Mock; updateOne: jest.Mock; findOneAndUpdate: jest.Mock; collection: { insertMany: jest.Mock } };
+  let model: { create: jest.Mock; updateOne: jest.Mock; findOneAndUpdate: jest.Mock; find?: jest.Mock; updateMany?: jest.Mock; collection: { insertMany: jest.Mock } };
   let redis: { publish: jest.Mock };
   let push: { deliver: jest.Mock };
   let users: { findOne: jest.Mock };
+  let emailChannel: { sendBatch: jest.Mock };
 
   const userId = new Types.ObjectId();
   const row = (overrides: any = {}) => ({
@@ -41,7 +42,8 @@ describe('NotificationOutboxService', () => {
     redis = { publish: jest.fn().mockResolvedValue(undefined) };
     push = { deliver: jest.fn() };
     users = { findOne: jest.fn().mockResolvedValue({ _id: userId, fcmToken: 'tok' }) };
-    service = new NotificationOutboxService(model as any, redis as any, push as any, users as any);
+    emailChannel = { sendBatch: jest.fn() };
+    service = new NotificationOutboxService(model as any, redis as any, push as any, users as any, emailChannel as any);
   });
 
   describe('enqueue', () => {
@@ -280,5 +282,99 @@ describe('NotificationOutboxService', () => {
       expect(model.collection.insertMany).not.toHaveBeenCalled();
     });
   });
-});
 
+  describe('emails (dispatchEmails)', () => {
+    // find() chains: the due ids first, then the rows this run claimed.
+    let found: Array<Array<Record<string, unknown>>>;
+    let updateMany: jest.Mock;
+    const email = (to: string, type = 'TOURNAMENT_SCHEDULE', attempts = 1) => ({
+      _id: new Types.ObjectId(),
+      type,
+      email: { type, to, variables: { firstName: to }, status: OUTBOX_STATUS.SENDING, attempts },
+    });
+    const chain = () => {
+      const result = found.shift() ?? [];
+      const q: Record<string, unknown> = {};
+      for (const m of ['sort', 'limit', 'select', 'lean']) q[m] = () => q;
+      q.exec = async () => result;
+      return q;
+    };
+
+    beforeEach(() => {
+      updateMany = jest.fn().mockResolvedValue({});
+      Object.assign(model, { find: jest.fn(chain), updateMany });
+    });
+
+    it('claims due emails in one write, then sends one batch per template', async () => {
+      const rows = [email('a@x.com'), email('b@x.com'), email('c@x.com', 'TOURNAMENT_OPEN')];
+      found = [rows.map((r) => ({ _id: r._id })), rows];
+      emailChannel.sendBatch.mockResolvedValue({ sent: 1, failed: 0, failedRecipients: [] });
+
+      await service.dispatchEmails();
+
+      const [claimFilter, claimUpdate] = updateMany.mock.calls[0];
+      expect(claimFilter._id).toEqual({ $in: rows.map((r) => r._id) });
+      expect(claimUpdate.$set).toEqual(expect.objectContaining({ 'email.status': OUTBOX_STATUS.SENDING, 'email.claim': expect.any(String) }));
+      expect(claimUpdate.$inc).toEqual({ 'email.attempts': 1 });
+      // Read back by this run's claim only.
+      expect(model.find!).toHaveBeenLastCalledWith({ 'email.claim': claimUpdate.$set['email.claim'] });
+
+      expect(emailChannel.sendBatch).toHaveBeenCalledTimes(2);
+      expect(emailChannel.sendBatch.mock.calls[0][0]).toEqual({
+        type: 'TOURNAMENT_SCHEDULE',
+        recipients: [{ to: 'a@x.com', variables: { firstName: 'a@x.com' } }, { to: 'b@x.com', variables: { firstName: 'b@x.com' } }],
+      });
+      const sentUpdate = updateMany.mock.calls[1];
+      expect(sentUpdate[0]).toEqual({ _id: { $in: [rows[0]._id, rows[1]._id] }, 'email.claim': claimUpdate.$set['email.claim'] });
+      expect(sentUpdate[1].$set['email.status']).toBe(OUTBOX_STATUS.SENT);
+    });
+
+    it('two emails to one address go in separate batches (the provider keys variables by address)', async () => {
+      const rows = [email('a@x.com'), email('a@x.com')];
+      found = [rows.map((r) => ({ _id: r._id })), rows];
+      emailChannel.sendBatch.mockResolvedValue({ sent: 1, failed: 0, failedRecipients: [] });
+      await service.dispatchEmails();
+      expect(emailChannel.sendBatch).toHaveBeenCalledTimes(2);
+    });
+
+    it('a failed recipient is retried with backoff; the others are marked sent', async () => {
+      const rows = [email('a@x.com'), email('b@x.com')];
+      found = [rows.map((r) => ({ _id: r._id })), rows];
+      emailChannel.sendBatch.mockResolvedValue({ sent: 1, failed: 1, failedRecipients: ['b@x.com'] });
+      const before = Date.now();
+
+      await service.dispatchEmails();
+
+      expect(updateMany.mock.calls[1][0]._id).toEqual({ $in: [rows[0]._id] });
+      const [filter, update] = model.updateOne.mock.calls[0];
+      expect(filter._id).toBe(rows[1]._id);
+      expect(update.$set['email.status']).toBe(OUTBOX_STATUS.PENDING);
+      expect(update.$set['email.nextAttemptAt'].getTime()).toBeGreaterThanOrEqual(before + 30_000);
+    });
+
+    it('FAILED after the third attempt', async () => {
+      const rows = [email('a@x.com', 'TOURNAMENT_SCHEDULE', 3)];
+      found = [rows.map((r) => ({ _id: r._id })), rows];
+      emailChannel.sendBatch.mockResolvedValue({ sent: 0, failed: 1, failedRecipients: ['a@x.com'] });
+      await service.dispatchEmails();
+      expect(model.updateOne.mock.calls[0][1].$set['email.status']).toBe(OUTBOX_STATUS.FAILED);
+    });
+
+    it('reclaims emails whose lease lapsed (a server died mid-send)', async () => {
+      found = [[]];
+      await service.dispatchEmails();
+      const due = model.find!.mock.calls[0][0];
+      expect(due.$or).toContainEqual({ 'email.status': OUTBOX_STATUS.SENDING, 'email.lockedUntil': { $lt: expect.any(Date) } });
+      expect(updateMany).not.toHaveBeenCalled();
+    });
+  });
+
+  it('enqueueManyReturningKeys stores an email with its own PENDING status', async () => {
+    model.collection.insertMany.mockResolvedValue({});
+    await service.enqueueManyReturningKeys([
+      { params: { type: 'X' as any, targetUserId: userId.toString(), title: 't', body: 'b' }, options: { dedupeKey: 'k', email: { type: 'TOURNAMENT_SCHEDULE' as any, to: 'a@x.com', variables: {} } } },
+    ]);
+    const [docs] = model.collection.insertMany.mock.calls[0];
+    expect(docs[0].email).toEqual(expect.objectContaining({ to: 'a@x.com', status: OUTBOX_STATUS.PENDING, attempts: 0 }));
+  });
+});

@@ -133,6 +133,7 @@ export class TournamentEntriesService {
       throw error;
     }
 
+    await this.state.pitchesChanged(result.cancelled); // released: after the commit
     await this.state.publish(result.cancelled, 'status.changed');
     await this.notifyTeamsLeft(result.cancelled, result.teams, {
       decision: 'Tournament cancelled',

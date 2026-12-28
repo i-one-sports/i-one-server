@@ -1,6 +1,11 @@
 import { Types } from 'mongoose';
 import { MATCH_OUTCOME, MATCH_RESULT_STATUS, MATCH_STATUS } from '@app/common';
 import { MatchStatsService } from './match-stats.service';
+import { PlayerMatchStatRepository } from './player-match-stat.repository';
+import { TournamentPlayerStatRepository } from './tournament-player-stat.repository';
+import { MatchRepository } from 'src/matches/matches.repository';
+import { SetRepository } from 'src/sets/sets.repository';
+import { UserRepository } from 'src/users/users.repository';
 
 describe('MatchStatsService', () => {
   const id = () => new Types.ObjectId();
@@ -12,6 +17,8 @@ describe('MatchStatsService', () => {
   const dayo = id();
 
   let statRepository: { insertMissing: jest.Mock; voidMatch: jest.Mock; totalsFor: jest.Mock };
+  let tournamentStats: { totalsFor: jest.Mock };
+  const ZERO = { totalMatches: 0, goals: 0, assists: 0, cleanSheets: 0, wins: 0, draws: 0, losses: 0 };
   let matchRepository: { findOne: jest.Mock; markStatsPosted: jest.Mock };
   let setRepository: { playersOf: jest.Mock };
   let userRepository: { positionsOf: jest.Mock };
@@ -59,7 +66,14 @@ describe('MatchStatsService', () => {
         ]),
       ),
     };
-    service = new MatchStatsService(statRepository as any, matchRepository as any, setRepository as any, userRepository as any);
+    tournamentStats = { totalsFor: jest.fn().mockResolvedValue(ZERO) };
+    service = new MatchStatsService(
+      statRepository as unknown as PlayerMatchStatRepository,
+      matchRepository as unknown as MatchRepository,
+      setRepository as unknown as SetRepository,
+      userRepository as unknown as UserRepository,
+      tournamentStats as unknown as TournamentPlayerStatRepository,
+    );
   });
 
   describe('buildRows', () => {
@@ -153,7 +167,7 @@ describe('MatchStatsService', () => {
     it('returns zeros for a player with no counted matches', async () => {
       const userId = id().toString();
       await expect(service.totals(userId)).resolves.toEqual({
-        userId, season: null, totalMatches: 0, goals: 0, assists: 0, wins: 0, draws: 0, losses: 0, cleanSheets: 0,
+        userId, season: null, totalMatches: 0, goals: 0, assists: 0, wins: 0, draws: 0, losses: 0, cleanSheets: 0, tournaments: ZERO,
       });
     });
 
@@ -163,6 +177,18 @@ describe('MatchStatsService', () => {
 
       await expect(service.totals(userId, 2026)).resolves.toMatchObject({ season: 2026, totalMatches: 3, goals: 4, wins: 2, cleanSheets: 2 });
       expect(statRepository.totalsFor).toHaveBeenCalledWith(new Types.ObjectId(userId), 2026);
+    });
+
+    it('adds tournament matches to every field and shows them on their own', async () => {
+      const userId = id().toString();
+      statRepository.totalsFor.mockResolvedValue({ totalMatches: 3, goals: 4, assists: 1, cleanSheets: 2, wins: 2, draws: 0, losses: 1 });
+      const t = { totalMatches: 2, goals: 1, assists: 2, cleanSheets: 1, wins: 1, draws: 1, losses: 0 };
+      tournamentStats.totalsFor.mockResolvedValue(t);
+
+      await expect(service.totals(userId, 2026)).resolves.toEqual({
+        userId, season: 2026, totalMatches: 5, goals: 5, assists: 3, wins: 3, draws: 1, losses: 1, cleanSheets: 3, tournaments: t,
+      });
+      expect(tournamentStats.totalsFor).toHaveBeenCalledWith(new Types.ObjectId(userId), 2026);
     });
   });
 });

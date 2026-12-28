@@ -16,21 +16,22 @@
 13. [Matches](#matches) — rotation, recording safely on a bad network
 14. [Referees](#referees)
 15. [Tournaments](#tournaments)
-16. [Stats](#stats) — includes the player rating
-17. [Voting — Player of the Session](#voting--player-of-the-session)
-18. [Badges](#badges)
-19. [Captains](#captains)
-20. [Wallet & Payments](#wallet--payments) — includes refund flow
-20a. [Monthly Passes](#monthly-passes) — 30-day pass for a monthly pitch
-21. [Banks](#banks)
-22. [Settings](#settings) — platform commission rate, minimum pool contribution
-23. [Location Billing](#location-billing) — owner transaction history & team payment validator
-24. [Notifications](#notifications)
-25. [Admin](#admin) — includes commission summary
-26. [Webhooks](#webhooks) — includes refund.* events
-27. [Universal / App Links](#universal--app-links)
-28. [Error Handling](#error-handling)
-29. [Types & Interfaces](#types--interfaces)
+16. [Teams](#teams) — teams that live on across tournaments
+17. [Stats](#stats) — includes the player rating
+18. [Voting — Player of the Session](#voting--player-of-the-session)
+19. [Badges](#badges)
+20. [Captains](#captains)
+21. [Wallet & Payments](#wallet--payments) — includes refund flow
+21a. [Monthly Passes](#monthly-passes) — 30-day pass for a monthly pitch
+22. [Banks](#banks)
+23. [Settings](#settings) — platform commission rate, minimum pool contribution
+24. [Location Billing](#location-billing) — owner transaction history & team payment validator
+25. [Notifications](#notifications)
+26. [Admin](#admin) — includes commission summary
+27. [Webhooks](#webhooks) — includes refund.* events
+28. [Universal / App Links](#universal--app-links)
+29. [Error Handling](#error-handling)
+30. [Types & Interfaces](#types--interfaces)
 
 ---
 
@@ -57,7 +58,7 @@ Signed-out users can browse (App Store guideline 5.1.1(v)). Only these `GET` rou
 
 | Area | Routes |
 |---|---|
-| Pitches | `GET /location/nearby`, `GET /location/:locationId` |
+| Pitches | `GET /location/nearby`, `GET /location/:locationId`, `GET /location/:locationId/availability` |
 | Tournaments | `GET /tournaments`, `GET /tournaments/:id`, `GET /tournaments/:id/stream` |
 | Sessions & schedules | `GET /sessions/nearby-sessions`, `GET /sessions/all`, `GET /sessions/by-location/:locationId`, `GET /sessions/:sessionId` |
 | Live scores | `GET /matches/matchups/:sessionId`, `GET /matches/details/:matchId`, SSE `GET /matches/stream/:matchId`, SSE `GET /matches/stream/session/:sessionId` |
@@ -67,7 +68,7 @@ A guest gets a **different, smaller response** from the same route. It never con
 | Guest view | Fields |
 |---|---|
 | Pitch | `_id, name, address, coordinates, pitchPhoto, pitchCondition, pitchSize, pitchMax, openingHour, closingHour, tier, pricingOption, pricePerHour, paymentPerPersonMonthly, tournamentHirePerHour, city, friendly, tournament` (prices in kobo; `tournamentHirePerHour` is display only) |
-| Session | `_id, location` (pitch view, or its id), `startTime, stopTime, timeDuration, playersPerTeam, matchType, status, inProgress, finished, isFull, maxNumber, memberCount, spotsLeft, paymentRequired, paymentMode, paymentTarget, paymentAmount, requiresPass` (monthly pitch: a pass is needed to join). No member list |
+| Session | `_id, location` (pitch view, or its id), `startTime, stopTime, timeDuration, playersPerTeam, matchType, status, phase, inProgress, finished, isFull, maxNumber, memberCount, spotsLeft, paymentRequired, paymentMode, paymentTarget, paymentAmount, requiresPass` (monthly pitch: a pass is needed to join). No member list |
 | Match | `_id, session, sequence, status, isStarted, matchType, teamOne/teamTwo { _id, name, playerCount }, teamOneScore, teamTwoScore, startedAt, endedAt, winner` (team id), `decidedBy, penaltyWinner, goals[{ team, at }]` (which team scored, never who) |
 | Tournament | The public snapshot (see [Tournaments](#tournaments)) — no organiser or owners |
 | Stream events | `score` (scores, and `latestScorer: { team }` only), `match_started`, `match_finished` (no referee), `heartbeat`. `referee_changed` is not sent to guests. The `connected` message has `userId: null` |
@@ -237,8 +238,9 @@ What to do with each notification type:
 | `SESSION_VOTE_OPEN` | Open the vote screen: `GET /votes/:sessionId` |
 | `SESSION_VOTE_RESULT` | Reload `GET /votes/:sessionId` — `result` is now filled in |
 | `BADGE_UNLOCKED` | Show the badge pop-up, then `POST /badges/:badgeId/seen` with `payload.badgeId` |
-| `TOURNAMENT_BOOKING_REQUEST` | Pitch owner: open the request (`payload.tournamentId`, `payload.bookingId`) and approve or decline (`POST /pitch-owner/tournament-bookings/:bookingId/approve` / `decline`). Also sent by email |
-| `TOURNAMENT_BOOKING_DECIDED` | Organiser: reload `GET /tournaments/:tournamentId`; if a pitch was declined the tournament is back in `DRAFT` (swap it and submit again). Also sent by email |
+| `TOURNAMENT_BOOKING_REQUEST` | Pitch owner: open the request (`payload.tournamentId`, `payload.bookingId`) and answer each day (`POST /pitch-owner/tournament-bookings/:bookingId/decide`, or `/approve` / `/decline` for all). Also sent by email |
+| `TOURNAMENT_BOOKING_DECIDED` | Organiser: an owner answered. Reload `GET /tournaments/:tournamentId` and check `approval`: answer suggested hours (`POST /tournaments/:id/suggestions`), ask another pitch for declined days (`POST /tournaments/:id/pitches`), or withdraw. Also sent by email |
+| `TOURNAMENT_BOOKING_UPDATE` | Pitch owner: the organiser accepted or turned down their suggested hours, or withdrew the request; reload their tournament bookings. Also sent by email |
 | `TOURNAMENT_OPEN` | Organiser: entries are open; reload `GET /tournaments/:tournamentId`. Also sent by email |
 | `TOURNAMENT_CANCELLED` | Pitch owner: the slot is free again; reload their tournament bookings. Also sent by email |
 | `SESSION_REMINDER`, `SESSION_BROADCAST`, `SESSION_CREATED`, `SESSION_CONFIGURED`, `SESSION_RESCHEDULED`, `ADMIN_BROADCAST`, verification types | Show as a banner / in the notification list; refresh the related screen if it's open |
@@ -337,6 +339,23 @@ Check if the server is running.
 200 OK
 "I-one server is up and running!"
 ```
+The process only: it stays `200` while the database is down (restarting the server doesn't help then).
+
+### GET /healthcheck/db
+Can the server use the database right now? For checking an outage (or an uptime monitor), **not** for container restarts.
+
+**Auth required**: No
+
+**Response** (answers within about 5 seconds):
+- `200` `{ "status": "ok", "database": "up", "primary": true, "latencyMs": 42 }`
+- `503` `{ "status": "down", "database": "down", "primary": false, "latencyMs": 5003 }`: no writable primary, so writes and normal reads fail.
+
+### Database down: `503 DATABASE_UNAVAILABLE` on any endpoint
+When the database can't be reached (e.g. no primary during an outage), any request answers within about 10 seconds with:
+```json
+{ "statusCode": 503, "code": "DATABASE_UNAVAILABLE", "message": "We can't reach our database right now. Please try again in a minute.", "path": "…", "timestamp": "…" }
+```
+**App:** show the message with a "Try again" button. Don't retry automatically in a loop: during an outage every attempt waits up to 10 seconds.
 
 ---
 
@@ -411,12 +430,14 @@ Register a new user account.
 - `position`: `"GK"` | `"DF"` | `"MF"` | `"FW"` | `"ST"` (one per player; `GK` and `FW` added for tournaments — forwards/wingers are `FW`, the striker `ST`)
 - `phoneNumber`: Nigerian format (`+234...`)
 - `avatar`: optional — upload first with `POST /user/avatar`, then include URL here
+- `location`: optional. The app asks for location permission after sign-up instead. If sent, it must be `{ "type": "Point", "coordinates": [lng, lat] }` (`type` may be left out). When it's left out or `null`, the account is stored with `coordinates: [0, 0]`, so **treat `[0, 0]` as "no saved location"**. Save one later with `PATCH /user/profile`. The server never reads a player's saved location: nearby pitches and sessions use the `lng`/`lat` sent with each request.
 - Registration automatically queues an email verification OTP. The OTP expires
   in 10 minutes and can be resent with `POST /user/verify-email/send`.
 
 **Success Response** `201 Created`: Full user document.
 
 **Error Responses**:
+- `400` — validation failed, including a malformed `location` (e.g. `{}`, empty or out-of-range coordinates)
 - `409` — email, phone number, or nickname already registered
 
 ---
@@ -522,7 +543,11 @@ Update the authenticated user's profile.
 
 **Success Response** `200 OK`: Updated user document (password cleared).
 
+**Field Notes**:
+- `location`: same shape and check as at sign-up. This is how the app saves the player's location after "Use my location".
+
 **Error Responses**:
+- `400` — validation failed, including a malformed `location`
 - `409` — nickname already taken
 
 ---
@@ -586,6 +611,7 @@ Full URL: `DELETE {baseUrl}/user/account` (e.g. `https://…/i-one/user/account`
 - The email is freed: the same address can sign up again as a new account.
 - **A player's wallet balance goes back to their card first**: the most recent top-ups are refunded through Paystack (newest first, up to what each put in; the processing fee isn't returned), the wallet is debited, then deletion continues. Paystack takes a few days to land the refund. If Paystack can't take the refund right now: `503` `WALLET_REFUND_FAILED` — nothing changed, try again later. A player balance that didn't come from card top-ups: `400` asking them to contact support.
 - Saved bank accounts are deleted. The wallet (balance ₦0) is closed. A top-up paid on an old checkout page after deletion is refunded automatically, never credited. An owner's pitches are unlisted (`status: "inactive"`).
+- They leave every [team](#teams) they're in; a team they captain alone is archived.
 - Kept: wallet transactions, payments, match records and stats.
 - Any cookie issued before deletion stops working (`401`).
 - A confirmation email ("Your i-One account has been deleted") goes to the address the account had, saying what's kept. Deletion is immediate: Apple accepts that, and asks the app to tell people what's kept, so the confirm screen should say: "Your account and personal details will be deleted. Records of payments and games you played are kept without your name."
@@ -596,6 +622,7 @@ Full URL: `DELETE {baseUrl}/user/account` (e.g. `https://…/i-one/user/account`
 |---|---|---|
 | `IN_SESSION` | In a session that's still open and hasn't ended (a game that's over no longer counts) | "You must leave your current session before deleting your account" |
 | `IN_TOURNAMENT` | On a team in a tournament from submit until it ends (`PENDING_PITCH_APPROVAL` … `LIVE`) | "You are part of an active tournament ({name}). Leave or finish it before deleting your account" |
+| `CAPTAIN_OF_TEAM` | Captain of a [team](#teams) that has other players | "You're the captain of {team}. Hand the captaincy to another player before deleting your account." |
 | `ORGANISING_TOURNAMENT` | Organiser of a tournament from submit until it ends (`PENDING_PITCH_APPROVAL` … `LIVE`) | "You're running {name}. Finish or cancel it before deleting your account." |
 | `WALLET_BALANCE` | Owner: wallet balance above ₦0 (owners withdraw it; players' balances are refunded automatically, see above) | "You have ₦12,500 in your wallet. Withdraw it before deleting your account." |
 | `WITHDRAWAL_PENDING` | A withdrawal from the last 7 days that Paystack hasn't confirmed yet | "Your withdrawal of ₦5,000 is still being processed. Try again once it has arrived." |
@@ -1089,6 +1116,38 @@ Get all matches played at a specific location. Owner only.
 
 ---
 
+### GET /location/:locationId/availability?month=YYYY-MM
+A month of the pitch's **busy times**, for booking calendars (e.g. Create Tournament → Pitches). One call per month. Guest-readable: times only, no people.
+
+**Query:** `month` — `YYYY-MM`, from last month up to 12 months ahead.
+
+**Success Response** `200 OK`:
+```json
+{
+  "locationId": "…", "month": "2026-12", "timeZone": "Africa/Lagos",
+  "openingHour": "06:00", "closingHour": "23:00",
+  "busy": [
+    { "start": "2026-12-19T08:00:00.000Z", "end": "2026-12-19T10:00:00.000Z", "kind": "SESSION" },
+    { "start": "2026-12-25T16:00:00.000Z", "end": "2026-12-25T21:00:00.000Z", "kind": "TOURNAMENT" },
+    { "start": "2026-12-27T13:00:00.000Z", "end": "2026-12-27T15:00:00.000Z", "kind": "SESSION" }
+  ]
+}
+```
+- `busy` — everything holding the pitch at some point in the month, sorted by `start`. Times are UTC. `kind` is `SESSION` (any session not cancelled/refunded) or `TOURNAMENT` (a tournament that asked for or was given the pitch; one entry per held day). These are the same rules the server uses to refuse a clashing booking.
+- `openingHour` / `closingHour` — the pitch's hours (`null` if not set). A closing hour earlier than the opening hour means open overnight; the same for both means open 24 hours.
+- The server doesn't decide colours or clashes — **the app does**, from `busy`:
+  1. **Put each busy time on its day in `timeZone` (Africa/Lagos), not the phone's time zone.** `2026-12-19T08:00:00.000Z` is 19 Dec, 9:00–… in Lagos. A busy time that crosses midnight (e.g. 22:00–01:00) belongs to both days.
+  2. **Free:** no busy time that day. **Partly booked:** some busy time that day, but none overlapping the organiser's hours. **Clash:** a busy time overlaps the organiser's hours that day (`busyStart < theirEnd && busyEnd > theirStart`). Past days: before today in Lagos.
+     Example: the organiser wants 9 AM–6 PM. 27 Dec has a session 2–4 PM → **clash** ("Sun 27 Dec clashes with a session 2–4 PM"). 19 Dec has 9–11 AM; with hours 12–6 PM → **partly booked**.
+  3. The calendar is a preview: submitting still checks in the database and returns `409` naming any clash.
+- Up to date within seconds of any change (a session booked, rescheduled, cancelled or deleted; a tournament submitted, declined, cancelled or finished; new opening hours). Cached for speed, so call it freely — e.g. on every month swipe.
+
+**Organiser's own holds:** `&excludeTournament=<tournamentId>` leaves that tournament's holds out, so its approved days don't show as clashes while the organiser picks a replacement pitch. Only that tournament's organiser can use it (signed in; `403` otherwise). This call isn't cached.
+
+**Error Responses**: `400` invalid pitch id, `month` or tournament id · `403` `excludeTournament` by someone other than its organiser · `404` unknown pitch.
+
+---
+
 ## Owner Dashboard
 
 All dashboard endpoints require `IsOwnerGuard`.
@@ -1263,6 +1322,20 @@ A job runs every minute so no session is left hanging. **Players are never remov
 
 **Free and monthly-pass sessions are never auto-cancelled**, however few players join; they're just closed out after the end time. The session stream sends `cancelled` for automatic cancels too, so open screens update.
 
+### Upcoming, live and past sessions (`?when=` and `phase`)
+The session lists (`GET /sessions/all`, `GET /sessions/nearby-sessions`, `GET /sessions/by-location/:locationId`) take an optional `when` query parameter. **Leaving it out means `upcoming`**, so these lists never show sessions that have ended or been cancelled.
+
+| `when` | Returns |
+|---|---|
+| `upcoming` *(default)* | Still open (not completed, cancelled or refunded) and `startTime` is in the future. These are the only sessions a player can join |
+| `live` | Still open, `startTime` has passed and `stopTime` hasn't |
+| `past` | `stopTime` has passed, or the session is completed, cancelled or refunded |
+| `all` | Everything, any status or time |
+
+Any other value returns `400`. It's worked out from the server clock, not from `finished`, so a session leaves `upcoming` at kick-off and leaves `live` at `stopTime`, without waiting for the 30-minute close-out above. A captain tapping End, or an auto-cancel, moves it to `past` straight away. Drafts with no `startTime` are in none of `upcoming`, `live` or `past`.
+
+Every session in these lists, and `GET /sessions/:sessionId`, has a **`phase`** field: `"upcoming"`, `"live"`, `"ended"`, or `null` for a draft with no `startTime`. It uses the same rules at the moment of the response. Use it for badges ("Live now") instead of comparing times on the phone, whose clock may be wrong. On `nearby-sessions` it's on each match's `session`.
+
 ### GET /sessions/nearby-sessions
 Find active sessions near a coordinate.
 
@@ -1271,8 +1344,9 @@ Find active sessions near a coordinate.
 **Query Parameters**:
 - `lng` (number) — longitude
 - `lat` (number) — latitude
+- `when` (optional, default `upcoming`) — `upcoming`, `live`, `past` or `all`. See [Upcoming, live and past sessions](#upcoming-live-and-past-sessions-when-and-phase)
 
-**Success Response** `200 OK`: Array of match objects with populated session and location data.
+**Success Response** `200 OK`: Array of match objects with populated session and location data. Each `session` has a `phase`.
 
 ---
 
@@ -1286,6 +1360,7 @@ Get all sessions at a specific location on a given date, sorted by start time as
 
 **Query Parameters**:
 - `date` *(required)* — date in `YYYY-MM-DD` format (e.g. `2026-04-08`). This is a **Lagos calendar day**: sessions starting 00:00–23:59 Lagos time. A session is listed under the day it starts, so a 01:00 game in an overnight window shows under the next day.
+- `when` (optional, default `upcoming`) — `upcoming`, `live`, `past` or `all`. See [Upcoming, live and past sessions](#upcoming-live-and-past-sessions-when-and-phase). For the whole day's schedule, including games already played, pass `when=all`.
 
 **Success Response** `200 OK`:
 ```json
@@ -1299,30 +1374,31 @@ Get all sessions at a specific location on a given date, sorted by start time as
     "stopTime": "2026-04-08T12:00:00.000Z",
     "matchType": "friendly",
     "isFull": false,
-    "finished": false
+    "finished": false,
+    "phase": "upcoming"
   }
 ]
 ```
 
 **Notes**:
-- Returns an empty array `[]` if no sessions exist for that location on that date
-- Date range is evaluated in UTC (`00:00:00.000` → `23:59:59.999`)
+- Returns an empty array `[]` if no sessions match for that location on that date
 
 ---
 
 ### GET /sessions/all
-Get all non-finished sessions, paginated.
+Get sessions, newest first, paginated. By default only upcoming sessions (still open, not kicked off yet).
 
 **Auth required**: Optional — signed out gets the guest view (see [Guest access](#guest-access-signed-out)); signed in gets the full response below.
 
 **Query Parameters**:
 - `page` (number, default: 1)
 - `limit` (number, default: 6)
+- `when` (optional, default `upcoming`) — `upcoming`, `live`, `past` or `all`. See [Upcoming, live and past sessions](#upcoming-live-and-past-sessions-when-and-phase). `pagination.total` counts the same set
 
 **Success Response** `200 OK`:
 ```json
 {
-  "sessions": [ ...sessionDocuments ],
+  "sessions": [ ...sessionDocuments ],   // each with "phase"
   "pagination": { "page": 1, "limit": 6, "total": 30, "totalPages": 5 }
 }
 ```
@@ -1371,7 +1447,7 @@ Configure a session that was started. Only the session captain can call this.
 **Notes**:
 - `setNumber` is the number of **teams**. `minsPerSet` is the length of **one game**.
 - `rotationFormat` (optional, default `winner_stays`) — who plays next once a game ends:
-  - `winner_stays` — the winner stays on, the loser goes to the back of the queue.
+  - `winner_stays` — played **in team order**: Team 1 vs Team 2, the winner plays Team 3, that winner plays Team 4, and so on. The winner stays on and the loser goes to the back of the queue. Never shuffled.
   - `round_robin` — every team plays every other team in a fixed order, repeating until `stopTime`.
 - `winningDecider` (required) — how a **drawn** game is settled under `winner_stays`. Ignored for `round_robin`, where draws stay draws:
   - `penalties` — the end-match request must say who won the shootout.
@@ -1408,6 +1484,7 @@ Join an existing session as a member.
 ```
 
 **Notes**:
+- **Only before kick-off.** A session can be joined only while it's still open (not completed, cancelled or refunded) and its `startTime` is in the future. This is checked in the same database write as the free spot, so a cancel or the kick-off landing at the same moment can't let a player in.
 - **Players racing for the last spot are safe.** A player is only added if there's still room, checked in the same database write. If several tap Join at once, exactly enough get in and the rest get `400 Session is full`. Only the join that takes the last spot sets `isFull` and starts what happens next (below), so it runs once.
 - **Monthly pitch** (`requiresPass: true`): the player needs a [monthly pass](#monthly-passes) for this pitch covering the session's `startTime`. The pass used is recorded on the session (`passHolders: [{ userId, passId }]`) and never recomputed. Without one:
   ```json
@@ -1435,7 +1512,10 @@ Join an existing session as a member.
   - **PER_PERSON** (sessions created before pooling): a payment record is created for every member at the session's own `paymentAmount`
 
 **Error Responses**:
-- `400` — session is already full (including when another player took the last spot at the same moment, or the remaining spots are held for players buying a pass)
+- `400` `Session is full` — including when another player took the last spot at the same moment, or the remaining spots are held for players buying a pass
+- `400` `Session has already started` — kick-off has passed
+- `400` `Session is no longer open` — completed, cancelled or refunded
+- `400` `Session has not been configured yet` — no `maxNumber` or `startTime` yet
 - `402` `details.code: "PASS_REQUIRED"` — monthly pitch and no pass covering this session (see above)
 - `409` — user is already in this session
 
@@ -1453,7 +1533,7 @@ This is worked out from the sessions themselves, so it's right when a player is 
 ---
 
 ### GET /sessions/:sessionId
-Get a session with its members populated. If the session requires payment, each member includes a `paymentStatus` field for the paid/unpaid badge.
+Get a session with its members populated. If the session requires payment, each member includes a `paymentStatus` field for the paid/unpaid badge. Also has `phase` (`upcoming`, `live`, `ended` or `null`; see [Upcoming, live and past sessions](#upcoming-live-and-past-sessions-when-and-phase)).
 
 **Auth required**: Optional — signed out gets the guest view (see [Guest access](#guest-access-signed-out)); signed in gets the full response below.
 
@@ -1759,6 +1839,7 @@ Create team sets for a session. The number of sets equals the session's `setNumb
 
 **Error Responses**:
 - `403` — caller is not a member of this session
+- `402` — the session requires payment and isn't fully paid yet. Teams are made once it is (the pot is full, or every member has paid), the same as the automatic path
 - `400` — sets already exist for this session (safe to ignore if retrying after a slow auto-allocation — just call `GET /sets/:sessionId` instead), session has no `setNumber` configured, or session is not yet full
 - `404` — session not found
 
@@ -1844,17 +1925,19 @@ This catches a duplicate whatever caused it: a retry after a lost response, a ne
 The one thing this can't catch is a recorder who sees a goal already on screen and taps again on purpose — that is a real second goal as far as the server can tell. `events` (who recorded what, when), undo, and the review step for Referee-mode results cover it.
 
 ### POST /matches/matchup/:sessionId
-Create **game 1** of a session. Every later game is created automatically by `POST /matches/end/:matchId`, because who plays next depends on the result (see `rotationFormat` on session create). If the session requires payment, it must be fully paid first: every member has paid (PER_PERSON), or the pot is full (POOL — regardless of how many members contributed).
+Create **game 1** of a session. For `winner_stays` that's always Team 1 vs Team 2, with Team 3, Team 4, ... queued in order. Every later game is created automatically by `POST /matches/end/:matchId`, because who plays next depends on the result (see `rotationFormat` on session create). If the session requires payment, it must be fully paid first: every member has paid (PER_PERSON), or the pot is full (POOL — regardless of how many members contributed).
 
 Any number of teams from 2 up works, including odd counts.
 
-**Auth required**: Yes (JWT cookie)
+**Auth required**: Yes (JWT cookie). Only the session's members, the pitch owner or a super-admin.
 
 **Success Response** `201 Created`: An array containing the one created match (an array so older app builds keep working). The match has `sequence: 1`, `status: "SCHEDULED"` and `waiting` (the queue of team ids not playing this game, front first).
 
 **Error Responses**:
-- `402 Payment Required` — session requires payment and isn't fully paid yet (some members unpaid, or pot not full)
+- `402 Payment Required` — session requires payment and isn't fully paid yet (some members unpaid, pot not full, or payment hasn't opened because the session never filled)
 - `400 Bad Request` — teams already matched, or fewer than 2 teams
+- `403 Forbidden` — caller isn't a member of the session, its pitch owner or a super-admin
+- `404 Not Found` — session doesn't exist
 
 ---
 
@@ -2312,7 +2395,9 @@ How many sessions this person has refereed: distinct sessions with a finished ma
 
 ## Tournaments
 
-An organiser (any player) runs a tournament across one or more listed pitches, over **one or more days** (not necessarily consecutive). The organiser picks the format and pitches, each pitch owner approves the booking, then entries open.
+An organiser (any player) runs a tournament across one or more listed pitches, over **one or more days** (not necessarily consecutive). The organiser picks the format and pitches, **each pitch with its own days**; each pitch owner approves the booking, then entries open.
+
+**Deploying per-pitch days:** run `npm run migrate:tournament-pitch-days` **before** the new code goes live. It gives every existing booking its tournament's days, each with the booking's status, so existing tournaments behave as before. It is safe to re-run.
 
 **What money the app handles.** Only the **team entry fee**: each team pays it as a pool (any teammate pays any part, from their wallet or through Paystack — card, bank transfer and the other Paystack options). It is credited to the organiser **held** until they confirm teams, then it's theirs to spend or withdraw. See [Team entries](#team-entries). **Pitch hire and prizes are display-only**: each owner sets a tournament price per hour on their pitch, the app shows the total, and the organiser pays the owner directly. Prizes are whatever the organiser promises, handed out offline.
 
@@ -2321,17 +2406,18 @@ All amounts are kobo. All times in requests are **Lagos wall clock**; responses 
 ### Status flow
 
 ```
-DRAFT ──submit──▶ PENDING_PITCH_APPROVAL ──every owner approves──▶ OPEN
-  ▲                        │ any owner declines
-  └────────────────────────┘ (back to DRAFT: swap the pitch, submit again)
+DRAFT ──submit──▶ PENDING_PITCH_APPROVAL ──nothing waiting + every match fits──▶ OPEN
+  ▲                        │ organiser withdraws (POST /tournaments/:id/withdraw)
+  └────────────────────────┘ (back to DRAFT: every hold released)
 OPEN ──entries close──▶ TEAMS_LOCKED | AWAITING_DECISION ─▶ SCHEDULED ─▶ LIVE ─▶ COMPLETED
 any state before LIVE ──organiser cancels──▶ CANCELLED
 ```
 
 - A submit where every pitch is the organiser's own goes straight to `OPEN` (nothing to approve).
-- From submit until the tournament ends, its pitches are **held** for every tournament day: sessions can't be booked into those windows (`409`) and vice versa. A `DRAFT` or `CANCELLED` tournament holds nothing.
+- **While waiting for approval**, owners answer each day of their booking: approve, decline, or suggest other hours. A decline or a suggestion **doesn't** send the tournament back to draft. The organiser accepts or turns down suggested hours, asks another pitch for uncovered days, or withdraws to draft. Entries open by themselves once no day is waiting and every match fits on the approved days. See [Per-day approvals](#per-day-approvals).
+- From submit until the tournament ends, each pitch is **held** on its own `PENDING`, `APPROVED` and `SUGGESTED` days (a suggestion holds only the suggested hours). Sessions can't be booked into those windows (`409`) and vice versa. A `DRAFT` or `CANCELLED` tournament holds nothing.
 - Entries close at `entry.closesAt` (or earlier with `POST /tournaments/:id/close-entries` once every spot has a ready team). Teams that aren't ready are dropped and refunded. Every spot ready → `TEAMS_LOCKED`; fewer → `AWAITING_DECISION`: the organiser has 24 h to extend (`POST /tournaments/:id/extend`, back to `OPEN`) or cancel; no answer → cancelled and refunded automatically.
-- `SCHEDULED`, `LIVE` and `COMPLETED` are reached in later releases.
+- `TEAMS_LOCKED` → `SCHEDULED`: the organiser generates the fixtures and publishes the schedule once every pitch has a referee (see [Fixtures and referees](#fixtures-and-referees)). The first match started → `LIVE`; every match finished and none disputed → `COMPLETED` (see [Live results](#live-results)).
 - Who can see it: a `DRAFT` only its organiser; `PENDING_PITCH_APPROVAL` the organiser and the owners asked; everything else everyone, guests included.
 
 ### Formats
@@ -2363,7 +2449,7 @@ any state before LIVE ──organiser cancels──▶ CANCELLED
   "city": "Lagos",
   "format": "KNOCKOUT",
   "teamCount": 8,
-  "squadSize": 7,
+  "squadSize": null,
   "playersPerSide": 5,
   "matchLengthMin": 30,
   "changeoverMin": 10,
@@ -2376,8 +2462,13 @@ any state before LIVE ──organiser cancels──▶ CANCELLED
   "startsAt": "2026-11-21T13:00:00.000Z",
   "endsAt": "2026-11-21T16:00:00.000Z",
   "pitches": [
-    { "bookingId": "…", "locationId": "…", "name": "Lakowe Turf", "hirePerHour": 800000, "hireTotal": 2400000, "status": "APPROVED" },
-    { "bookingId": "…", "locationId": "…", "name": "Tiger Sports", "hirePerHour": 800000, "hireTotal": 2400000, "status": "APPROVED" }
+    { "bookingId": "…", "locationId": "…", "name": "Lakowe Turf", "hirePerHour": 800000, "hireTotal": 2400000, "status": "APPROVED",
+      "days": [
+        { "date": "2026-11-21", "startTime": "14:00", "mustFinishBy": "17:00",
+          "startsAt": "2026-11-21T13:00:00.000Z", "endsAt": "2026-11-21T16:00:00.000Z",
+          "status": "APPROVED", "askedStartTime": null, "askedMustFinishBy": null, "declineReason": null }
+      ] },
+    { "bookingId": "…", "locationId": "…", "name": "Tiger Sports", "hirePerHour": 800000, "hireTotal": 2400000, "status": "APPROVED", "days": [ … ] }
   ],
   "pitchHireTotal": 4800000,
   "pitchHireComplete": true,
@@ -2388,17 +2479,28 @@ any state before LIVE ──organiser cancels──▶ CANCELLED
   "decisionDeadline": null,
   "cancelledReason": null,
   "fundsReleased": false,
+  "approval": null,
   "teams": [
-    { "_id": "…", "name": "Lions", "status": "READY", "players": 3, "minPlayers": 2, "maxPlayers": 3, "pool": { "target": 600000, "paid": 600000 } }
+    { "_id": "…", "teamId": "…", "name": "Lions", "status": "READY", "players": 3, "minPlayers": 2, "maxPlayers": 3, "pool": { "target": 600000, "paid": 600000 } }
   ]
 }
 ```
 
-- `hireTotal` = Σ over days of (window hours × `hirePerHour`), fixed at submit; `null` when the owner has no price. `pitchHireTotal` adds up the known ones, leaving out declined pitches. `pitchHireComplete` is `false` when any pitch has no price, so T04 can say "plus pitches without a price". All display only; the app never charges them.
-- `pitches[].status`: `PENDING` (waiting for the owner), `APPROVED`, `DECLINED`.
+- **Each pitch has its own days** (`pitches[].days`): the days the organiser asked at that pitch, each decided on its own.
+  - `startTime`/`mustFinishBy`/`startsAt`/`endsAt` are the hours held now.
+  - `status` is `PENDING`, `APPROVED`, `DECLINED`, `SUGGESTED` (the owner offered other hours; `askedStartTime`/`askedMustFinishBy` then hold what was asked) or `RELEASED` (was approved, but every match on it was [postponed](#post-tournamentsidpostpone) to another day, so the pitch is free for sessions again).
+  - A pitch is held only on its `PENDING`, `APPROVED` and `SUGGESTED` days, and matches are only scheduled on its `APPROVED` days.
+- The top-level `days` are worked out from the pitches: per date, the earliest start to the latest finish across pitches. Use them for "when" labels; use `pitches[].days` for what each pitch does.
+- `hireTotal` = held hours of that pitch × `hirePerHour` (e.g. Sat 9–6 + Sun 12–6 at ₦8,000/h = 15 h = ₦120,000); `null` when the owner has no price. `pitchHireTotal` adds up the known ones, leaving out declined pitches. `pitchHireComplete` is `false` when any pitch has no price, so T04 can say "plus pitches without a price". All display only; the app never charges them.
+- `pitches[].status` sums up its days: `DECLINED` when no day is held, `PENDING` while any day is waiting for an answer, otherwise `APPROVED`.
 - Signed-in `GET /tournaments/:id` adds `organizer` (public fields, `null` if their account was deleted) and `isOrganiser`.
-- `teams`: the teams still in, in registration order — names, player counts and how much of the fee is paid, no people. On `GET /tournaments/:id` and every stream event; **not** on lists (`GET /tournaments`, `/mine`).
+- `teams`: the teams still in, in registration order — names, player counts and how much of the fee is paid, no people. `_id` is the entry (use it under `…/entries/:entryId`); `teamId` is the [team](#teams) that lives on (`null` only for entries not yet migrated). On `GET /tournaments/:id` and every stream event; **not** on lists (`GET /tournaments`, `/mine`).
 - `fundsReleased`: the organiser confirmed teams and the entry money was released to them.
+- `approval` (only while `PENDING_PITCH_APPROVAL`, otherwise `null`): `{ "pendingDays", "suggestedDays", "declinedDays", "fits" }`.
+  - `pendingDays`: days still waiting for an owner.
+  - `suggestedDays`: other hours waiting for the organiser's answer.
+  - `fits`: every match fits on the days not declined. Once nothing is waiting, that means the approved days. With `fits: false` and nothing waiting, show "Not enough pitch time: ask another pitch or day, or move back to draft".
+- `fixturesPublished`: the schedule is out (`SCHEDULED` or later). Then `fixtures` (on the detail page and every stream event) lists every match in play order, in the fixture shape below — no people — and `standings` the league table or group tables (see `GET /tournaments/:id/standings`; empty for a straight knockout).
 
 ---
 
@@ -2417,6 +2519,15 @@ How many pitches the settings need to finish on time (T03). Stateless and cheap 
 ```
 
 `groups` and `thirdPlaceMatch` as in create. `changeoverMin` defaults to 10. `pitchCount` (optional) is how many pitches are picked so far.
+
+Once pitches are picked with their own days, send `pitches` (same shape as create) instead of, or as well as, `days`. `pickedFits` then says whether every match fits on **exactly those pitches and their own days**, using the same scheduler as submit:
+```json
+{ "format": "KNOCKOUT", "teamCount": 8, "matchLengthMin": 30, "changeoverMin": 10,
+  "pitches": [
+    { "locationId": "<lakowe>", "days": [{ "date": "2026-12-19", "startTime": "14:00", "mustFinishBy": "17:00" }] },
+    { "locationId": "<tiger>",  "days": [{ "date": "2026-12-20", "startTime": "14:00", "mustFinishBy": "17:00" }] }
+  ] }
+```
 
 **Response `201`**
 ```json
@@ -2437,8 +2548,8 @@ How many pitches the settings need to finish on time (T03). Stateless and cheap 
 - A slot is the match plus changeover. Rounds fill the days in order, and a round can carry into the next day.
 - `options` lists 1 to max(8, `pitchCount`) pitches (at most 16). When an option doesn't fit, `finishAt` is when the last day would end if play ran over. T03's "With 1 pitch you'd finish at 6:40 PM" comes from this.
 - `minPitches` is `null` when nothing up to the cap fits.
-- Rest between a team's matches isn't counted, so show the result as "at least".
-- `400`: bad days (impossible date, the same date twice, overlapping days).
+- `options` assume every pitch plays every day, and leave out rest between a team's matches, so show them as "at least". They never say "fits" when submit would refuse.
+- `400`: bad days (impossible date, the same date twice at a pitch, overlapping days) or format settings.
 
 ### Picking pitches
 Pitches are picked exactly as for a session, from the normal pitch list (`GET /location/nearby`, `GET /location/search`, `GET /location/:locationId`). **Any listed pitch** can be picked; nothing extra is needed from the owner. On a pitch, `tournamentHirePerHour` (if the owner set one) is the price to show; `city` (if set) must match the tournament's city.
@@ -2452,42 +2563,48 @@ Create a `DRAFT` (T02–T04). Nothing is held and no owner is asked yet.
   "description": "optional",
   "format": "KNOCKOUT",
   "teamCount": 8,
-  "squadSize": 7,
   "playersPerSide": 5,
   "matchLengthMin": 30,
   "changeoverMin": 10,
   "thirdPlaceMatch": false,
-  "days": [{ "date": "2026-11-21", "startTime": "14:00", "mustFinishBy": "17:00" }],
   "city": "Lagos",
-  "pitchIds": ["<locationId>", "<locationId>"],
+  "pitches": [
+    { "locationId": "<lakowe>", "days": [
+      { "date": "2026-11-21", "startTime": "14:00", "mustFinishBy": "17:00" },
+      { "date": "2026-11-22", "startTime": "14:00", "mustFinishBy": "17:00" } ] },
+    { "locationId": "<tiger>", "days": [
+      { "date": "2026-11-21", "startTime": "14:00", "mustFinishBy": "17:00" } ] }
+  ],
   "entry": { "mode": "PER_TEAM", "amount": 1400000, "closesAt": "2026-11-19T20:00:00.000Z" },
   "prize": { "type": "WINNER_TAKES_ALL", "places": [{ "place": 1, "amount": 150000000 }] }
 }
 ```
-- **Days:** 1–14, in any order (they are sorted). A `mustFinishBy` at or before `startTime` runs past midnight. Each day must fit at least one slot and must sit inside every chosen pitch's opening hours.
+- **Pitches and their days** ("your playing days at Lakowe Turf"): each pitch lists its own days (1–14 each, any order). Pitches can share a date at different hours, or play on different dates. A `mustFinishBy` at or before `startTime` runs past midnight. Each day must fit at least one slot and sit inside **that** pitch's opening hours. At most 14 different dates in all.
+- **Older shape, still accepted for one release:** `pitchIds` + `days` means every pitch on every day. Send one shape or the other, not both (`400`).
 - **Entry:** `mode` is `FREE` (amount `0`) or `PER_TEAM`, where `amount` is per team and at least ₦100. When entries open, i-One's commission and the processing fee are added on top of each contribution, as for sessions. `closesAt` must be at least **2 hours** before the first day starts.
-- **Squad:** `squadSize` ≥ `playersPerSide`.
+- **Squad size:** there's none. Squads have no fixed size: at least `playersPerSide` to enter, up to a team's 30 players, and the captain can add players during the tournament ([Team entries](#team-entries)). Ask only for **players on the pitch** (`playersPerSide`). `squadSize` is deprecated: older apps may still send it (it must be ≥ `playersPerSide`); it's stored, never enforced, and the snapshot shows `null` when it wasn't sent.
 - **City:** one of the list below. It's where the tournament is listed (T01's chip). A picked pitch that has a city must be in this one (`400` "Wuse Arena is in Abuja, not Lagos"); pitches without a city are fine. The city can't change after submit.
-- **Pitches:** 1–16 listed pitches, no repeats, picked like a session's. Pitches with no owner, and the organiser's own, are approved straight away (there's nobody else to ask). If the owner hasn't set a tournament price, that pitch's `hirePerHour`/`hireTotal` are `null`. Show "Price not set — agree it with the owner".
+- **Pitches:** 1–16 listed pitches, each listed once with all its days, picked like a session's. Pitches with no owner, and the organiser's own, are approved straight away (there's nobody else to ask). If the owner hasn't set a tournament price, that pitch's `hirePerHour`/`hireTotal` are `null`. Show "Price not set — agree it with the owner".
 
 **Response `201`**: the snapshot plus `organizer` and `isOrganiser`.
-**Errors:** `400` with the first problem as `message` (e.g. "Entries must close at least 2 hours before the first day starts", "Lakowe Turf isn't open 22:00–02:00 (hours 06:00–23:00)", "Some of these pitches are not listed on i-One", "Wuse Arena is in Abuja, not Lagos").
+**Errors:** `400` with the first problem as `message` (e.g. "Entries must close at least 2 hours before the first day starts", "Lakowe Turf isn't open 22:00–02:00 on 2026-11-21 (hours 06:00–23:00)", "A pitch is picked twice — list each pitch once with all its days", "Some of these pitches are not listed on i-One", "Wuse Arena is in Abuja, not Lagos").
 
 ### PATCH /tournaments/:id
 Organiser only. Any field from create.
-- In `DRAFT` everything can change. Approvals already given are kept only if the days stay the same. A pitch declined for the same days stays `DECLINED`, so remove it or swap it.
+- In `DRAFT` everything can change. `pitches` replaces every pitch and its days; `pitchIds` and/or `days` alone (older shape) put every pitch on every day.
+- Decisions already given are kept **per day**: a day stays `APPROVED` (or `DECLINED`) if the same pitch is asked for the same date and hours. Remove or change a declined day before sending again.
 - After submit, until play starts, **only `name`, `description` and `prize` can change**; anything else gives `400`. Subscribers get `details.updated`.
 - `403` not the organiser; `409` the tournament changed meanwhile (e.g. it was just submitted). Refresh and retry.
 
 ### POST /tournaments/:id/submit
 T04 "Send for approval". Organiser only, `DRAFT` only. This step:
 1. Re-checks everything against now: the deadline and the first day are still ahead, and the pitches are still bookable at their current price (prices are fixed from here).
-2. Requires the chosen pitches to fit the schedule (as in the estimate). Prices are re-read from the pitches here and then fixed.
-3. Holds every pitch for every day in one transaction, the same way session booking works, so two bookings of the same pitch at the same moment can't both win.
+2. Requires every match to fit on the pitches and **their own days**: a dry run of the real fixture scheduler. Prices are re-read from the pitches here and then fixed.
+3. Holds each pitch on its own days only, in one transaction, the same way session booking works, so two bookings of the same pitch at the same moment can't both win. Sessions can still book a pitch on a day the tournament doesn't use it.
 4. Moves to `PENDING_PITCH_APPROVAL` (or straight to `OPEN`) and sends each owner a `TOURNAMENT_BOOKING_REQUEST` (in-app, push and email).
 
 **Errors:**
-- `400`: deadline passed / first day started / "This needs at least 2 pitches to finish on time …" / declined pitches still listed.
+- `400`: deadline passed / first day started / "This needs at least 2 pitches to finish on time …" (every pitch on the same days) or "Every match doesn't fit on these pitches and days — add a pitch or a day, …" / declined days still listed.
 - `409`: "Tiger Sports already has a session booked on 2026-11-21 between 14:00 and 17:00", or the pitch is held for another tournament.
 
 ### POST /tournaments/:id/cancel
@@ -2536,9 +2653,19 @@ Guest-readable; same visibility as `GET /tournaments/:id`. It sends `{"type":"co
 | `pool.updated` | a payment toward a team's fee (or a Paystack checkout expired) |
 | `team.confirmed` | a team became ready (fee paid, enough players) |
 | `details.updated` | also: the organiser confirmed teams (`fundsReleased` flips) |
-| `fixtures.published`, `match.updated`, `standings.updated`, `bracket.updated`, `schedule.shifted`, `awards.updated` | later releases |
+| `fixtures.published` | the schedule was published (status `SCHEDULED`, `fixtures` filled in) |
+| `match.updated` | a match started, a score changed, full time, a result confirmed / disputed / settled |
+| `bracket.updated` | a team moved on in the knockout |
+| `standings.updated` | a group or league result counted (or was disputed) |
+| `schedule.shifted` | the organiser pushed a pitch's matches back |
+| `schedule.postponed` | the organiser moved matches to another day (`postponed` on each fixture) |
+| `lineup.updated` | a captain submitted or changed a [team sheet](#team-sheets) |
+| `lineups.locked` | team sheets locked at their deadline (or at an early kick-off), missing ones filled in |
+| `status.changed` | also: `LIVE` (first match started), `COMPLETED` |
+| `awards.updated` | award voting opened (champions, runners-up, Golden Boot decided) or closed (results in) |
 
 - Every event carries the **whole** snapshot. Replace what's on screen; never merge.
+- Once `COMPLETED`, the snapshot (and `GET /tournaments/:id`) has `awards`: `null` until voting opens, then `{ "status": "OPEN" | "CLOSED", "opensAt", "closesAt", "champion": "<teamId>", "runnerUp": "<teamId>", "goldenBoot": "<userId>" | null, "voted": [{ "award": "PLAYER_OF_TOURNAMENT", "winner": "<userId>" | null, "method": "VOTE" | "STATS" | "NOT_AWARDED" | null }] }`. `winner`/`method` stay `null` until voting closes. Before `COMPLETED` the field isn't there.
 - If you can't watch it (not found or not visible to you) or the stream is full, the response is still `200 text/event-stream`, with a single `event: error` (e.g. `Tournament not found`) and then the stream closes.
 - Guests share a cap of 1,000 connections across tournaments; each tournament allows 500.
 
@@ -2546,7 +2673,7 @@ Guest-readable; same visibility as `GET /tournaments/:id`. It sends `{"type":"co
 
 ### Team entries
 
-A captain registers a team (taking one of the `teamCount` spots) and shares its **code**; teammates join with it. Each team pays the entry fee as a **pool**: any teammate pays any part of it, from their **wallet** or by **card**, until it's covered. A team is **ready** when the fee is fully paid **and** it has at least `playersPerSide` players (at most `squadSize`). A player can be in only one team per tournament.
+Only a [team](#teams)'s **captain** can enter it: they pick the squad from the team's players (themselves included, at least `playersPerSide`, up to 30), and the entry takes one of the `teamCount` spots. Other players who open the tournament **ask their captain** ([Asking the captain](#asking-the-captain)); a player with no team creates one and becomes its captain. Each team pays the entry fee as a **pool**: any teammate pays any part of it, from their **wallet** or by **card**, until it's covered. A team is **ready** when the fee is fully paid **and** it has at least `playersPerSide` players. **Squads grow:** there's no fixed squad size (a team holds 30 players at most), and the captain can add the team's players to the squad until the last match. A player can be in only one team per tournament.
 
 **What a share costs** (entry ₦6,000 per team, a ₦2,000 share, 15% commission):
 
@@ -2569,21 +2696,42 @@ The ₦2,000 goes to the organiser **held**: shown in their wallet as `heldBalan
 
 A player who leaves a team doesn't get their share back: it stays in the team's pool.
 
-#### POST /tournaments/:id/teams
-`{ "name": "Lions" }` → **`201`** my team (see `GET …/teams/mine`). The caller is the captain.
-- `400 ENTRIES_CLOSED` · `409 TOURNAMENT_FULL` (every spot taken — two captains racing for the last spot: one wins) · `409 ALREADY_IN_TEAM`.
+**For the app (tournament page, signed in):**
+- No team yet → "Create a team" (`POST /teams`), then enter it as its captain.
+- Captain of a team not entered → "Enter with my team": pick the team, tick the squad ("Pick at least 5 · add subs any time": min `playersPerSide`), `POST …/entries`, then pay.
+- Player (not captain) of a team not entered → "Only captains can enter" + "Ask {captain} to enter {team}" (`POST …/entry-requests`).
+- The captain sees requests in their notifications and on `GET /teams/:teamId/entry-requests`: "Enter team" (the enter flow) or "Not this time" (`…/decline`).
 
-#### POST /tournaments/:id/teams/join
-`{ "code": "K7PQ2M" }` (any case) → **`201`** my team.
-- `404` wrong code · `409 TEAM_FULL` (already `squadSize` players) · `409 ALREADY_IN_TEAM` · `400 ENTRIES_CLOSED`. Joining a team you're already in returns it.
+**Paths:** the entry endpoints are under `/tournaments/:id/entries`. The old `/tournaments/:id/teams/…` paths still work for one release (same behaviour, `:teamId` = the entry id) and will be removed.
 
-#### GET /tournaments/:id/teams
-Guest-readable. `[{ "_id", "name", "status", "players", "minPlayers", "maxPlayers", "pool": { "target", "paid" } }]` — no people.
+#### POST /tournaments/:id/entries
+Captain of the team: `{ "teamId": "…", "playerIds": ["…", "…"] }` → **`201`** my entry (see `GET …/entries/mine`). Closes the team's open [request](#asking-the-captain).
+- `403 CAPTAIN_ONLY` · `400 CAPTAIN_NOT_IN_SQUAD` · `400 NOT_A_PLAYER` (someone isn't in the team) · `400 SQUAD_TOO_SMALL` (fewer than `playersPerSide`)
+- `409 TEAM_ALREADY_ENTERED` · `409 PLAYER_IN_OTHER_ENTRY` `{ players: [ids] }` — someone picked is already in another team in this tournament; the message names them
+- `409 TOURNAMENT_FULL` (two captains racing for the last spot: one wins) · `400 ENTRIES_CLOSED` · `404` unknown or archived team.
+- The entry is `FORMING` until the fee is paid (free tournaments: `READY` straight away). A squad holds at most 30 (`409 TEAM_FULL` when adding past that).
 
-#### GET /tournaments/:id/teams/mine
+#### PATCH /tournaments/:id/entries/:entryId/squad
+Captain, from entry until the last match (`OPEN`, `AWAITING_DECISION`, `TEAMS_LOCKED`, `SCHEDULED`, `LIVE`): `{ "add": ["…"], "remove": ["…"] }` → **`200`** my entry. Afterwards: `400 TOURNAMENT_OVER`.
+- `add`: players of the team (`400 NOT_A_PLAYER`), not in another team in this tournament (`409 PLAYER_IN_OTHER_ENTRY`), up to 30 in the squad (`409 TEAM_FULL`). New people join the team first (invite link); the captain then adds them here. Each added player is told ("You're in the Lekki Lions squad").
+- `remove`: anyone but the captain (`400 CAPTAIN_CANNOT_LEAVE`). What they paid stays in the pool.
+- **While entries are open:** removes first, then adds. Short of `playersPerSide` → back to `FORMING`; enough again (and paid) → `READY`.
+- **After entries close:** adds first, then removes; the squad can never drop below `playersPerSide` (`400 SQUAD_TOO_SMALL`, nothing changes) and the entry's status doesn't change.
+- A player on a **locked** [team sheet](#team-sheets) of a match that hasn't finished can't be removed (`409 ON_A_TEAM_SHEET`); once that match is over they can.
+- `403 CAPTAIN_ONLY` for anyone else. Adding players never changes the fee (it's per team).
+- When someone joins a team that's in a running tournament, its captain gets "Seun joined Lekki Lions — add them to your Island Christmas Cup squad?" (`TOURNAMENT_ENTRY_UPDATE`, payload `{ tournamentId, entryId, teamId, userId }`), once per player per tournament. Joining a team never puts anyone in a squad by itself.
+
+#### POST /tournaments/:id/teams · POST /tournaments/:id/teams/join (deprecated)
+For older apps only. `POST …/teams` `{ "name": "Lions" }` registers a new team inside the tournament: it creates a [team](#teams) (city = the tournament's) with the caller as captain and enters it with just them. `POST …/teams/join` `{ "code": "K7PQ2M" }` joins an entry's squad (and its team) with the entry's code. Errors as before: `409 TOURNAMENT_FULL` · `409 ALREADY_IN_TEAM` · `409 TEAM_FULL` · `404` wrong code · `400 ENTRIES_CLOSED`.
+
+#### GET /tournaments/:id/entries
+Guest-readable. `[{ "_id", "teamId", "name", "status", "players", "minPlayers", "maxPlayers", "pool": { "target", "paid" } }]` — no people.
+
+#### GET /tournaments/:id/entries/mine
+The entry whose squad you're in, or that you captain. `404` if neither.
 ```json
 {
-  "_id": "…", "name": "Lions", "status": "FORMING", "players": 3, "minPlayers": 2, "maxPlayers": 3,
+  "_id": "…", "teamId": "…", "name": "Lions", "status": "FORMING", "players": 3, "minPlayers": 2, "maxPlayers": 3,
   "pool": { "target": 600000, "paid": 400000 },
   "code": "K7PQ2M", "isCaptain": true,
   "left": 200000,
@@ -2593,16 +2741,16 @@ Guest-readable. `[{ "_id", "name", "status", "players", "minPlayers", "maxPlayer
   ]
 }
 ```
-`left` = still to pay; `inProgress` = in Paystack checkouts right now (others can't pay that part until it's paid or expires after 15 min). `404` if you're not in a team.
+`left` = still to pay; `inProgress` = in card checkouts right now (others can't pay that part until it's paid or expires after 15 min). `code` is only for older apps. `404` if you're not in a squad in this tournament.
 
-#### DELETE /tournaments/:id/teams/:teamId/players/:userId
-Leave (your own id) or, as captain, remove a player. Before entries close. The captain can't leave (`400 CAPTAIN_CANNOT_LEAVE`) — they withdraw the team.
+#### DELETE /tournaments/:id/entries/:entryId/players/:userId
+Leave the squad (your own id) or, as captain, remove a player. Same times and rules as `PATCH …/squad` (after entries close, never below `playersPerSide`: `400 SQUAD_TOO_SMALL`; not while on a locked team sheet: `409 ON_A_TEAM_SHEET`). The captain can't leave (`400 CAPTAIN_CANNOT_LEAVE`) — they withdraw the team.
 
-#### DELETE /tournaments/:id/teams/:teamId
-Captain only, before entries close. The team's spot frees up; every payment gets its **entry** back (commission kept). → `200 { "withdrawn": true }`.
+#### DELETE /tournaments/:id/entries/:entryId
+Captain only (`403` otherwise), before entries close. The team itself stays. The team's spot frees up; every payment gets its **entry** back (commission kept). → `200 { "withdrawn": true }`.
 
-#### GET /tournaments/:id/teams/:teamId/pay/quote?amount=200000
-Team members only. `amount` defaults to what's left (and is capped at it).
+#### GET /tournaments/:id/entries/:entryId/pay/quote?amount=200000
+Squad members only. `amount` defaults to what's left (and is capped at it).
 ```json
 {
   "left": 200000,
@@ -2614,7 +2762,7 @@ Team members only. `amount` defaults to what's left (and is capped at it).
 `card` is the price paid through the provider named in `provider` (any Paystack option: card, bank transfer…); the key keeps its name so current builds keep working. Show it as "Pay with Paystack".
 `wallet`/`card` are `null` when nothing is left.
 
-#### POST /tournaments/:id/teams/:teamId/pay
+#### POST /tournaments/:id/entries/:entryId/pay
 `{ "method": "WALLET" | "PROVIDER", "amount": 200000 }` — `amount` (kobo toward the fee) defaults to what's left.
 
 - **Wallet** → **`201`** `{ "status": "PAID", "reference", "quote": { … } }`, done at once.
@@ -2622,14 +2770,309 @@ Team members only. `amount` defaults to what's left (and is capped at it).
 
 Errors: `402 INSUFFICIENT_BALANCE` `{ shortfall }` (wallet short — top up or pay with Paystack; nothing is taken) · `409 MORE_THAN_LEFT` `{ left }` · `409 POOL_COVERED` (paid, or the rest is in a teammate's checkout) · `409 CHECKOUT_IN_PROGRESS` · `400 CONTRIBUTION_TOO_SMALL` (under ₦100 unless that's all that's left) · `400 ENTRIES_CLOSED` · `400 NOTHING_TO_PAY` (free tournament) · `403` not in the team.
 
+#### Asking the captain
+A player of a team asks its captain to enter it. One open request per team per tournament: anyone else who asks is added to it. The captain is notified (`TOURNAMENT_ENTRY_REQUEST`, push + in-app + email; at most once an hour per request). Entering the team (`POST …/entries`) closes the request.
+
+##### POST /tournaments/:id/entry-requests
+Player of the team: `{ "teamId": "…", "note": "We go win this one" }` (note optional, up to 200 characters; the first asker's is kept) → **`201`** the request:
+```json
+{
+  "_id": "…", "tournamentId": "…", "tournamentName": "Island Christmas Cup", "teamId": "…", "teamName": "Lekki Lions",
+  "askedBy": [ { "_id": "…", "firstName": "Seun", "lastName": "…", "nickname": "…", "avatar": "…" } ],
+  "note": "We go win this one", "status": "OPEN", "createdAt": "…"
+}
+```
+- `400 CAPTAIN_CAN_ENTER` (you're the captain) · `403 NOT_A_PLAYER` · `409 TEAM_ALREADY_ENTERED` · `400 ENTRIES_CLOSED` · `404` unknown or archived team.
+
+##### GET /teams/:teamId/entry-requests
+Captain (`403 CAPTAIN_ONLY` otherwise): open requests, for tournaments still taking entries → `[request]`.
+
+##### POST /tournaments/:id/entry-requests/:requestId/decline
+Captain: "Not this time" → **`201`** the request with `status: "DECLINED"`. Everyone who asked is told (`TOURNAMENT_ENTRY_REQUEST_DECLINED`). `409 REQUEST_CLOSED` if it was already answered; `403 CAPTAIN_ONLY`. Asking again later opens a new request.
+
 #### POST /tournaments/:id/close-entries
 Organiser. Every spot has a ready team → `TEAMS_LOCKED` now instead of waiting for `closesAt`. `400 TEAMS_NOT_READY` otherwise.
 
 #### POST /tournaments/:id/extend
 Organiser, `AWAITING_DECISION` only. `{ "closesAt": "2026-11-20T09:00:00.000Z" }` — in the future and at least 2 hours before the first match → back to `OPEN`.
 
-#### POST /tournaments/:id/teams/confirm
+#### POST /tournaments/:id/entries/confirm
 Organiser, `TEAMS_LOCKED`, once. Releases the held entry money to them → **`201`** `{ "released": 4800000 }`. Their wallet: `heldBalance` → `balance`, and it becomes `withdrawable`. `409` if already confirmed.
+
+---
+
+### Fixtures and referees
+
+Once teams are confirmed (`TEAMS_LOCKED`, `fundsReleased: true`) the organiser **generates the fixtures**: teams are seeded by their players' **average rating** (a player with no rating yet counts as 5.0; ties → registered first), drawn for the format, and put on the pitches and days. They can be generated again until the schedule is **published**, which needs an accepted referee on every pitch that has matches; publishing moves the tournament to `SCHEDULED` and tells every player their first match (`TOURNAMENT_SCHEDULE` notification).
+
+**How matches are drawn**
+- **Knockout:** standard bracket — 8 teams: 1v8, 4v5, 2v7, 3v6 (seeds 1 and 2 can only meet in the final). Not a power of 2 → the top seeds get byes and start in round 2 (no bye matches). Optional third-place match between the losing semi-finalists.
+- **League:** everyone plays everyone once (an odd count gives one team a rest each matchday).
+- **Groups → knockout:** groups filled in a snake (seeds 1..g into A..g, then back), round robin in each group; the knockout crosses groups (A1 v B2, B1 v A2; with 4 groups A1 v D2, B1 v C2 …).
+
+**How matches are timed:** each day is cut into slots of match length + changeover (30 + 10 → 14:00, 14:40, 15:20, 16:00 …), one per pitch. A match is never before the matches feeding it (a semi-final after both its quarter-finals; a knockout after all of its groups' matches) and, where the day allows, no team plays two slots in a row. Example — 8 teams, 2 pitches, 14:00–17:00: quarter-finals 14:00 and 14:40, semi-finals 15:20, final 16:00.
+
+**Fixture** (in `fixtures`, `GET …/fixtures`, `GET …/bracket`):
+```json
+{
+  "_id": "…", "stage": "QF", "round": 1, "order": 1, "label": "Quarter-final 1 · 1 v 8", "groupKey": null,
+  "teamOne": { "_id": "…", "name": "Lions", "seed": 1 }, "teamTwo": { "_id": "…", "name": "Hawks", "seed": 8 },
+  "teamOneFrom": null, "teamTwoFrom": null,
+  "pitch": { "bookingId": "…", "name": "Lakowe Turf" },
+  "slotStart": "2026-12-12T13:00:00.000Z", "slotEnd": "2026-12-12T13:30:00.000Z",
+  "postponed": null,
+  "status": "SCHEDULED", "score": { "teamOne": 0, "teamTwo": 0 }, "winner": null, "hasReferee": true,
+  "lineupDueAt": "2026-12-12T12:30:00.000Z", "lineupStatus": { "teamOne": "IN", "teamTwo": "MISSING" }
+}
+```
+`stage`: `GROUP`, `LEAGUE`, `R32`, `R16`, `QF`, `SF`, `THIRD`, `FINAL`. A side not known yet is `null` with `…From` saying where it comes from: `{ "matchId", "result": "WINNER" | "LOSER" }` or `{ "groupKey": "A", "place": 1 }`. `lineupDueAt` is kick-off − 30 minutes; `lineupStatus` per side is `MISSING` (no sheet yet), `IN` (submitted, still changeable) or `FINAL` (locked) — see [Team sheets](#team-sheets). `postponed` is `null`, or — once the organiser [postponed](#post-tournamentsidpostpone) the match to another day — `{ "from": "<first kick-off, ISO>", "at": "<when it was postponed>", "reason": "Rain" | null }`: show a red **Postponed** tag and `from` → `slotStart` (`slotStart` is always the new time; `from` stays the original kick-off if it's postponed again).
+
+#### POST /tournaments/:id/fixtures/generate
+Organiser, `TEAMS_LOCKED`. → **`201`** `{ "seeds": [{ "teamId", "name", "seed", "avgRating" }], "fixtures": [fixture] }`. Again = replaced. `400 TEAMS_NOT_CONFIRMED` (confirm teams first) · `409 SCHEDULE_DOES_NOT_FIT` (add a pitch, a day or more time).
+
+#### POST /tournaments/:id/schedule/publish
+Organiser. → **`201`** `{ "status": "SCHEDULED", "fixtures": [fixture] }`. Each match gets its pitch's first accepted referee. `400 NO_FIXTURES` · `400 REFEREES_MISSING { pitches: [bookingId] }`.
+
+#### GET /tournaments/:id/fixtures
+Guest-readable. `{ "published": true, "fixtures": [fixture] }`. Before publishing, everyone but the organiser gets `{ "published": false, "fixtures": [] }`; the organiser sees the draft.
+
+#### GET /tournaments/:id/bracket
+Guest-readable. Knockout matches by round: `{ "published", "rounds": [{ "round": 1, "stage": "QF", "matches": [fixture] }] }`.
+
+#### GET /tournament-matches/:matchId
+Guest-readable once published. One fixture; signed-in viewers also get `referee: { _id, mode, user, guestName }`.
+
+**Referees — as for sessions.** Each pitch has its referees; a pitch's referee covers its matches. Two ways, the same as session referees:
+- **On their own phone:** the organiser invites an i-One user → push `REFEREE_INVITE` (`payload.tournamentId`, `refereeId`) → they accept or decline.
+- **On someone's phone (`CAPTAIN_DEVICE`):** the **organiser or a captain** adds a guest by name and phone; accepted at once, and the guest records on that phone. A phone number that belongs to an i-One account links to it. The number is never returned and is deleted 30 days after the tournament ends.
+- Nobody playing in the tournament can referee it. Several referees per pitch are fine (backups).
+
+#### POST /tournaments/:id/referees/invite
+Organiser. `{ "bookingId": "…", "userId": "…" }` → **`201`** referee entry (`mode: "OWN_PHONE"`, `status: "INVITED"`). `400` a player in the tournament / already on the list.
+
+#### POST /tournaments/:id/referees/device
+Organiser or a captain. `{ "bookingId": "…", "guestName": "Musa", "guestPhone": "+234 803 999 1234" }` → **`201`** entry (`mode: "CAPTAIN_DEVICE"`, `status: "ACCEPTED"`, `deviceOwner`). `403` anyone else.
+
+#### POST /tournament-referees/:refereeId/accept · /decline
+The invited user. `409` if already answered.
+
+#### GET /tournaments/:id/referees
+The organiser, captains and referees. Entries: `{ _id, bookingId, pitchName, mode, status, user, guestName, deviceOwner, respondedAt }` (`user`/`deviceOwner` with public fields).
+
+#### DELETE /tournaments/:id/referees/:refereeId
+Organiser, until the schedule is published (afterwards swap the match's referee).
+
+#### PUT /tournament-matches/:matchId/referee · DELETE …/referee
+`{ "refereeId": "…" }` — as `PUT /matches/:matchId/referee` for sessions: the organiser or the match's current referee swaps in another accepted referee of the same pitch (or removes it). Each change is kept in the match's referee history.
+
+#### GET /tournament-referees/mine
+Everything you referee (own phone, or guests on your phone), with the tournament's name and status.
+
+---
+
+### Team sheets
+
+Before every match each captain picks their **team sheet** from the squad: exactly `playersPerSide` **starters** and any number of **subs** (zero is fine). The sheet is due **30 minutes before kick-off** (`lineupDueAt`); until then the captain can change it as often as they like. Moving a match moves its deadline.
+
+- **Reminders** to a captain whose sheet isn't in (`TOURNAMENT_LINEUP_REMINDER`, payload `{ matchId, entryId }`): when the schedule is published (or when a knockout team becomes known), 24 hours before (also by email), 2 hours before, and 45 minutes before ("15 minutes left"). Each is sent once; only the latest one due is sent.
+- **When a sheet is in or changes:** SSE `lineup.updated`, and every player of **both** squads gets "Lekki Lions' team sheet is in" / "…changed their team sheet" (`TOURNAMENT_LINEUP`, payload `{ matchId }`, push + in-app), at most once per team per 10 minutes. Sheets aren't hidden from the other team.
+- **At the deadline** the sheets lock (SSE `lineups.locked`). A missing sheet is **filled in**: the team's last sheet in this tournament (`source: "AUTO_LAST"`, keeping only players still in the squad and topping up the starters from its subs, then squad order), or for its first match the squad in order — captain first, then the order players were added (`"AUTO_SQUAD"`: the first `playersPerSide` start, the rest are subs). The captain and the organiser are told when a sheet was filled in. Every player on a locked sheet hears "You're starting vs Ajah Juniors" or "You're on the bench vs Ajah Juniors" (`TOURNAMENT_LINEUP`).
+- **Kicking off early** (`POST /tournament-matches/start/:matchId`) locks both sheets first, the same way.
+- **Rescheduled** (`reschedule-from` or `postpone`) to a deadline that's still ahead: locked sheets open again (`lineupStatus: "IN"`), and lock again at the new deadline.
+- **After the deadline only the referee changes who plays** (see [Substitutions](#substitutions-and-no-show-swaps)): a no-show swap before kick-off, and rolling subs during the match.
+- **What the sheet decides:** a player **appears** if they started or came on. Only they can be recorded as scorer or assist (`400` otherwise), and only they get the match in their stats (appearance, result, clean sheet). A sub who never came on gets nothing. Team awards (champions, runners-up) still go to **everyone in the squad**. Matches played before team sheets existed keep counting the whole squad.
+- A player on a locked sheet stays in the squad until that match is over (`409 ON_A_TEAM_SHEET`).
+
+A player in a sheet (`starters[]`, `subs[]`, `squad[]`): `{ "_id", "firstName", "lastName", "nickname", "avatar", "position" }`.
+
+#### GET /tournaments/:id/matches/:matchId/lineup
+Captain of a team in the match (`403 CAPTAIN_ONLY` otherwise). Their own sheet and the squad to pick from:
+```json
+{
+  "matchId": "…", "label": "Semi-final 1 · 1 v 4", "side": "teamOne", "entryId": "…",
+  "slotStart": "2026-12-12T13:00:00.000Z", "dueAt": "2026-12-12T12:30:00.000Z",
+  "status": "IN", "playersPerSide": 5,
+  "lineup": { "starters": [player], "subs": [player], "source": "CAPTAIN", "submittedAt": "…", "locked": false },
+  "squad": [player]
+}
+```
+`lineup` is `null` until a sheet is in. `squad` is in squad order (captain first).
+
+#### PUT /tournaments/:id/matches/:matchId/lineup
+Captain: `{ "starters": ["<userId>", …], "subs": ["<userId>", …] }` (`subs` optional) → **`200`** the same body as `GET …/lineup`.
+- `400 SCHEDULE_NOT_PUBLISHED` (tournament not `SCHEDULED`/`LIVE`) · `400 TEAMS_NOT_DECIDED` (both teams not known yet) · `403 CAPTAIN_ONLY`
+- `400 WRONG_STARTER_COUNT` (not exactly `playersPerSide`) · `400 NOT_IN_SQUAD` · `400 DUPLICATE_PLAYER` (listed twice, or as starter and sub)
+- `409 LINEUP_LOCKED` — less than 30 minutes to kick-off, the match has started, or the sheet is locked.
+
+#### GET /tournaments/:id/matches/:matchId/lineups
+Signed in. Both sheets as soon as each is in:
+```json
+{
+  "matchId": "…", "label": "…", "slotStart": "…", "dueAt": "…",
+  "teamOne": { "entryId": "…", "name": "Lekki Lions", "status": "FINAL", "starters": [player], "subs": [player], "source": "CAPTAIN", "submittedAt": "…", "locked": true },
+  "teamTwo": { "entryId": "…", "name": "Ajah Juniors", "status": "MISSING" }
+}
+```
+A side whose team isn't known yet is `null`; a side with no sheet has only `entryId`, `name`, `status`.
+
+#### GET /tournaments/:id/lineups/pending
+Organiser (`403 ORGANISER_ONLY` otherwise). Upcoming matches still missing a sheet: `[{ "matchId", "label", "slotStart", "dueAt", "missing": [{ "entryId", "name" }] }]`, by kick-off.
+
+**For the app:**
+- Match page (captain, before `dueAt`): "Pick your team" → `GET …/lineup`, tick exactly `playersPerSide` starters, the rest optional as subs, `PUT …/lineup`. Show a countdown to `dueAt`; after it (or `status: "FINAL"`), read-only.
+- Match page (everyone signed in): both sheets from `GET …/lineups`; refresh on `lineup.updated` / `lineups.locked`.
+- Fixture lists: a "sheet in / missing" badge from `lineupStatus`.
+- Organiser: "Team sheets missing" from `GET …/lineups/pending`.
+
+---
+
+### Live results
+
+Matches are recorded **exactly like session matches**: the same paths after `/tournament-matches`, the same request bodies and the same answers as `/matches/...`, so the session referee screen works for both. Who may record: the match's referee (on their own login, or the phone owner's login for a guest on someone's phone) — or the organiser taking over, if they aren't playing.
+
+| Session | Tournament |
+|---|---|
+| `POST /matches/start/:matchId` | `POST /tournament-matches/start/:matchId` |
+| `POST /matches/goal-scorer/:matchId` | `POST /tournament-matches/goal-scorer/:matchId` |
+| `PUT /matches/increment-score/:matchId?team=` | `PUT /tournament-matches/increment-score/:matchId?team=` |
+| `PUT /matches/decrement-score/:matchId?team=` (undo) | `PUT /tournament-matches/decrement-score/:matchId?team=` |
+| `POST /matches/end/:matchId` | `POST /tournament-matches/end/:matchId` |
+| `POST /matches/:matchId/confirm` · `/dispute` | `POST /tournament-matches/:matchId/confirm` · `/dispute` |
+| `GET /matches/stream/:matchId` (SSE) | `GET /tournament-matches/stream/:matchId` (SSE, guest OK) |
+
+- Every score change sends `eventId` (one per tap, reused on retries) and `expectedScoreVersion`; a retry returns the current match, a phone that missed a change gets **`409`** with `{ scoreVersion, teamOneScore, teamTwoScore }` — see "Recording safely on a bad network". Undo takes back the latest goal and its scorer.
+- Answers are the match with `teamOne` / `teamTwo` (name, captain, players' public fields), `goalScorers` (named), scores, `scoreVersion`, `status`, `resultStatus`.
+- **Start:** both teams known (`400 TEAMS_NOT_DECIDED`), and no result feeding it disputed (`409 FEEDER_DISPUTED`). Starting locks both [team sheets](#team-sheets) (filling in a missing one). The first match started makes the tournament `LIVE`.
+- **Scorers:** only players who have appeared for that side so far (started, or came on — even if since subbed off) can be the scorer or the assist; for a match with no sheet (played before team sheets), anyone in the squad.
+- **Full time:** a **knockout** draw needs `penaltyWinner` (`400 PENALTY_WINNER_REQUIRED`; penalty goals never touch the score); a group or league draw stands; `penaltyWinner` on a non-draw → `400 PENALTIES_NOT_NEEDED`.
+- Match stream events (same shapes as sessions, with `tournamentId`): `score`, `match_started`, `match_finished`, `referee_changed`, and (tournaments only) `substitution` — see below.
+- Answers also carry `onPitch: { "teamOne": [userId], "teamTwo": [userId] }` (who's on the pitch now, from the team sheet and substitutions) and `substitutions` (see below).
+
+#### Substitutions and no-show swaps
+Recorded by the match's referee (or the organiser taking over) — the same people who record goals. One change is always **one player off and one on, same team**, so a side keeps `playersPerSide` on the pitch. Players come from the side's **locked** [team sheet](#team-sheets); the squad's other players can't come on.
+
+- **Rolling subs (during the match):** a player who went off can come back on, any number of times.
+- **No-show swap (before kick-off, after the 30-minute deadline):** a starter who hasn't turned up goes to the bench and one of the sheet's subs starts instead. The sheet itself changes, so it shows who actually started.
+- Example, 5-a-side: Ada, Bola, Chi, Dayo, Ese start; Femi, Gbenga on the bench. Ese doesn't come → swap Ese for Femi. 12': Bola off, Gbenga on. 20': Chi off, Bola back on. **Appearances:** Ada, Bola, Chi, Dayo, Femi, Gbenga (not Ese).
+- Every change sends a new `eventId` (one per tap, reused on retries): a retry returns the match unchanged. Two phones changing the same match at once: one wins, the other gets `409 SUBS_CHANGED` with `{ onPitch }`.
+- **Reason (optional):** each change can say why the player went off, `"reason": "INJURY"` or `"TACTICAL"`. Leave it out if the referee doesn't say. Example: 12', Bola off injured → `{ "off": "<Bola>", "on": "<Gbenga>", "reason": "INJURY" }`.
+- Each change → match stream `{ "type": "substitution", "matchId", "tournamentId", "kind": "SUB" | "SWAP", "team", "off", "on", "reason": "INJURY" | "TACTICAL" | null, "undone": false, "onPitch": { "teamOne": [...], "teamTwo": [...] } }` and tournament SSE `match.updated`.
+- The match's `substitutions`: `[{ "eventId", "kind", "team", "off", "on", "reason"?: "INJURY" | "TACTICAL", "undoneBy"?: "<eventId>", "recordedByUser", "referee", "at" }]`, in order (player ids; names are in `teamOne.players` / `teamTwo.players`).
+
+##### POST /tournament-matches/:matchId/substitutions
+Match `LIVE`: `{ "eventId": "sub-7f3a9c2e", "team": "teamOne", "off": "<userId>", "on": "<userId>", "reason": "INJURY" }` (`reason` optional: `INJURY` | `TACTICAL`) → **`201`** the match.
+- `400` invalid `reason` · `400 MATCH_NOT_LIVE` · `400 NO_TEAM_SHEET` · `400 NOT_ON_PITCH` (`off` isn't on now) · `400 NOT_ON_BENCH` (`on` isn't on this sheet, or is already on) · `400 SAME_PLAYER` · `403` not the referee/organiser · `409 SUBS_CHANGED`.
+
+##### PUT /tournament-matches/:matchId/substitutions/undo
+Match `LIVE`: `{ "eventId": "undo-1b2c3d4e", "team": "teamOne" }` → **`200`** the match. Takes back that team's latest substitution (it stays in the list with `undoneBy`; the player who came on doesn't count as having appeared through it). `400 NOTHING_TO_UNDO` · `400 MATCH_NOT_LIVE`.
+
+##### POST /tournament-matches/:matchId/swaps
+Match `SCHEDULED`, sheet locked: `{ "eventId": "swap-9e8d7c6b", "team": "teamOne", "off": "<starter>", "on": "<sub on the sheet>", "reason"?: "INJURY" | "TACTICAL" }` → **`201`** the match. `409 LINEUP_NOT_LOCKED` (before the deadline the captain changes the sheet) · `400 MATCH_STARTED` (record a substitution instead) · `400 NOT_ON_PITCH` (`off` isn't a starter) · `400 NOT_ON_BENCH` (`on` isn't one of the sheet's subs) · `400 SAME_PLAYER` · `403`.
+
+**For the app (referee screen):** show each side's `onPitch` and its bench (the sheet's other players). Before kick-off, a "Didn't turn up?" swap on each starter; while live, tap a player on the pitch then one on the bench to sub; "Undo last sub" per team. Refresh on the `substitution` stream event.
+
+**Moving on.** A knockout winner (the loser, for third place) is written into the next match as soon as the result is in. A group's places fill the knockout once every match of the group is finished and none is disputed. Every match finished and none disputed → `COMPLETED`.
+
+**Review — 10 minutes after full time.**
+- A referee on their own phone (or the organiser) → `resultStatus: "CONFIRMED"`. A guest on a **captain's** phone → `"PENDING_CONFIRMATION"`: the **other** team's captain confirms (`POST …/confirm`); with no answer it's confirmed after 10 minutes.
+- Either captain can **dispute** within the 10 minutes (`POST …/dispute`) → `"DISPUTED"`, the organiser is notified. A disputed knockout result holds back the match it feeds; disputed group/league results don't count in the table until settled.
+
+#### POST /tournaments/:id/matches/:matchId/resolve
+Organiser. `{ "confirm": true }` or a correction `{ "teamOneScore": 2, "teamTwoScore": 1, "penaltyWinner"?: "teamOne" }` → `CONFIRMED`. A correction that changes who goes through moves the right team into the next match — `409 NEXT_MATCH_STARTED` if that match has already kicked off.
+
+#### POST /tournaments/:id/matches/:matchId/walkover
+Organiser, 10 minutes after kick-off time, match not started: `{ "winner": "teamOne" }` → finished 3–0 (`walkover: true`, confirmed, not disputable). `400 TOO_EARLY`.
+
+#### POST /tournaments/:id/reschedule-from/:matchId
+Organiser, when a match overruns: `{ "delayMin": 15 }` (1–240) pushes that match (if not started) and every later match on that pitch that day back. → `{ "moved": [{ "matchId", "label", "slotStart", "slotEnd" }] }`; their teams get a push. Team sheets locked at the old deadline open again if the new deadline is still ahead. `409 RESCHEDULE_TOO_LATE` (would end more than an hour after the day's finish) · `409 RESCHEDULE_CLASH` (a match would start before one feeding it ends — move that pitch too).
+
+#### POST /tournaments/:id/postpone
+Organiser, tournament `SCHEDULED` or `LIVE`. Moves unplayed matches to another day — a **whole day** or **picked matches** (send exactly one of `fromDate` / `matchIds`):
+```json
+{
+  "fromDate": "2026-12-18",
+  "matchIds": ["…"],
+  "toDate": "2026-12-19",
+  "startTime": "18:00",
+  "mustFinishBy": "21:00",
+  "reason": "Rain"
+}
+```
+- `fromDate`: every `SCHEDULED` match whose kick-off is that day (Lagos time). `matchIds` (1–200): each must be `SCHEDULED`.
+- Each match keeps its pitch. Per pitch, the moved matches keep their order and each takes the earliest free slot (match length + changeover) from `startTime`, skipping the slots of matches already on that day.
+- `toDate` already one of the pitch's days: its booked hours apply (`startTime` must be inside them; `mustFinishBy` is ignored). **Not one of its days:** `mustFinishBy` is required; the day is added to the booking (`APPROVED` — no owner approval, the pitch only has to be free of sessions and other tournaments, and inside its opening hours) and to the tournament's `days`.
+- `reason` (≤ 200 chars) is shown on the fixtures; a later postponement without one clears it.
+- Matches, the new day and everyone's notices are saved together (all or nothing). Team sheets locked at the old deadline open again if the new deadline is still ahead.
+
+→
+```json
+{
+  "moved": [{ "matchId": "…", "label": "Semi-final 1 · A1 v B2", "from": "2026-12-18T19:00:00.000Z", "slotStart": "2026-12-19T18:36:00.000Z", "slotEnd": "2026-12-19T18:50:00.000Z" }],
+  "newDay": { "bookingId": "…", "pitchName": "Discovery Park", "date": "2026-12-19", "startTime": "18:00", "mustFinishBy": "21:00" } | null,
+  "releasedDays": [{ "bookingId": "…", "pitchName": "Discovery Park", "date": "2026-12-18" }],
+  "callReferees": [{ "name": "Tunde", "phone": "0803…", "pitchName": "Discovery Park", "relayedTo": { "userId": "…", "name": "Ada" } | null }]
+}
+```
+- `releasedDays`: days the moved matches left with **no** match of the tournament on that pitch any more (played, live or to come). Each becomes `RELEASED`: the pitch is free for sessions again, the day leaves the tournament's `days`, and the owner is told. A day with a played match stays booked. Postponing onto a released day later adds it again (pitch checked free first).
+- `callReferees`: guest referees of moved matches. They have no account, so whoever's phone they referee on (`relayedTo`: the captain, or the organiser) gets a line asking them to pass it on. They're listed here too.
+
+**Notices** — one per person, whatever their roles (a captain who also lends their phone to a guest referee gets both lines in one message): every player on a moved team (`TOURNAMENT_SCHEDULE`, all their moved matches), referees with an account (`TOURNAMENT_SCHEDULE`), whoever's phone a guest referee uses, the pitch owner (`TOURNAMENT_BOOKING_UPDATE`, `payload.bookingId`, with any released day; not when the organiser owns the pitch) and the organiser (in-app + push only). Push, in-app and email are all outbox rows saved with the change and delivered/retried in the background (see [Notification delivery tracking](#notification-delivery-tracking-super-admin)). SSE: `schedule.postponed` with the full snapshot.
+
+Errors: `400` both or neither of `fromDate`/`matchIds` · no unplayed matches that day · `MATCH_NOT_SCHEDULED` (a picked match has started or finished) · new day without `mustFinishBy`, shorter than one slot, outside the pitch's opening hours, overlapping its other hours, or over 14 days · `startTime` outside an existing day's hours · `403` not the organiser · `404` unknown tournament or match · `409 RESCHEDULE_TOO_LATE` (a match would end after the day's finish) · `409 RESCHEDULE_CLASH` (a match would start before one feeding it ends, e.g. semis after the final — the message says which to move too) · `409 RESCHEDULE_TEAM_CLASH` (a team would play two matches at once) · `409 RESCHEDULE_IN_PAST` · `409` the pitch is booked that day (session or another tournament) · `409` a match changed meanwhile — refresh and retry.
+
+#### GET /tournaments/:id/standings
+Guest-readable once published. `{ "tables": [{ "groupKey": "A" | null, "rows": [{ "teamId", "name", "position", "played", "won", "drawn", "lost", "goalsFor", "goalsAgainst", "goalDifference", "points", "seed" }] }] }` — the league table (`groupKey: null`) or one per group; empty for a straight knockout. Win 3, draw 1; order: points → goal difference → goals scored → head-to-head among the teams still level → seed. Disputed results wait until settled.
+
+#### GET /tournaments/:id/stats
+Signed in (it names players). The tournament's player leaderboard — the Golden Boot race.
+```json
+{ "players": [{ "position": 1, "user": { "_id": "…", "firstName": "Ada", "lastName": "…", "nickname": "ada9", "avatar": "…", "position": "ST" }, "matches": 3, "goals": 4, "assists": 1, "cleanSheets": 0, "wins": 2 }] }
+```
+Order: goals → assists → fewer matches. Counted results only (same rules as player stats below: a disputed match drops out until settled; a walkover adds nothing). Players with no counted match aren't listed. `400` invalid id · `401` signed out · `404` unknown tournament.
+
+#### Awards
+When a tournament is `COMPLETED` and no result can still be disputed (the final's 10 minutes are over), award voting opens for **24 hours** (within a minute of the window ending).
+
+| Award | How |
+|---|---|
+| Champions (`TOURNAMENT_WINNER`) / runners-up (`TOURNAMENT_RUNNER_UP`) | Automatic: the final's winner and loser (penalties count); in a league, 1st and 2nd. Every player of the team gets it. |
+| Golden Boot (`GOLDEN_BOOT`) | Stats: most goals → most assists → fewer matches. Nobody scored → none. |
+| Player of the Tournament (`PLAYER_OF_TOURNAMENT`) | Vote. Shortlist: top 5 by goals + assists + clean sheets (then goals, assists, fewer matches). |
+| Best Goalkeeper (`BEST_GK`) | Vote. Shortlist: top 3 `GK`s by clean sheets, then fewest goals conceded per match. |
+| Best Defender (`BEST_DF`) | Vote. Shortlist: top 3 `DF`s by clean sheets, then goals + assists. |
+| Best Midfielder (`BEST_MF`) | Vote. Shortlist: top 3 `MF`s by goals + assists, then team wins. |
+
+- Positions are the players' profile positions when voting opens (then frozen). Shortlisted players must have played at least half their team's matches. A shortlist can be empty (e.g. no keeper) → that award is `NOT_AWARDED`.
+- **Voters:** every player of the tournament's teams, plus referees who refereed on their own account (a guest on someone's phone can't vote). One vote per award, never for yourself (teammates are fine), anonymous, final.
+- **Close:** if fewer than 40% of voters voted in an award, the shortlist's first (the stats leader) wins it — `method: "STATS"`. A tie in votes goes to the higher stats rank. Every award has at most one winner.
+- Pushes (in-app + push): `TOURNAMENT_AWARDS_OPEN` to every voter, `TOURNAMENT_AWARDS_REMINDER` 4 hours before close to voters with awards left, `TOURNAMENT_AWARDS_RESULT` when it closes. `payload: { tournamentId }`.
+- Every award won is on the winner's profile (`tournamentAccolades` on `GET /stats/:userId`).
+
+#### GET /tournaments/:id/awards
+Signed in. `404` until voting opens.
+```json
+{
+  "tournamentId": "…", "status": "OPEN", "opensAt": "…", "closesAt": "…",
+  "eligibleCount": 16, "minTurnout": 0.4, "isVoter": true,
+  "champion": { "teamId": "…", "name": "Lekki Lions" },
+  "runnerUp": { "teamId": "…", "name": "Ajah FC" },
+  "goldenBoot": { "user": { "_id": "…", "firstName": "Ada", "nickname": "ada9", "avatar": "…", "position": "ST" } },
+  "awards": [{
+    "award": "PLAYER_OF_TOURNAMENT", "name": "Player of the Tournament",
+    "votesCast": 9, "myVote": "<userId>" | null, "canVote": false,
+    "shortlist": [{ "user": { …public profile… }, "team": "Lekki Lions", "position": "ST", "matches": 3, "goals": 4, "assists": 1, "cleanSheets": 0, "conceded": 2, "wins": 3 }],
+    "result": null
+  }]
+}
+```
+- `awards` is always the four voted awards, in this order: `PLAYER_OF_TOURNAMENT`, `BEST_GK`, `BEST_DF`, `BEST_MF`. `shortlist` is in stats order. `champion`/`runnerUp`/`goldenBoot` can be `null`.
+- While open you see turnout (`votesCast`) and your own vote, never the tally. `canVote`: open, you're a voter, you haven't voted in that award, and someone other than you is on its shortlist.
+- After close (`status: "CLOSED"`), `result` is `{ "method": "VOTE" | "STATS" | "NOT_AWARDED", "winner": { …public profile… } | null, "votesCast": 9, "tallies": [{ "nominee": "<userId>", "votes": 5, "percent": 56 }] }`.
+
+#### POST /tournaments/:id/awards/vote
+Signed in. `{ "award": "BEST_GK", "nomineeId": "<userId>" }` → `201` with the same body as `GET /tournaments/:id/awards`.
+- Sending the same vote again (a retry) answers as the first time.
+- `400` voting closed (`VOTING_CLOSED`), voting for yourself, or the player isn't on that award's shortlist (also for an unknown `award`) · `403` not a voter · `404` voting hasn't opened · `409` you already voted differently in this award.
 
 ---
 
@@ -2663,20 +3106,173 @@ Owner only. Requests that were actually sent (a draft never sent doesn't show). 
   "bookingId": "…", "status": "PENDING",
   "pitch": { "locationId": "…", "name": "Lakowe Turf" },
   "hirePerHour": 800000, "hireTotal": 2400000, "decidedAt": null,
+  "days": [
+    { "date": "2026-11-21", "startTime": "14:00", "mustFinishBy": "17:00", "startsAt": "…", "endsAt": "…",
+      "status": "PENDING", "askedStartTime": null, "askedMustFinishBy": null, "declineReason": null }
+  ],
   "tournament": { "_id": "…", "name": "Lekki Super Cup", "status": "PENDING_PITCH_APPROVAL", "organizer": "<userId>", "days": [ … ] }
 }]
 ```
+`days` are the days asked **at this pitch** (what the Tournament Request screen lists); `tournament.days` covers every pitch.
 
-#### POST /pitch-owner/tournament-bookings/:bookingId/approve
-**Response `201`:** `{ "bookingId", "status": "APPROVED", "tournamentStatus": "OPEN" | "PENDING_PITCH_APPROVAL" }`. The last approval opens entries. Owners approving at the same moment are safe: the tournament opens exactly once. The organiser gets `TOURNAMENT_BOOKING_DECIDED`, and `TOURNAMENT_OPEN` when it opens.
-
-#### POST /pitch-owner/tournament-bookings/:bookingId/decline
+<a id="per-day-approvals"></a>
+#### POST /pitch-owner/tournament-bookings/:bookingId/decide
+The Tournament Request screen: answer **every day still waiting** on the booking in one call ("5 ✓ · 1 ✕ · 1 ⟲").
 ```json
-{ "reason": "optional" }
+{ "days": [
+  { "date": "2026-12-19", "decision": "APPROVE" },
+  { "date": "2026-12-20", "decision": "SUGGEST", "startTime": "12:00", "mustFinishBy": "18:00" },
+  { "date": "2026-12-25", "decision": "DECLINE", "reason": "Christmas Day" }
+] }
 ```
-**Response `201`:** `{ "bookingId", "status": "DECLINED", "tournamentStatus": "DRAFT" }`. The tournament goes back to `DRAFT`, which releases all its holds. The organiser swaps the pitch and submits again.
+- `APPROVE`: the day is agreed at the asked hours.
+- `DECLINE`: the day is freed; `reason` (optional, ≤ 300 chars) is shown to the organiser.
+- `SUGGEST`: other hours for that day (Lagos time). Only those hours stay held, and the rest of the day is free for sessions straight away. The organiser then accepts or turns them down. Suggested hours must:
+  - differ from what was asked;
+  - be inside the pitch's opening hours;
+  - fit at least one match slot;
+  - start at least 2 hours after entries close;
+  - not clash with a session or another tournament (`409` naming it).
 
-Errors for both: `403` not your pitch; `404` unknown booking; `409` already decided, or the tournament is no longer waiting for approval.
+**Response `201`:**
+```json
+{ "bookingId": "…", "status": "PENDING", "tournamentStatus": "PENDING_PITCH_APPROVAL",
+  "days": [
+    { "date": "2026-12-19", "startTime": "09:00", "mustFinishBy": "18:00", "status": "APPROVED", "askedStartTime": null, … },
+    { "date": "2026-12-20", "startTime": "12:00", "mustFinishBy": "18:00", "status": "SUGGESTED", "askedStartTime": "09:00", "askedMustFinishBy": "18:00", … }
+  ] }
+```
+- `status` is the booking's summary, so it stays `PENDING` while a suggestion waits.
+- `hireTotal` follows the held hours. In the example, 9 h + 6 h at ₦8,000/h is ₦120,000 instead of ₦144,000.
+- The organiser gets one `TOURNAMENT_BOOKING_DECIDED`, e.g. "Lakowe Turf: 1 day approved, new hours suggested for 1".
+- When this answer leaves nothing waiting and every match fits, entries open (`tournamentStatus: "OPEN"`, plus `TOURNAMENT_OPEN` to the organiser).
+- Two owners answering at the same moment are safe: neither overwrites the other, and the tournament opens exactly once.
+
+**Errors:**
+- `400`: a waiting day is missing ("Answer every day still waiting: 2026-12-20"), a day isn't waiting, or the suggested hours break a rule above.
+- `403`: not your pitch.
+- `404`: unknown booking.
+- `409`: already answered, the tournament isn't waiting for approval, or the suggested hours clash.
+
+#### POST /pitch-owner/tournament-bookings/:bookingId/approve · /decline
+"Approve all" and "Decline all": the same as `decide` with every waiting day approved, or declined with one optional `{ "reason" }`. The response is the same as `decide`. **A decline no longer sends the tournament back to draft**: the declined days are freed and the organiser decides what to do.
+
+#### POST /tournaments/:id/suggestions
+Organiser only, while `PENDING_PITCH_APPROVAL`. Answers owners' suggested hours.
+```json
+{ "responses": [{ "bookingId": "…", "date": "2026-12-20", "accept": true }] }
+```
+- `accept: true`: the day is agreed at the owner's hours. It stays `APPROVED` with `askedStartTime`/`askedMustFinishBy` showing what was asked.
+- `accept: false`: the day becomes `DECLINED` and is freed.
+- The owner gets `TOURNAMENT_BOOKING_UPDATE`. Entries open if nothing is left waiting and every match fits.
+
+**Response `201`:** the tournament (detail).
+
+**Errors:**
+- `400`: no suggestion waiting for that booking and date, or the same day answered twice.
+- `403`: not the organiser.
+
+#### POST /tournaments/:id/pitches
+Organiser only, while `PENDING_PITCH_APPROVAL`. Asks a pitch for more days, e.g. to cover a day another owner declined.
+```json
+{ "locationId": "<ajah>", "days": [{ "date": "2026-12-20", "startTime": "14:00", "mustFinishBy": "17:00" }] }
+```
+- A new pitch becomes a new booking.
+- A pitch already in the tournament gets the days added. A day it declined can be asked again.
+- It uses the same checks as submit:
+  - listed pitch, same city;
+  - inside opening hours;
+  - at least one slot long;
+  - at least 2 hours after entries close;
+  - no clash (`409`);
+  - at most 16 pitches and 14 dates.
+- The owner gets a `TOURNAMENT_BOOKING_REQUEST` for just those days. The organiser's own pitches are approved at once.
+- Use `GET /location/:id/availability?…&excludeTournament=<id>` to pick free days.
+
+**Response `201`:** the tournament (detail).
+
+**Errors:** `400` (e.g. "Lakowe Turf is already asked for 2026-12-19"), `403` not the organiser.
+
+#### POST /tournaments/:id/withdraw
+Organiser only, while `PENDING_PITCH_APPROVAL`. Back to `DRAFT`: every hold is released, and owners with held days get `TOURNAMENT_BOOKING_UPDATE` ("request withdrawn"). Edit and submit again; each day's approval or decline is kept if the same pitch, date and hours are sent again.
+
+**Response `201`:** the tournament (detail).
+
+**Errors:** `400` not waiting for approval; `403` not the organiser.
+
+## Teams
+
+A **team** lives on across tournaments: the same friends keep one team (name, badge, city, players, captain) and enter it in any tournament. Each time it enters a tournament, that tournament gets a **team entry** (see [Team entries](#team-entries)) with the squad, status and entry-fee pool for that tournament. A player can be in several teams.
+
+- Players join with the team's **invite code**, shared as `https://<link-domain>/teams/join/:code` (opens the app; see [Universal / App Links](#universal--app-links)). The code works for every tournament.
+- The **captain** edits the team, removes players, resets the code, hands over the captaincy and archives the team. The captain is always one of the players and can't leave (hand over first).
+- At most **30** players. Positions come from each player's profile.
+- Removing a player from the team doesn't take them out of a squad already entered in a tournament.
+
+`404` for an unknown or archived team. Captain-only actions by anyone else: `403` `details.code: "CAPTAIN_ONLY"`.
+
+### The team object
+```json
+{
+  "_id": "…", "name": "Lekki Lions", "logo": "", "colour": "#1E88E5", "city": "Lagos", "description": "Sunday ballers",
+  "captainId": "…", "isCaptain": true, "isPlayer": true,
+  "playerCount": 3, "maxPlayers": 30,
+  "players": [
+    { "_id": "…", "firstName": "Ada", "lastName": "…", "nickname": "…", "avatar": "…", "position": "MF", "isCaptain": true }
+  ],
+  "inviteCode": "K7PQ2M",
+  "tournaments": [
+    { "tournamentId": "…", "name": "Island Christmas Cup", "status": "OPEN", "entryId": "…", "entryStatus": "FORMING" }
+  ]
+}
+```
+- `inviteCode` only for the team's players.
+- `tournaments`: tournaments the team is entered in right now (active entries); `entryId` is the team entry's id under `/tournaments/:id/entries`.
+
+### POST /teams
+`{ "name": "Lekki Lions", "city": "Lagos", "colour": "#1E88E5", "logo": "https://…", "description": "…" }` → **`201`** the team. The caller is the captain and its first player.
+- `name` 2–40 characters; `city` one of the tournament cities (`Lagos`, `Abuja`, `Port Harcourt`, `Ibadan`, `Benin City`, `Kano`); `colour` a hex colour like `#1E88E5`; `description` up to 280 characters; `logo` a URL. Only `name` and `city` are required.
+
+### GET /teams/mine
+Teams I captain or play in, newest first: `[team]`.
+
+### GET /teams/:teamId
+The team. Signed-in users only (it lists players).
+
+### PATCH /teams/:teamId
+Captain: any of `name`, `city`, `logo`, `colour`, `description` → **`200`** the team.
+
+### GET /teams/invite/:code
+**Guest-readable** (the invite link opens this first). Any case.
+```json
+{ "_id": "…", "name": "Lekki Lions", "logo": "", "colour": "#1E88E5", "city": "Lagos", "playerCount": 3, "full": false }
+```
+Signed in, also `"captain": { "firstName", "lastName", "nickname", "avatar" }` and `"alreadyIn": false`. `404` if the code is wrong, was reset, or the team was archived.
+
+### POST /teams/join
+`{ "code": "K7PQ2M" }` (any case) → **`201`** the team. Joining a team you're already in returns it.
+- `404` wrong/reset code · `409 TEAM_FULL` (30 players).
+
+### DELETE /teams/:teamId/players/:userId
+A player leaves (their own id), or the captain removes someone →
+```json
+{ "removed": true,
+  "stillInSquads": [{ "tournamentId": "…", "name": "Discovery Park Tournament", "entryId": "…" }] }
+```
+Leaving the team doesn't take anyone out of a tournament squad the team is already in (the squad rules apply there: minimum size, locked team sheets). `stillInSquads` lists the running tournaments whose squad still has them (empty if none). **App:** show it, e.g. "Still in the Discovery Park squad. Remove them there too?", and remove with [`PATCH /tournaments/:id/entries/:entryId/squad`](#tournaments).
+- `400 CAPTAIN_CANNOT_LEAVE` · `403 CAPTAIN_ONLY` (removing someone else) · `404` not a player.
+
+### POST /teams/:teamId/captain
+Captain: `{ "userId": "…" }` → **`201`** the team. The new captain must be one of the players (`400 NOT_A_PLAYER`). They also become captain of the team's current tournament entries, and join those squads if they aren't in them yet (so they see the entry, its team sheets, and can manage or withdraw it). If a squad can't take them, nothing changes:
+- `409 CAPTAIN_IN_OTHER_ENTRY` they're already in another team in that tournament · `409 SQUAD_FULL` that squad has 30 players (remove someone first).
+
+### POST /teams/:teamId/invite/reset
+Captain → **`201`** `{ "inviteCode": "Q3MZ8T" }`. The old code and link stop working.
+
+### DELETE /teams/:teamId
+Captain: archive the team → `{ "archived": true }`. `409 TEAM_IN_TOURNAMENT` while it's entered in a tournament (withdraw first).
+
+---
 
 ## Stats
 
@@ -2713,11 +3309,15 @@ Any user's stats — public profile lookup, not scoped to the caller.
   "draws": 2,
   "losses": 4,
   "cleanSheets": 3,
-  "playerOfSessionAwards": 2
+  "tournaments": { "totalMatches": 3, "goals": 2, "assists": 1, "cleanSheets": 0, "wins": 2, "draws": 0, "losses": 1 },
+  "playerOfSessionAwards": 2,
+  "tournamentAccolades": { "TOURNAMENT_WINNER": 1, "TOURNAMENT_RUNNER_UP": 0, "GOLDEN_BOOT": 1, "PLAYER_OF_TOURNAMENT": 0, "BEST_GK": 0, "BEST_DF": 0, "BEST_MF": 0 }
 }
 ```
+- Every top-level number is **sessions + tournament matches** together. `tournaments` is the tournament part on its own (included in the top-level numbers, not on top of them).
 - `season` — `null` for all-time totals.
 - A penalty-shootout win counts in `wins`; shootout goals never count in `goals`.
+- `tournamentAccolades` — tournament awards won, every key always present (see **Awards** under tournaments). With `season`, counts awards from tournaments whose voting opened in that year.
 - `playerOfSessionAwards` — Player of the Session wins (see **Voting**). A shared award counts for each winner. With `season`, counts awards from votes that opened in that year.
 - `cleanSheets` — **goalkeepers and defenders only**: counted matches where the player's team conceded nothing while the player's profile position was Goalkeeper (`GK`) or Defender (`DF`). The position is saved with each match when it's counted, so changing position later never changes past clean sheets. Matches counted before positions were saved have no clean sheets.
 
@@ -2736,7 +3336,7 @@ The profile rating (out of 10) and how it's made. Public like stats.
 {
   "userId": "507f...",
   "rating": 5.7,
-  "window": { "sessions": 12, "of": 20 },
+  "window": { "sessions": 12, "of": 20, "tournamentMatches": 2 },
   "totals": {
     "goals": 14, "assists": 8, "cleanSheets": 0,
     "gamesPlayed": 20, "gamesWon": 12, "setWinPct": 60,
@@ -2755,14 +3355,14 @@ The profile rating (out of 10) and how it's made. Public like stats.
 }
 ```
 
-**How it's made** — over the player's **last 20 sessions** with a counted match (refereed, not disputed), the one that just finished included. Each part is how far the player is toward that part's cap, times its weight:
+**How it's made** — over the player's **last 20 sessions** with a counted match (refereed, not disputed), the one that just finished included. **A counted tournament match is one "session" here**: the window is the newest 20 of sessions and tournament matches together, and a tournament match adds 1 game played (1 won if won — on penalties too), its goals, assists and clean sheet, and counts as a session won if won. `window.sessions` is the total in the window, `window.tournamentMatches` how many of those are tournament matches. Votes: each tournament with a match in the window adds one share — the player's share of its Player of the Tournament votes (closed, at least one vote cast; position awards don't count). A player who has never played a tournament gets exactly the rating they had before. Each part is how far the player is toward that part's cap, times its weight:
 
 | Part | Max | Calculation |
 |---|---|---|
 | `contribution` | 3.5 | (goals + assists + clean sheets) per session ÷ 3, capped. Clean sheets only exist for goalkeepers and defenders, so for everyone else this is goals + assists. |
 | `setWin` | 2 | games won ÷ games played. A penalty-shootout win is a win. |
 | `sessionWin` | 1.5 | sessions where the player's team won **more games than every other team** ÷ sessions. A tie for most wins counts for nobody. |
-| `votes` | 2 | average share of Player of the Session votes ÷ 30%, capped. Every closed vote counts whatever the turnout; sessions with no vote, or nobody voting, are left out. |
+| `votes` | 2 | average share of Player of the Session votes (and Player of the Tournament votes, one per tournament) ÷ 30%, capped. Every closed vote counts whatever the turnout; sessions with no vote, or nobody voting, are left out. |
 | `experience` | 1 | sessions played ÷ 20, capped. |
 
 - `rating` is the sum, rounded to one decimal; `null` until the player has a counted session. There's no minimum number of sessions — a new player can score high on a small sample.
@@ -2776,7 +3376,9 @@ The profile rating (out of 10) and how it's made. Public like stats.
 
 **Where the numbers come from.** Stats are never self-reported and there is no endpoint to edit them. When a match result counts (see `resultStatus` under `GET /matches/details/:matchId`), one record per player is written: goals and assists from `goalScorers`, goals conceded, and won/drawn/lost. Records are never edited; the totals above are added up from them every time. A disputed result's records are marked void and drop out of the totals. A background job checks every minute for counted matches whose records weren't written (e.g. a crash mid-request) and writes them, and closes review windows that have run out.
 
-Not counted: matches with no referee (`UNOFFICIAL`), matches from before referees existed, and tournament matches. The old stored stats counters are no longer read.
+Not counted: matches with no referee (`UNOFFICIAL`) and matches from before referees existed. The old stored stats counters are no longer read.
+
+**Tournament matches** are counted the same way, in their own records: when a result is recorded (referee or organiser: counts at once; a captain's phone: counts at once, as sessions, while it waits for the other captain), one record per player who **appeared** — started or came on, from each team's locked [team sheet](#team-sheets) and the referee's substitutions (subs who never came on get none; the whole squad for matches played before team sheets). Goals and assists from `goalScorers` (shootout goals never count), conceded = the other team's score, won/drawn/lost from the winner (a knockout won on penalties is a win). A dispute voids them until the organiser settles it; a correction updates them; a walkover writes none (nobody played). They count in totals and rating as above, but not in session awards, badges or Player of the Session votes. The same every-minute job catches any result whose records weren't written.
 
 ---
 
@@ -3350,7 +3952,9 @@ Add a bank account for withdrawals. Account is verified via Paystack before savi
 }
 ```
 
-**Success Response** `201 Created`: Bank account document.
+**Success Response** `201 Created`: Bank account document. `accountNumber` comes back as the last 4 digits only (`"******3411"`): the full number goes to Paystack, which keeps it as the transfer recipient, and we don't store it.
+
+**Frontend note:** show `accountNumber` as it is, with `bankName` and `accountName` (e.g. "Guaranty Trust Bank ••3411, MARVELLOUS EZEMBA"). Don't validate it as a 10-digit number.
 
 ---
 
@@ -3392,6 +3996,8 @@ Withdraw funds to a bank account.
 
 **Auth required**: Yes (JWT cookie; owner, or organiser with entry fees)
 
+**Headers** (optional, recommended): `Idempotency-Key: <8–100 letters, digits, - or _>`. Make **one key per withdrawal the user confirms** (e.g. a UUID when they tap Confirm), and send the **same key** if that request is retried after a timeout or a double tap. The same key again returns the first withdrawal as it stands now, with `"replayed": true`: no second debit, no second transfer. Without the header every request is a new withdrawal, as before.
+
 **Request Body**:
 ```json
 {
@@ -3403,13 +4009,31 @@ Withdraw funds to a bank account.
 
 **Field Notes**:
 - `bankAccountId`: optional — if omitted, uses the default bank account
-- Owners: amount must be ≤ wallet balance
+- Owners: amount must be ≤ wallet balance. Checked again inside the database write, so two withdrawals at the same moment can never take more than the balance: the second gets `402 INSUFFICIENT_BALANCE`
 - Organisers: amount ≥ ₦1,000 and ≤ `withdrawable`
 
-**Success Response** `201 Created**: Transfer initiation result from Paystack.
+**What happens to the money:** it leaves the wallet as soon as the withdrawal starts and is sent to the bank by Paystack. If the transfer fails or Paystack reverses it, **the whole amount comes back to the wallet automatically** (once — a transaction `WITHDRAWAL_RETURNED_<reference>`), and for an organiser it can be withdrawn again. Each withdrawal's transaction carries `metadata.transferStatus`: `PENDING` (on its way) → `SUCCESS` | `FAILED` | `REVERSED` (the last two: money returned). A withdrawal Paystack hasn't settled after 15 minutes is checked with Paystack every 10 minutes.
+
+**Success Response** `201 Created`:
+```json
+{ "message": "Withdrawal request submitted successfully", "reference": "WITHDRAWAL_…", "amount": 5000000, "status": "PENDING",
+  "bankAccount": { "accountNumber": "******6789", "bankName": "GTB", "accountName": "…" }, "transferData": { … } }
+```
+If Paystack couldn't be reached to confirm the transfer started, `message` says it's being confirmed with the bank and `transferData` is absent; the money comes back by itself if it doesn't go through.
+
+**Repeated request** (same `Idempotency-Key`) `201 Created`: the first withdrawal, with its current status:
+```json
+{ "message": "Withdrawal already submitted", "reference": "WITHDRAWAL_…", "amount": 5000000, "status": "SUCCESS",
+  "bankAccount": { "accountNumber": "******6789", "bankName": "GTB" }, "replayed": true }
+```
+`status` is `PENDING` | `SUCCESS` | `FAILED` | `REVERSED`.
 
 **Error Responses**:
+- `400 WITHDRAWAL_FAILED` `{ reference }` — Paystack refused the transfer and nothing was sent: the money is **already back in the wallet**; try again later.
 - `400` — insufficient balance (owners)
+- `400 INVALID_IDEMPOTENCY_KEY` — the `Idempotency-Key` header isn't 8–100 letters, digits, `-` or `_`
+- `402 INSUFFICIENT_BALANCE` `{ shortfall }` — another withdrawal or payment took the money at the same moment; nothing was taken for this one
+- `409 IDEMPOTENCY_KEY_REUSED` `{ reference }` — that key was already used for a withdrawal with a different amount or bank account; make a new key for a new withdrawal
 - `400 WITHDRAWAL_TOO_SMALL` `{ min }` / `400 MORE_THAN_WITHDRAWABLE` `{ available }` (organisers)
 - `403` — not an owner or organiser with entry fees
 - `404` — no default bank account found
@@ -3990,7 +4614,9 @@ Send a push notification directly to a specific FCM device token. Super admin on
 
 ### Notification delivery tracking (super admin)
 
-Notifications sent through the **outbox** (currently `SESSION_REMINDER`, `REFEREE_INVITE`, `MATCH_RESULT_REVIEW`, `SESSION_VOTE_OPEN`, `SESSION_VOTE_RESULT` and `BADGE_UNLOCKED`) are stored as rows that record exactly what happened. Delivery runs in the background with retries: the request that triggers a notification never waits on FCM.
+Notifications sent through the **outbox** (currently `SESSION_REMINDER`, `REFEREE_INVITE`, `MATCH_RESULT_REVIEW`, `SESSION_VOTE_OPEN`, `SESSION_VOTE_RESULT`, `BADGE_UNLOCKED` and every tournament notification) are stored as rows that record exactly what happened. Delivery runs in the background with retries: the request that triggers a notification never waits on FCM or the email provider.
+
+**Emails** (tournament notifications): a row can carry its email (`email: { type, to, status, attempts, lastError, sentAt }`), delivered separately from the push. Every 5 seconds a background job sends due emails in batches (one provider call per template, each address once per batch), marks each recipient `SENT`, and retries the ones that failed after 30s, 2 min and 10 min; after the third failed attempt the email is `FAILED`. Other emails (session at-risk/auto-cancel, account deleted) are still sent directly, without retries.
 
 Each row has:
 - `status`: `PENDING` → `SENDING` → one of:
@@ -4023,7 +4649,8 @@ Counts for the period (default: last 24 hours).
   "total": 120,
   "byStatus": { "SENT": 115, "FAILED": 2, "SKIPPED": 3 },
   "sent": { "pushed": 98, "inAppOnlyNoDevice": 15, "inAppOnlyInvalidToken": 2 },
-  "failed": { "pushDisabled": 0, "permanent": 1, "retriesExhausted": 1 }
+  "failed": { "pushDisabled": 0, "permanent": 1, "retriesExhausted": 1 },
+  "emails": { "sent": 40, "waiting": 2, "failed": 0 }
 }
 ```
 
@@ -4031,7 +4658,7 @@ Counts for the period (default: last 24 hours).
 Notification rows, newest first, with their errors. All filters are optional. `limit` max is 200.
 
 #### POST /admin/notifications/:id/retry
-Puts a `FAILED` or `SKIPPED` notification back in the queue (attempts reset). Returns `404` if the row isn't `FAILED` or `SKIPPED`.
+Puts a `FAILED` or `SKIPPED` notification back in the queue, and/or its `FAILED` email (attempts reset). Returns the row. `404` if neither the notification nor its email gave up.
 
 **Auth required** (all three): Yes (JWT cookie + `SUPER_ADMIN` role)
 
@@ -4268,9 +4895,9 @@ Receive and process events from a payment provider. **Called by the provider, no
 | `charge.success` (cancelled bill) | a per-player bill that was cancelled (`EXPIRED`, e.g. by the monthly pass migration) gets paid on a page the player still had open → refunded in full, credited to nobody (`metadata.neverCredited`); its `refund.processed` doesn't debit the owner |
 | `charge.success` (monthly pass) | metadata has `type: "MONTHLY_PASS"` + `passId` → activates the pass (30 days, queued after the player's current pass), credits the owner `baseAmount` (`MONTHLY_PASS`) and posts commission/fees to the platform wallet. A payment that can't become a pass (second charge, lapsed checkout, pitch no longer monthly) is refunded in full and credited to nobody. Refund events for those are matched by reference |
 | `charge.success` (wallet funding) | metadata has `type: "WALLET_FUNDING"` + `walletId` → credits the owner's wallet and marks the pending transaction as SUCCESS |
-| `transfer.success` | Marks the withdrawal transaction as SUCCESS |
-| `transfer.failed` | Refunds the debited wallet amount |
-| `transfer.reversed` | Refunds the debited wallet amount |
+| `transfer.success` | Withdrawal sent: `metadata.transferStatus: SUCCESS` |
+| `transfer.failed` | The amount comes back to the wallet, once (`WITHDRAWAL_RETURNED_<reference>`; an organiser's withdrawable earnings too); `transferStatus: FAILED` |
+| `transfer.reversed` | Same, `transferStatus: REVERSED`. Stored as its own event (`transfer.reversed_<reference>`), so a reversal after a success is never mistaken for a repeat |
 | `refund.pending` / `refund.processing` | Logged only — the payment is already `REFUND_PENDING` from the initial refund request (`POST /sessions/cancel/:sessionId` or `DELETE /sessions/leave/:sessionId`) |
 | `refund.processed` | Debits the owner's wallet by `baseAmount`, marks the `SessionPayment` as `REFUNDED`, and flips the session to `REFUNDED` once every paid member on it has cleared |
 | `refund.failed` | Marks the payment `REFUND_FAILED` — needs manual follow-up/retry, no automatic retry |
@@ -4312,7 +4939,9 @@ Everything about a payment is stored, with secrets removed. Nothing here needs t
 
 ## Universal / App Links
 
-Serves the platform link-verification files that let iOS/Android open the app directly (instead of a browser) when a user taps a shared session link (`https://<link-domain>/sessions/:sessionId`).
+Serves the platform link-verification files that let iOS/Android open the app directly (instead of a browser) when a user taps a shared session link (`https://<link-domain>/sessions/:sessionId`) a tournament link (`https://<link-domain>/tournaments/:tournamentId`) or a team invite link (`https://<link-domain>/teams/join/:code`).
+- **Tournament link:** the organiser shares it; the app opens the tournament (`GET /tournaments/:id`, guest-readable). Signed in, a team captain enters their team (`POST /tournaments/:id/entries`); other players ask their captain (`POST /tournaments/:id/entry-requests`) or create a team ([Team entries](#team-entries)).
+- **Team invite link:** the app shows `GET /teams/invite/:code` (guest-readable), then `POST /teams/join` after sign-in.
 
 **Not under the `/i-one` prefix** — these are fetched directly by the OS (Apple's CDN / Android's Digital Asset Links verifier) at the domain root, so `app.setGlobalPrefix('i-one', { exclude: [...] })` excludes both paths in `main.ts`.
 
@@ -4327,7 +4956,7 @@ Apple App Site Association (AASA) file. Built from `APPLE_TEAM_ID` + `APPLE_BUND
   "applinks": {
     "apps": [],
     "details": [
-      { "appID": "<APPLE_TEAM_ID>.<APPLE_BUNDLE_ID>", "paths": ["/sessions/*"] }
+      { "appID": "<APPLE_TEAM_ID>.<APPLE_BUNDLE_ID>", "paths": ["/sessions/*", "/tournaments/*", "/teams/join/*"] }
     ]
   }
 }
@@ -4631,13 +5260,13 @@ interface LedgerEntry {
 interface BankAccount {
   _id: string;
   userId: string;
-  accountNumber: string;
+  accountNumber: string; // last 4 only, "******3411", once Paystack holds the account; the full number only while PENDING (owner awaiting KYC approval)
   bankCode: string;
   bankName: string;
   accountName: string;
   paystackRecipientCode: string;
   isDefault: boolean;
-  status: 'ACTIVE' | 'INACTIVE';
+  status: 'PENDING' | 'ACTIVE' | 'INACTIVE';
   createdAt: string;
   updatedAt: string;
 }

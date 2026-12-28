@@ -518,7 +518,9 @@ describe('SessionPaymentService', () => {
   });
 
   describe('areAllPaymentsCompleted', () => {
-    it('treats sessions with no payment records as complete', async () => {
+    // Fails closed: no records means payment never opened (the session never
+    // filled), which is not "paid".
+    it('treats a session with no payment records as NOT paid', async () => {
       const countDocuments = jest
         .fn()
         .mockResolvedValueOnce(0)
@@ -526,8 +528,18 @@ describe('SessionPaymentService', () => {
       sessionPaymentRepository.findRaw.mockReturnValue({ countDocuments });
 
       await expect(service.areAllPaymentsCompleted(sessionId)).resolves.toBe(
-        true,
+        false,
       );
+    });
+
+    it('returns true once every payment record is paid', async () => {
+      const countDocuments = jest
+        .fn()
+        .mockResolvedValueOnce(3)
+        .mockResolvedValueOnce(0);
+      sessionPaymentRepository.findRaw.mockReturnValue({ countDocuments });
+
+      await expect(service.areAllPaymentsCompleted(sessionId)).resolves.toBe(true);
     });
 
     it('returns false when any payment is still unpaid', async () => {

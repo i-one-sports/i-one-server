@@ -58,3 +58,32 @@ describe('sanitize', () => {
     expect(sanitize('plain')).toEqual({ value: 'plain' });
   });
 });
+
+describe('sanitize: payout account numbers', () => {
+  // A Paystack transfer.success, trimmed.
+  const transfer = {
+    event: 'transfer.success',
+    data: {
+      reference: 'WITHDRAWAL_abc',
+      amount: 200000,
+      status: 'success',
+      recipient: {
+        recipient_code: 'RCP_x',
+        details: { account_number: '0405543411', account_name: 'MARVELLOUS EZEMBA', bank_name: 'Guaranty Trust Bank' },
+      },
+    },
+  };
+
+  it('keeps only the last 4 digits of an account number', () => {
+    const clean = sanitize(transfer) as typeof transfer;
+    expect(clean.data.recipient.details.account_number).toBe('******3411');
+    expect(JSON.stringify(clean)).not.toContain('0405543411');
+    expect(clean.data.recipient.details.bank_name).toBe('Guaranty Trust Bank');
+    expect(clean.data.recipient.recipient_code).toBe('RCP_x');
+  });
+
+  it('masks a camelCase accountNumber too, and leaves a masked one as it is', () => {
+    expect(sanitize({ accountNumber: '0123456789' })).toEqual({ accountNumber: '******6789' });
+    expect(sanitize({ account_number: '******6789' })).toEqual({ account_number: '******6789' });
+  });
+});

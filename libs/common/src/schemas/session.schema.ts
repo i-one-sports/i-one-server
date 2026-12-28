@@ -169,6 +169,8 @@ SessionSchema.index({ captain: 1, startTime: 1 });
 // The per-minute Player of the Session job looks up recently ended sessions.
 SessionSchema.index({ stopTime: 1 });
 SessionSchema.index({ location: 1 });
+// A pitch's sessions in a time range (availability calendar, clash checks).
+SessionSchema.index({ location: 1, startTime: 1 });
 SessionSchema.index({ paymentRequired: 1, paymentStatus: 1 });
 SessionSchema.index({ allPaymentsCompleted: 1 });
 SessionSchema.index({ status: 1 });

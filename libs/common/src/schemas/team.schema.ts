@@ -50,8 +50,10 @@ export class TeamRefunds {
 }
 export const TeamRefundsSchema = SchemaFactory.createForClass(TeamRefunds);
 
-// A team entered in one tournament (teams are never shared between
-// tournaments, and session teams are separate `Set`s).
+// A team's entry in one tournament: its squad, status and entry-fee pool.
+// The team itself lives on as a `Club` (club.schema.ts); `club` points at it.
+// Fixtures, stats and awards point at this entry. Session teams are
+// separate `Set`s.
 @Schema({ timestamps: true, versionKey: false })
 export class Team extends AbstractDocument {
   @Prop({ required: true })
@@ -81,6 +83,11 @@ export class Team extends AbstractDocument {
 
   @Prop({ type: SchemaTypes.ObjectId, ref: 'Tournament', required: true })
   tournamentId: Types.ObjectId;
+
+  // The club this entry is for. Set on every new entry; filled in for older
+  // ones by `npm run migrate:clubs`.
+  @Prop({ type: SchemaTypes.ObjectId, ref: 'Club' })
+  club?: Types.ObjectId;
 
   @Prop({ type: String, enum: Object.values(TournamentTeamStatus), default: TournamentTeamStatus.FORMING })
   status: TournamentTeamStatus;
@@ -119,4 +126,10 @@ TeamSchema.index(
   { unique: true, partialFilterExpression: { active: true }, name: 'one_active_team_per_player' },
 );
 TeamSchema.index({ players: 1, active: 1 });
+// A club enters a tournament once at a time.
+TeamSchema.index(
+  { tournamentId: 1, club: 1 },
+  { unique: true, partialFilterExpression: { active: true, club: { $exists: true } }, name: 'one_active_entry_per_club' },
+);
+TeamSchema.index({ club: 1, active: 1 });
 TeamSchema.index({ 'refunds.pending': 1 }, { partialFilterExpression: { 'refunds.pending': true } });

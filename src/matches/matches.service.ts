@@ -17,7 +17,7 @@ import { SessionRepository } from 'src/sessions/sessions.repository';
 import { Types } from 'mongoose';
 import { MatchEventService } from './match-event.service';
 import { SessionPaymentService } from 'src/billing/services/session-payment.service';
-import { RotationService } from './rotation.service';
+import { RotationService, byTeamNumber } from './rotation.service';
 import { MatchRefereeService, RESULT_REVIEW_WINDOW_MS } from './match-referee.service';
 import { COUNTING_RESULTS, MatchStatsService } from 'src/stats/match-stats.service';
 
@@ -42,10 +42,13 @@ export class MatchesService {
     }
   }
 
+  // In team order (Team 1, Team 2, ...), which is the order winner-stays
+  // games are played in.
   private async viewSetForSession(sessionId: string): Promise<Set[]> {
-    return await this.setRepository.find({
+    const sets: Set[] = await this.setRepository.find({
       session: new Types.ObjectId(sessionId),
     });
+    return [...sets].sort(byTeamNumber);
   }
 
   async matchUp(sessionId: string) {

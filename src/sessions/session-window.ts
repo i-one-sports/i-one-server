@@ -1,0 +1,61 @@
+import type { FilterQuery } from 'mongoose';
+import type { Session } from '@app/common';
+// The enum straight from its file: guest views import this module, and the
+// @app/common barrel would drag every schema in with it.
+import { SESSION_STATUS } from '@app/common/types/common';
+
+// Which sessions a list returns (`?when=`). Decided by the clock, not by
+// `finished`/`status` alone: the lifecycle job only closes a session 30 min
+// after its stopTime, and a list must drop it the moment it ends.
+export enum SESSION_WHEN {
+  UPCOMING = 'upcoming', // not kicked off yet — the only ones a player can join
+  LIVE = 'live', // kicked off, not over
+  PAST = 'past', // over: time is up, or completed / cancelled / refunded
+  ALL = 'all',
+}
+
+// Where one session is right now, sent on list and detail responses as
+// `phase` so the app never relies on the phone's clock. null for a draft
+// that has no start time yet.
+export type SessionPhase = 'upcoming' | 'live' | 'ended';
+
+const CLOSED_STATUSES = [SESSION_STATUS.CANCELLED, SESSION_STATUS.REFUNDED, SESSION_STATUS.COMPLETED];
+
+// Still open: not closed by status (sessions saved before `status` existed
+// have none, which counts as open) and not marked finished.
+const STILL_OPEN: FilterQuery<Session> = { status: { $nin: CLOSED_STATUSES }, finished: { $ne: true } };
+
+export function sessionWhenFilter(when: SESSION_WHEN, now: Date): FilterQuery<Session> {
+  switch (when) {
+    case SESSION_WHEN.UPCOMING:
+      return { ...STILL_OPEN, startTime: { $gt: now } };
+    case SESSION_WHEN.LIVE:
+      return { ...STILL_OPEN, startTime: { $lte: now }, stopTime: { $gt: now } };
+    case SESSION_WHEN.PAST:
+      return { $or: [{ status: { $in: CLOSED_STATUSES } }, { finished: true }, { stopTime: { $lte: now } }] };
+    case SESSION_WHEN.ALL:
+      return {};
+  }
+}
+
+export type PhaseFields = {
+  status?: SESSION_STATUS | string | null;
+  finished?: boolean | null;
+  startTime?: Date | string | null;
+  stopTime?: Date | string | null;
+};
+
+const isClosed = (status: PhaseFields['status']): boolean =>
+  CLOSED_STATUSES.some((closed) => closed === status);
+
+export function sessionPhase(session: PhaseFields, now: Date): SessionPhase | null {
+  if (isClosed(session.status) || session.finished === true) return 'ended';
+  if (!session.startTime) return null;
+  if (now < new Date(session.startTime)) return 'upcoming';
+  if (session.stopTime && now < new Date(session.stopTime)) return 'live';
+  return 'ended';
+}
+
+export function withPhase<T extends PhaseFields>(session: T, now: Date): T & { phase: SessionPhase | null } {
+  return { ...session, phase: sessionPhase(session, now) };
+}

@@ -49,6 +49,52 @@ describe('SetsService', () => {
       expect(setRepository.insertMany).not.toHaveBeenCalled();
     });
 
+    it.each([
+      ['the pot has not filled', { paymentStatus: 'PENDING' }],
+      ['payment has not opened', { paymentStatus: 'NOT_INITIATED' }],
+    ])('a paid session gets no teams while %s (402)', async (_label, payment) => {
+      sessionRepository.findOne.mockResolvedValue({
+        _id: sessionId,
+        members: [memberId],
+        setNumber: 2,
+        isFull: true,
+        paymentRequired: true,
+        ...payment,
+      });
+
+      await expect(service.createSetForMember(sessionId, memberId)).rejects.toMatchObject({
+        status: 402,
+        message: 'Teams are made once the session is fully paid',
+      });
+      expect(setRepository.insertMany).not.toHaveBeenCalled();
+    });
+
+    it('a paid session that is fully paid gets its teams', async () => {
+      sessionRepository.findOne.mockResolvedValue({
+        _id: sessionId,
+        members: [memberId],
+        setNumber: 2,
+        isFull: true,
+        paymentRequired: true,
+        paymentStatus: 'COMPLETED',
+      });
+      setRepository.findRaw.mockReturnValue({
+        countDocuments: jest.fn().mockResolvedValue(0),
+        bulkWrite: jest.fn().mockResolvedValue({}),
+      });
+      const createdSets = [
+        { _id: new Types.ObjectId(), session: sessionId, name: 'Team 1', players: [] },
+        { _id: new Types.ObjectId(), session: sessionId, name: 'Team 2', players: [] },
+      ];
+      setRepository.insertMany.mockResolvedValue(createdSets);
+      setRepository.findAndPopulate.mockResolvedValue(createdSets);
+
+      await expect(service.createSetForMember(sessionId, memberId)).resolves.toEqual({
+        message: 'Sets created successfully',
+        sets: createdSets,
+      });
+    });
+
     it('delegates to createSet for an actual session member', async () => {
       sessionRepository.findOne.mockResolvedValue({
         _id: sessionId,

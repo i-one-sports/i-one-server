@@ -46,7 +46,7 @@ export class MailerService {
   // Many emails from one local template in as few requests as the provider
   // allows (Mailgun: one per 1,000 recipients). Never throws.
   async sendTemplateBatch(batch: MailBatch): Promise<MailBatchResult> {
-    if (batch.recipients.length === 0) return { sent: 0, failed: 0 };
+    if (batch.recipients.length === 0) return { sent: 0, failed: 0, failedRecipients: [] };
     this.logger.log(`Sending batch "${batch.template}" to ${batch.recipients.length} recipient(s)`);
     return this.provider.sendBatch(batch);
   }

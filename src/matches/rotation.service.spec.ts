@@ -1,6 +1,6 @@
 import { HttpStatus } from '@nestjs/common';
 import { MATCH_DECIDED_BY, ROTATION_FORMAT, WINNING_DECIDER } from '@app/common';
-import { FinishedGame, RotationService } from './rotation.service';
+import { FinishedGame, RotationService, byTeamNumber } from './rotation.service';
 
 describe('RotationService', () => {
   const rotation = new RotationService();
@@ -17,11 +17,11 @@ describe('RotationService', () => {
   });
 
   describe('firstMatch', () => {
-    it('puts two teams on and queues the rest (winner stays)', () => {
-      const pairing = rotation.firstMatch(['A', 'B', 'C', 'D'], WINNER_STAYS);
-      const all = [pairing.teamOne, pairing.teamTwo, ...pairing.waiting].sort();
-      expect(all).toEqual(['A', 'B', 'C', 'D']);
-      expect(pairing.waiting).toHaveLength(2);
+    it('winner stays starts in order: team 1 vs team 2, the rest queue in order', () => {
+      for (let run = 0; run < 20; run++) {
+        // never shuffled
+        expect(rotation.firstMatch(['A', 'B', 'C', 'D'], WINNER_STAYS)).toEqual({ teamOne: 'A', teamTwo: 'B', waiting: ['C', 'D'] });
+      }
     });
 
     it('needs at least 2 teams', () => {
@@ -76,6 +76,46 @@ describe('RotationService', () => {
         winner: null,
         decidedBy: MATCH_DECIDED_BY.DRAW,
       });
+    });
+  });
+
+  describe('byTeamNumber', () => {
+    it('Team 1, Team 2, ... Team 10 by number, not as text', () => {
+      const teams = ['Team 10', 'Team 2', 'Team 1', 'Team 3'].map((name, i) => ({ _id: `id${i}`, name }));
+      expect([...teams].sort(byTeamNumber).map((t) => t.name)).toEqual(['Team 1', 'Team 2', 'Team 3', 'Team 10']);
+    });
+
+    it('teams without a number go last, by id', () => {
+      const teams = [{ _id: 'b', name: 'Reds' }, { _id: 'a' }, { _id: 'z', name: 'Team 1' }];
+      expect([...teams].sort(byTeamNumber).map((t) => t._id)).toEqual(['z', 'a', 'b']);
+    });
+  });
+
+  describe('winner stays: a whole session, in order', () => {
+    const won = (winner: string) => ({ winner, decidedBy: MATCH_DECIDED_BY.NORMAL_TIME });
+    const draw = { winner: null, decidedBy: MATCH_DECIDED_BY.DRAW };
+    const teams = ['T1', 'T2', 'T3', 'T4'];
+    const play = (pairing: { teamOne: string; teamTwo: string; waiting: string[] }, sequence: number, result: { winner: string | null; decidedBy: MATCH_DECIDED_BY }) =>
+      rotation.nextMatch({ ...game(), ...pairing, sequence }, result, teams, WINNER_STAYS);
+
+    it('T1 vs T2, the winner plays T3, that winner plays T4', () => {
+      const g1 = rotation.firstMatch(teams, WINNER_STAYS);
+      expect([g1.teamOne, g1.teamTwo]).toEqual(['T1', 'T2']);
+
+      const g2 = play(g1, 1, won('T2'));
+      expect([g2.teamOne, g2.teamTwo]).toEqual(['T2', 'T3']);
+
+      const g3 = play(g2, 2, won('T3'));
+      expect([g3.teamOne, g3.teamTwo]).toEqual(['T3', 'T4']);
+
+      // Everyone has come on once; the losers come back in the order they lost.
+      const g4 = play(g3, 3, won('T3'));
+      expect(g4).toEqual({ teamOne: 'T3', teamTwo: 'T1', waiting: ['T2', 'T4'] });
+    });
+
+    it('T1 and T2 draw with both off: T3 vs T4 come on, T1 and T2 queue behind', () => {
+      const g1 = rotation.firstMatch(teams, WINNER_STAYS);
+      expect(play(g1, 1, draw)).toEqual({ teamOne: 'T3', teamTwo: 'T4', waiting: ['T1', 'T2'] });
     });
   });
 

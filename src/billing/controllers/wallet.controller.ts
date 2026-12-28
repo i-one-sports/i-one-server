@@ -1,16 +1,16 @@
-import { Controller, Get, Post, Delete, Param, Query, Body, UseGuards, Patch, Sse, Header } from '@nestjs/common';
+import { Controller, Get, Post, Delete, Param, Query, Body, UseGuards, Patch, Sse, Header, Headers, HttpStatus } from '@nestjs/common';
 import { from, merge, Observable } from 'rxjs';
 import { filter, map } from 'rxjs/operators';
 import { JwtAuthGuard } from 'src/auth/guards/jwt.guard';
 import { IsOwnerGuard } from '@app/common/guards/is-owner.guard';
 import { RolesGuard } from '@app/common/guards/roles.guard';
 import { Roles } from '@app/common/decorators/roles.decorator';
-import { USER_ROLE } from '@app/common';
+import { CustomHttpException, USER_ROLE } from '@app/common';
 import { CurrentUser } from '@app/common/decorators/currentUser.decorator';
 import { User } from '@app/common/schemas/user.schema';
 import { WalletService } from '../services/wallet.service';
 import { SessionPaymentService } from '../services/session-payment.service';
-import { WithdrawalService } from '../services/withdrawal.service';
+import { IDEMPOTENCY_KEY_PATTERN, WithdrawalService } from '../services/withdrawal.service';
 import { AddBankAccountDto, WithdrawFundsDto } from '../dto/withdrawal.dto';
 import { SessionCheckoutDto } from '../dto/session-payment.dto';
 import { FundMyWalletDto, TopUpQuoteQueryDto } from '../dto/wallet.dto';
@@ -216,11 +216,17 @@ export class WalletController {
     );
   }
 
+  // Optional Idempotency-Key header: the same key again returns the first
+  // withdrawal instead of making another (retries, double taps).
   @Post('withdraw')
   async withdrawFunds(
     @CurrentUser() user: User,
     @Body() dto: WithdrawFundsDto,
+    @Headers('idempotency-key') idempotencyKey?: string,
   ) {
+    if (idempotencyKey !== undefined && !IDEMPOTENCY_KEY_PATTERN.test(idempotencyKey)) {
+      throw new CustomHttpException('Idempotency-Key must be 8–100 letters, digits, - or _', HttpStatus.BAD_REQUEST, { code: 'INVALID_IDEMPOTENCY_KEY' });
+    }
     await this.withdrawalService.assertCanWithdraw(user);
     return await this.withdrawalService.withdrawFunds(
       user._id.toString(),
@@ -228,6 +234,7 @@ export class WalletController {
       dto.bankAccountId,
       dto.reason,
       user.isOwner === true,
+      idempotencyKey,
     );
   }
 }

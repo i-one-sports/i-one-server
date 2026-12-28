@@ -9,6 +9,7 @@ import {
 } from '@app/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { ClientSession, FilterQuery, Model, Types } from 'mongoose';
+import { HELD_DAY_STATUSES } from './schedule/pitch-days';
 
 export type LiveTournament = { _id: Types.ObjectId; name: string; location: Types.ObjectId };
 
@@ -90,8 +91,9 @@ export class TournamentRepository extends AbstractRepository<Tournament> {
   }
 
   // ─── Booking ─────────────────────────────────────────────────────────────
-  // A tournament holding this pitch at any moment in [start, stop). Runs
-  // inside the booking transaction (a session's or another tournament's).
+  // A tournament holding this pitch at any moment in [start, stop): one of
+  // its bookings of the pitch has a held day overlapping it. Runs inside the
+  // booking transaction (a session's or another tournament's).
   findSlotClash(
     locationId: Types.ObjectId,
     start: Date,
@@ -104,8 +106,12 @@ export class TournamentRepository extends AbstractRepository<Tournament> {
         {
           ...(excludeTournamentId && { _id: { $ne: excludeTournamentId } }),
           status: { $in: HOLDING_STATUSES },
-          pitches: { $elemMatch: { location: locationId, status: HOLDING_PITCH } },
-          days: { $elemMatch: { startsAt: { $lt: stop }, endsAt: { $gt: start } } },
+          pitches: {
+            $elemMatch: {
+              location: locationId,
+              days: { $elemMatch: { status: { $in: HELD_DAY_STATUSES }, startsAt: { $lt: stop }, endsAt: { $gt: start } } },
+            },
+          },
         },
         { _id: 1, name: 1 },
         { session: tx },
@@ -114,27 +120,43 @@ export class TournamentRepository extends AbstractRepository<Tournament> {
       .exec();
   }
 
-  // findSlotClash for many pitches and many days in one query: another
-  // tournament holding any of these pitches on any overlapping day.
+  // findSlotClash for many (pitch, time window) pairs in one query: another
+  // tournament holding any of these pitches at an overlapping time.
   findAnyClash(
-    locationIds: Types.ObjectId[],
-    windows: Array<{ start: Date; stop: Date }>,
+    holds: Array<{ location: Types.ObjectId; start: Date; stop: Date }>,
     tx: ClientSession,
     excludeTournamentId: Types.ObjectId,
-  ): Promise<Pick<Tournament, 'name' | 'pitches' | 'days'> & { _id: Types.ObjectId } | null> {
-    if (!locationIds.length || !windows.length) return Promise.resolve(null);
+  ): Promise<Pick<Tournament, 'name' | 'pitches'> & { _id: Types.ObjectId } | null> {
+    if (!holds.length) return Promise.resolve(null);
+    const byLocation = new Map<string, { location: Types.ObjectId; windows: Array<{ start: Date; stop: Date }> }>();
+    for (const h of holds) {
+      const entry = byLocation.get(h.location.toString()) ?? { location: h.location, windows: [] };
+      entry.windows.push({ start: h.start, stop: h.stop });
+      byLocation.set(h.location.toString(), entry);
+    }
     return this.model
       .findOne(
         {
           _id: { $ne: excludeTournamentId },
           status: { $in: HOLDING_STATUSES },
-          pitches: { $elemMatch: { location: { $in: locationIds }, status: HOLDING_PITCH } },
-          days: { $elemMatch: { $or: windows.map((w) => ({ startsAt: { $lt: w.stop }, endsAt: { $gt: w.start } })) } },
+          pitches: {
+            $elemMatch: {
+              $or: [...byLocation.values()].map(({ location, windows }) => ({
+                location,
+                days: {
+                  $elemMatch: {
+                    status: { $in: HELD_DAY_STATUSES },
+                    $or: windows.map((w) => ({ startsAt: { $lt: w.stop }, endsAt: { $gt: w.start } })),
+                  },
+                },
+              })),
+            },
+          },
         },
-        { name: 1, pitches: 1, days: 1 },
+        { name: 1, pitches: 1 },
         { session: tx },
       )
-      .lean<Pick<Tournament, 'name' | 'pitches' | 'days'> & { _id: Types.ObjectId }>()
+      .lean<Pick<Tournament, 'name' | 'pitches'> & { _id: Types.ObjectId }>()
       .exec();
   }
 

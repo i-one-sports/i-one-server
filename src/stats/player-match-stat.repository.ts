@@ -52,7 +52,7 @@ export class PlayerMatchStatRepository extends AbstractRepository<PlayerMatchSta
   }
 
   // The player's most recent sessions (newest first), with their team in each.
-  async recentSessions(user: Types.ObjectId, limit: number): Promise<Array<{ _id: Types.ObjectId; team: Types.ObjectId }>> {
+  async recentSessions(user: Types.ObjectId, limit: number): Promise<Array<{ _id: Types.ObjectId; team: Types.ObjectId; lastPlayed: Date }>> {
     return this.findRaw().aggregate([
       { $match: { user, void: false } },
       { $group: { _id: '$session', lastPlayed: { $max: '$playedAt' }, team: { $first: '$team' } } },
@@ -62,7 +62,7 @@ export class PlayerMatchStatRepository extends AbstractRepository<PlayerMatchSta
   }
 
   async forUserInSessions(user: Types.ObjectId, sessionIds: Types.ObjectId[]) {
-    return this.findRaw().find({ user, void: false, session: { $in: sessionIds } }).lean();
+    return this.findRaw().find({ user, void: false, session: { $in: sessionIds } }).lean<PlayerMatchStat[]>();
   }
 
   // Games won per team per session. One row per player per match, so

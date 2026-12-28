@@ -11,6 +11,8 @@ import { WithdrawalService } from 'src/billing/services/withdrawal.service';
 import { CacheService } from 'src/cache/cache.service';
 import { MonthlyPassService } from 'src/billing/services/monthly-pass.service';
 
+import { PitchAvailabilityService } from './availability/pitch-availability.service';
+
 describe('LocationsService — monthly pass pricing rules', () => {
   const ownerId = new Types.ObjectId();
   const pitchId = new Types.ObjectId();
@@ -41,6 +43,7 @@ describe('LocationsService — monthly pass pricing rules', () => {
       { getBankAccounts: jest.fn().mockResolvedValue([{ _id: 'bank' }]) } as unknown as WithdrawalService,
       { delete: jest.fn() } as unknown as CacheService,
       monthlyPasses as unknown as MonthlyPassService,
+      { changed: jest.fn() } as unknown as PitchAvailabilityService,
     );
   });
 

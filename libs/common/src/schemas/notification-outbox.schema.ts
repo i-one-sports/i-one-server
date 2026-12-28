@@ -25,6 +25,45 @@ export enum OUTBOX_PUSH_RESULT {
   OBSOLETE = 'OBSOLETE',
 }
 
+// The email that goes with an outbox row, delivered and retried on its own
+// (NotificationOutboxService.dispatchEmails), in batches per template.
+@Schema({ _id: false })
+export class OutboxEmail {
+  // Picks the batch template (EmailNotificationChannel).
+  @Prop({ type: String, required: true })
+  type: string;
+
+  @Prop({ type: String, required: true })
+  to: string;
+
+  // Rendered when queued; every row of one type has the same keys.
+  @Prop({ type: Object, required: true })
+  variables: Record<string, string | number | boolean | null>;
+
+  @Prop({ type: String, enum: Object.values(OUTBOX_STATUS), default: OUTBOX_STATUS.PENDING })
+  status: OUTBOX_STATUS;
+
+  @Prop({ type: Number, default: 0 })
+  attempts: number;
+
+  @Prop({ type: Date, required: true })
+  nextAttemptAt: Date;
+
+  // Lease + the dispatcher run that holds it.
+  @Prop({ type: Date })
+  lockedUntil?: Date;
+
+  @Prop({ type: String })
+  claim?: string;
+
+  @Prop({ type: String })
+  lastError?: string;
+
+  @Prop({ type: Date })
+  sentAt?: Date;
+}
+export const OutboxEmailSchema = SchemaFactory.createForClass(OutboxEmail);
+
 // One notification to one user. Producers insert a row (fast, never waits
 // on FCM); NotificationOutboxService's dispatcher delivers it with retries.
 // The row is the delivery record: status, attempts, errors, and whether the
@@ -83,6 +122,10 @@ export class NotificationOutbox extends AbstractDocument {
   @Prop({ type: String, required: false })
   lastError?: string;
 
+  // Its email, if it has one (delivered separately, see OutboxEmail).
+  @Prop({ type: OutboxEmailSchema, required: false })
+  email?: OutboxEmail;
+
   @Prop({ type: Date, required: false })
   sentAt?: Date;
 
@@ -104,3 +147,6 @@ NotificationOutboxSchema.index({ targetUserId: 1, createdAt: -1 });
 // "Already queued?" lookups by producers (e.g. session reminders by sessionId).
 NotificationOutboxSchema.index({ type: 1, 'payload.sessionId': 1 });
 NotificationOutboxSchema.index({ expireAt: 1 }, { expireAfterSeconds: 0 });
+// Emails due (email dispatcher).
+NotificationOutboxSchema.index({ 'email.status': 1, 'email.nextAttemptAt': 1 }, { partialFilterExpression: { email: { $exists: true } } });
+NotificationOutboxSchema.index({ 'email.claim': 1 }, { partialFilterExpression: { 'email.claim': { $exists: true } } });
