@@ -193,7 +193,26 @@ describe('SessionsService', () => {
   });
 
   describe('createSession', () => {
+    // Booked before the fixed May 2026 dates below, so they're in the future.
+    beforeEach(() => pinClock(new Date('2026-04-01T00:00:00.000Z')));
     const startTime = new Date('2026-05-03T10:00:00.000Z');
+
+    it.each([
+      ['in the past', -60],
+      ['19 minutes away (already locked)', 19],
+    ])('refuses a start time %s with START_TOO_SOON', async (_label, minutes) => {
+      sessionRepository.findOne.mockResolvedValue({ _id: sessionId, location: locationId });
+      captainsService.isCaptain.mockResolvedValue(true);
+      const soon = new Date(new Date('2026-04-01T00:00:00.000Z').getTime() + minutes * 60_000);
+      await expect(
+        service.createSession(
+          { setNumber: 2, playersPerTeam: 5, timeDuration: 60, minsPerSet: 10, startTime: soon } as unknown as Parameters<SessionsService['createSession']>[0],
+          userId.toString(),
+          sessionId.toString(),
+        ),
+      ).rejects.toMatchObject({ status: HttpStatus.BAD_REQUEST, response: expect.objectContaining({ details: { code: 'START_TOO_SOON' } }) });
+      expect(sessionRepository.findOneAndUpdate).not.toHaveBeenCalled();
+    });
 
     it('configures a paid hourly session as a POOL whose target is the total price × hours', async () => {
       sessionRepository.findOne
@@ -727,6 +746,8 @@ describe('SessionsService', () => {
   });
 
   describe('recheduleSession', () => {
+    // Booked before the fixed May 2026 dates below, so they're in the future.
+    beforeEach(() => pinClock(new Date('2026-04-01T00:00:00.000Z')));
     const startTime = new Date('2026-05-03T10:00:00.000Z');
     const location = {
       _id: locationId,
@@ -871,6 +892,8 @@ describe('SessionsService', () => {
   });
 
   describe('slot booking', () => {
+    // Booked before the fixed May 2026 dates below, so they're in the future.
+    beforeEach(() => pinClock(new Date('2026-04-01T00:00:00.000Z')));
     const startTime = new Date('2026-05-03T10:00:00.000Z');
     const freeLocation = {
       _id: locationId,
@@ -1011,6 +1034,8 @@ describe('SessionsService', () => {
   });
 
   describe('opening hours (Lagos time)', () => {
+    // Booked before the fixed May 2026 dates below, so they're in the future.
+    beforeEach(() => pinClock(new Date('2026-04-01T00:00:00.000Z')));
     // Times below are Lagos wall-clock; Lagos is UTC+1.
     const lagos = (isoLocal: string) => new Date(`${isoLocal}+01:00`);
     const book = (location: any, startLocal: string, minutes: number) => {
