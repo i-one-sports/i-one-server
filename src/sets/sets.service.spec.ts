@@ -10,7 +10,7 @@ describe('SetsService', () => {
   let service: SetsService;
   let setRepository: { findRaw: jest.Mock; insertMany: jest.Mock; findAndPopulate: jest.Mock; create: jest.Mock };
   let sessionRepository: { findOne: jest.Mock };
-  let existingTeams: Array<{ players: Types.ObjectId[] }>;
+  let existingTeams: Array<{ _id?: Types.ObjectId; name?: string; players: Types.ObjectId[] }>;
 
   const kickOff = new Date('2026-12-30T17:00:00.000Z');
   const sessionId = new Types.ObjectId().toString();
@@ -39,11 +39,23 @@ describe('SetsService', () => {
     setRepository = {
       findRaw: jest.fn(() => ({
         countDocuments: jest.fn().mockImplementation(async () => existingTeams.length),
-        find: () => ({ select: () => ({ lean: async () => existingTeams }) }),
+        find: () => ({ select: () => ({ lean: async () => existingTeams.map((t) => ({ ...t, players: [...t.players] })) }) }),
+        // Just the late-arrival update: add a player to a team that isn't full.
+        findOneAndUpdate: jest.fn(async (filter: Record<string, unknown>, update: { $addToSet: { players: Types.ObjectId } }) => {
+          const team = existingTeams.find((t) => String(t._id) === String(filter._id));
+          const full = Object.keys(filter).find((k) => /^players\.\d+$/.test(k));
+          if (!team || (full && team.players.length > Number(full.split('.')[1]))) return null;
+          team.players.push(update.$addToSet.players);
+          return team;
+        }),
       })),
       insertMany: jest.fn().mockResolvedValue([]),
       findAndPopulate: jest.fn().mockResolvedValue([]),
-      create: jest.fn(async (doc: unknown) => doc),
+      create: jest.fn(async (doc: { name: string; players: Types.ObjectId[] }) => {
+        const team = { _id: new Types.ObjectId(), ...doc };
+        existingTeams.push(team);
+        return team;
+      }),
     };
     sessionRepository = { findOne: jest.fn() };
     service = new SetsService(setRepository as unknown as SetRepository, sessionRepository as unknown as SessionRepository);
@@ -64,7 +76,7 @@ describe('SetsService', () => {
   });
 
   describe('createSet', () => {
-    it('makes teams only from checked-in players; the rest of the checked-in sit on the bench', async () => {
+    it('makes teams only from checked-in players; the last to arrive are a short team', async () => {
       const [a, b, c, d, e] = ids(5);
       sessionRepository.findOne.mockResolvedValue(session({ members: [captain, a, b, c, d, e, deputy], checkIns: checkIns([a, b, c, d, e]) }));
 
@@ -73,8 +85,9 @@ describe('SetsService', () => {
       expect(insertedTeams()).toEqual([
         [a.toString(), c.toString()],
         [b.toString(), d.toString()],
-      ]);
-      expect(result.bench).toEqual([e.toString()]); // captain and deputy never checked in: not on the bench either
+        [e.toString()], // Team 3, short: it borrows players for its games
+      ]); // captain and deputy never checked in: no team
+      expect(result.bench).toEqual([]);
     });
 
     it('not before the lock (20 min before kick-off): TEAMS_NOT_YET', async () => {
@@ -134,28 +147,48 @@ describe('SetsService', () => {
     });
   });
 
-  describe('late check-ins: a full bench becomes the next team', () => {
-    const [a, b, c, d, e, f] = ids(6);
-    const playing = session({ members: [captain, a, b, c, d, e, f], checkIns: checkIns([a, b, c, d, e, f]) });
+  describe('late check-ins join the short team, then start a new one', () => {
+    const [a, b, c, d, e, f, g] = ids(7);
+    const team = (name: string, players: Types.ObjectId[]) => ({ _id: new Types.ObjectId(), name, players });
+    const playing = (arrived: Types.ObjectId[], extra: Record<string, unknown> = {}) =>
+      session({ members: [captain, a, b, c, d, e, f, g], checkIns: checkIns(arrived), ...extra });
+    const names = () => existingTeams.map((t) => `${t.name}:${t.players.length}`);
 
-    it('winner-stays: the bench reaching a full team becomes Team 3', async () => {
-      existingTeams = [{ players: [a, c] }, { players: [b, d] }];
-      sessionRepository.findOne.mockResolvedValue(playing);
-      const team = await service.addTeamFromBench(sessionId, at(10));
-      expect(team).toMatchObject({ name: 'Team 3', players: [e.toString(), f.toString()] });
+    it('fills the short team first', async () => {
+      existingTeams = [team('Team 1', [a, c]), team('Team 2', [b, d]), team('Team 3', [e])];
+      sessionRepository.findOne.mockResolvedValue(playing([a, b, c, d, e, f]));
+      await expect(service.placeLateArrivals(sessionId, at(10))).resolves.toEqual({ joined: 1, created: 0 });
+      expect(names()).toEqual(['Team 1:2', 'Team 2:2', 'Team 3:2']);
     });
 
-    it('a bench short of a full team stays the bench', async () => {
-      existingTeams = [{ players: [a, c] }, { players: [b, d] }];
-      sessionRepository.findOne.mockResolvedValue({ ...playing, checkIns: checkIns([a, b, c, d, e]) });
-      await expect(service.addTeamFromBench(sessionId, at(10))).resolves.toBeNull();
+    it('winner-stays: once it is full, the next late arrival starts Team 4 at the back', async () => {
+      existingTeams = [team('Team 1', [a, c]), team('Team 2', [b, d]), team('Team 3', [e])];
+      sessionRepository.findOne.mockResolvedValue(playing([a, b, c, d, e, f, g]));
+      await expect(service.placeLateArrivals(sessionId, at(10))).resolves.toEqual({ joined: 1, created: 1 });
+      expect(names()).toEqual(['Team 1:2', 'Team 2:2', 'Team 3:2', 'Team 4:1']);
+      expect(existingTeams[3].players.map(String)).toEqual([g.toString()]);
     });
 
-    it('round-robin: late arrivals stay subs (the fixture list is fixed)', async () => {
-      existingTeams = [{ players: [a, c] }, { players: [b, d] }];
-      sessionRepository.findOne.mockResolvedValue({ ...playing, rotationFormat: ROTATION_FORMAT.ROUND_ROBIN });
-      await expect(service.addTeamFromBench(sessionId, at(10))).resolves.toBeNull();
+    it('round-robin: fills the short team, but never adds a team (the fixtures are fixed)', async () => {
+      existingTeams = [team('Team 1', [a, c]), team('Team 2', [b, d]), team('Team 3', [e])];
+      sessionRepository.findOne.mockResolvedValue(playing([a, b, c, d, e, f, g], { rotationFormat: ROTATION_FORMAT.ROUND_ROBIN }));
+      await expect(service.placeLateArrivals(sessionId, at(10))).resolves.toEqual({ joined: 1, created: 0 });
       expect(setRepository.create).not.toHaveBeenCalled();
+    });
+
+    it('teams sort by number, so Team 10 is last, not Team 9', async () => {
+      existingTeams = [team('Team 10', [g]), team('Team 9', [a, b])];
+      sessionRepository.findOne.mockResolvedValue(playing([a, b, g, f]));
+      await service.placeLateArrivals(sessionId, at(10));
+      expect(existingTeams[0].players.map(String)).toEqual([g.toString(), f.toString()]);
+    });
+
+    it('nothing to do: everyone checked in has a team, or no teams yet', async () => {
+      existingTeams = [team('Team 1', [a, c]), team('Team 2', [b, d])];
+      sessionRepository.findOne.mockResolvedValue(playing([a, b, c, d]));
+      await expect(service.placeLateArrivals(sessionId, at(10))).resolves.toEqual({ joined: 0, created: 0 });
+      existingTeams = [];
+      await expect(service.placeLateArrivals(sessionId, at(10))).resolves.toEqual({ joined: 0, created: 0 });
     });
   });
 

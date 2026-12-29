@@ -40,3 +40,12 @@ export class EndMatchDto {
   @IsEnum(['teamOne', 'teamTwo'])
   penaltyWinner?: 'teamOne' | 'teamTwo';
 }
+
+// Lend a player to a short team for one game (PUT /matches/:matchId/lend).
+export class LendPlayerDto {
+  @IsMongoId()
+  userId: string;
+
+  @IsEnum(['teamOne', 'teamTwo'])
+  team: 'teamOne' | 'teamTwo';
+}

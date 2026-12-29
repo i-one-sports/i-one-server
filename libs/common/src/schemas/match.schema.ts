@@ -30,6 +30,30 @@ export class GoalScorer {
 
 export const GoalScorerSchema = SchemaFactory.createForClass(GoalScorer);
 
+// A player lent to a short team for this one game (Session Testing: sessions
+// have no subs). Their own team isn't in this game; after it they're back on
+// it. Recorded by the referee, the session captain or a deputy.
+@Schema({ _id: false })
+export class LentPlayer {
+  @Prop({ type: SchemaTypes.ObjectId, ref: 'User', required: true })
+  userId: Types.ObjectId;
+
+  @Prop({ type: String, enum: ['teamOne', 'teamTwo'], required: true })
+  team: 'teamOne' | 'teamTwo';
+
+  // Their own team (null if they have none).
+  @Prop({ type: SchemaTypes.ObjectId, ref: 'Set', default: null })
+  from: Types.ObjectId | null;
+
+  @Prop({ type: SchemaTypes.ObjectId, ref: 'User', required: true })
+  by: Types.ObjectId;
+
+  @Prop({ type: Date, required: true })
+  at: Date;
+}
+
+export const LentPlayerSchema = SchemaFactory.createForClass(LentPlayer);
+
 // One row per referee change on a match: assigned, handed off, or removed (referee: null).
 @Schema({ _id: false })
 export class RefereeChange {
@@ -158,6 +182,9 @@ export class Match extends AbstractDocument {
 
   @Prop({ type: [RefereeChangeSchema], default: [] })
   refereeHistory: RefereeChange[];
+
+  @Prop({ type: [LentPlayerSchema], default: [] })
+  lent: LentPlayer[];
 
   // Set when the match ends. Only CONFIRMED results may feed stats.
   @Prop({ type: String, enum: Object.values(MATCH_RESULT_STATUS) })

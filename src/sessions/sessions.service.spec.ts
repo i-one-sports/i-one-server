@@ -63,7 +63,7 @@ describe('SessionsService', () => {
     refundPayment: jest.Mock;
   };
   let notificationService: { send: jest.Mock };
-  let setsService: { createSet: jest.Mock; makeTeamsIfDue: jest.Mock; addTeamFromBench: jest.Mock };
+  let setsService: { createSet: jest.Mock; makeTeamsIfDue: jest.Mock; placeLateArrivals: jest.Mock };
   let monthlyPassService: { onActivated: jest.Mock; findCoveringPass: jest.Mock; passOffer: jest.Mock };
 
   const userId = new Types.ObjectId();
@@ -115,7 +115,7 @@ describe('SessionsService', () => {
     setsService = {
       createSet: jest.fn().mockResolvedValue([]),
       makeTeamsIfDue: jest.fn().mockResolvedValue(null),
-      addTeamFromBench: jest.fn().mockResolvedValue(null),
+      placeLateArrivals: jest.fn().mockResolvedValue({ joined: 0, created: 0 }),
     };
     monthlyPassService = {
       onActivated: jest.fn(),
@@ -1336,11 +1336,15 @@ describe('SessionsService', () => {
       await expect(service.checkInFor(sessionId.toString(), member.toString(), deputy.toString())).rejects.toMatchObject({ status: HttpStatus.FORBIDDEN });
     });
 
-    it('a late check-in once teams exist: if the bench is now a full team, it is added and screens are told', async () => {
-      setsService.addTeamFromBench.mockResolvedValue({ name: 'Team 4' });
+    it('a late check-in once teams exist joins the short team, or starts a new one; screens are told', async () => {
+      setsService.placeLateArrivals.mockResolvedValue({ joined: 0, created: 1 });
       await service.checkIn(sessionId.toString(), member.toString(), near);
-      expect(setsService.addTeamFromBench).toHaveBeenCalledWith(sessionId.toString(), expect.any(Date));
+      expect(setsService.placeLateArrivals).toHaveBeenCalledWith(sessionId.toString(), expect.any(Date));
       expect(sessionPaymentService.publishSessionUpdate).toHaveBeenCalledWith(sessionId.toString(), 'team_added');
+
+      setsService.placeLateArrivals.mockResolvedValue({ joined: 1, created: 0 });
+      await service.checkIn(sessionId.toString(), member.toString(), near);
+      expect(sessionPaymentService.publishSessionUpdate).toHaveBeenCalledWith(sessionId.toString(), 'teams_changed');
     });
   });
 

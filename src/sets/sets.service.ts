@@ -7,6 +7,7 @@ import { Types } from 'mongoose';
 import { isLocked } from '../sessions/session-window';
 import { isSessionDeputy } from '../sessions/session-roles';
 import { MIN_TEAMS, planTeams } from './team-plan';
+import { byTeamNumber } from '../matches/rotation.service';
 
 const CLOSED = [SESSION_STATUS.CANCELLED, SESSION_STATUS.REFUNDED, SESSION_STATUS.COMPLETED];
 const isDuplicateKey = (error: unknown) => (error as { code?: number } | null)?.code === 11000;
@@ -92,7 +93,7 @@ export class SetsService {
     }
 
     const plan = planTeams(teamPlayers(session), { playersPerTeam: session.playersPerTeam, setNumber: session.setNumber });
-    if (plan.teams.length < MIN_TEAMS) {
+    if (plan.full < MIN_TEAMS) {
       throw new CustomHttpException(
         `At least ${MIN_TEAMS * session.playersPerTeam} checked-in players are needed to make ${MIN_TEAMS} teams`,
         HttpStatus.BAD_REQUEST,
@@ -118,7 +119,8 @@ export class SetsService {
     return {
       message: 'Sets created successfully',
       sets: updatedSets,
-      // Checked-in players not in a team: subs.
+      // Players without a team: only when an older session's team limit is
+      // reached. Normally empty: the leftovers are a short team.
       bench: plan.bench,
     };
   }
@@ -136,7 +138,7 @@ export class SetsService {
     if (session.paymentRequired && session.paymentStatus !== 'COMPLETED') return null;
 
     const plan = planTeams(teamPlayers(session), { playersPerTeam: session.playersPerTeam, setNumber: session.setNumber });
-    if (plan.teams.length < MIN_TEAMS) return null;
+    if (plan.full < MIN_TEAMS) return null;
 
     try {
       return await this.createSet(sessionId, now);
@@ -146,34 +148,58 @@ export class SetsService {
     }
   }
 
-  // A late check-in once teams exist goes to the bench. When the bench has a
-  // full team's worth, they become the next team, at the back of the queue
-  // (winner-stays only: a round-robin fixture list is fixed at the start, so
-  // there late arrivals stay subs). Returns the new team, or null.
-  async addTeamFromBench(sessionId: string, now = new Date()) {
+  // Late check-ins once teams exist: each joins the last team while it's
+  // short (fewer than playersPerTeam). Once it's full, the next late arrival
+  // starts a new short team at the back of the queue, winner-stays only: a
+  // round-robin fixture list is fixed at the start, so there late arrivals
+  // only fill the short team. Atomic per player, so two check-ins at once
+  // can't overfill a team or both start Team N+1. Returns what changed.
+  async placeLateArrivals(sessionId: string, now = new Date()): Promise<{ joined: number; created: number }> {
+    const done = { joined: 0, created: 0 };
     const session: Session | null = await this.sessionRepository.findOne({ _id: sessionId });
-    if (!session || CLOSED.includes(session.status) || session.finished) return null;
-    if (session.stopTime && now >= new Date(session.stopTime)) return null;
-    if (session.rotationFormat === ROTATION_FORMAT.ROUND_ROBIN) return null;
-    if (!(session.playersPerTeam > 0)) return null;
+    if (!session || CLOSED.includes(session.status) || session.finished) return done;
+    if (session.stopTime && now >= new Date(session.stopTime)) return done;
+    const size = session.playersPerTeam;
+    if (!(size > 0)) return done;
 
     const sid = new Types.ObjectId(sessionId);
-    const teams = await this.setRepository.findRaw().find({ session: sid }).select('players').lean<Array<Pick<Set, 'players'>>>();
-    if (teams.length === 0) return null;
-    const inTeam = teams.flatMap((t) => (t.players ?? []).map(String));
-    const bench = checkedInMembers(session).filter((id) => !inTeam.includes(id));
-    if (bench.length < session.playersPerTeam) return null;
+    const sets = this.setRepository.findRaw();
+    type Team = Pick<Set, '_id' | 'name' | 'players'>;
+    const load = async () => (await sets.find({ session: sid }).select('name players').lean<Team[]>()).sort(byTeamNumber);
+    // Read once, then kept up to date in memory; read again only when another
+    // check-in changed the teams at the same moment (a write was refused).
+    let teams = await load();
+    for (let tries = 0; tries < 50 && teams.length > 0; tries++) {
+      const inTeam = new globalThis.Set(teams.flatMap((t) => (t.players ?? []).map(String)));
+      const next = checkedInMembers(session).find((id) => !inTeam.has(id));
+      if (!next) return done;
+      const player = new Types.ObjectId(next);
 
-    try {
-      return await this.setRepository.create({
-        session: sid,
-        name: `Team ${teams.length + 1}`,
-        players: bench.slice(0, session.playersPerTeam),
-      } as unknown as Omit<Set, '_id'>);
-    } catch (error: unknown) {
-      if (isDuplicateKey(error)) return null; // another check-in made it at the same moment
-      throw error;
+      const last = teams[teams.length - 1];
+      if ((last.players ?? []).length < size) {
+        const filled = await sets.findOneAndUpdate(
+          { _id: last._id, players: { $ne: player }, [`players.${size - 1}`]: { $exists: false } },
+          { $addToSet: { players: player } },
+        );
+        if (filled) {
+          done.joined++;
+          last.players = [...(last.players ?? []), player] as Team['players'];
+        } else {
+          teams = await load(); // someone else took the spot
+        }
+        continue;
+      }
+      if (session.rotationFormat === ROTATION_FORMAT.ROUND_ROBIN) return done;
+      try {
+        const made: Team = await this.setRepository.create({ session: sid, name: `Team ${teams.length + 1}`, players: [player] } as unknown as Omit<Set, '_id'>);
+        done.created++;
+        teams = [...teams, made];
+      } catch (error: unknown) {
+        if (!isDuplicateKey(error)) throw error;
+        teams = await load(); // another check-in made it at the same moment
+      }
     }
+    return done;
   }
 
   async viewAllSets() {

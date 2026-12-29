@@ -239,10 +239,10 @@ describe('session lock, shares and deputies (e2e)', () => {
     await lifecycle.lock(new Date());
     expect(await teamsOf(sessionId)).toHaveLength(0); // not at the lock any more
     await lifecycle.makeTeams(kickOff);
-    expect((await teamsOf(sessionId)).map((t) => t.players.length)).toEqual([3, 3]); // 7 at 3-a-side: 2 teams, 1 on the bench
+    expect((await teamsOf(sessionId)).map((t) => t.players.length)).toEqual([3, 3, 1]); // 7 at 3-a-side: 2 full teams and a short Team 3
   });
 
-  it('a full free session: 7 check in → 2 teams + 1 on the bench; 2 late arrivals make Team 3', async () => {
+  it('late arrivals: the 7th starts a short Team 3, the 8th and 9th fill it', async () => {
     const players = await registerAll(['Cap5', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'T8', 'T9']);
     const [captain, d1] = players;
     const sessionId = await potSession(captain, players.slice(1), LOCATION_TIER.FREE);
@@ -250,15 +250,48 @@ describe('session lock, shares and deputies (e2e)', () => {
 
     await kickOffIn(sessionId, -1); // kicked off a minute ago
     for (const p of players.slice(0, 6)) await checkIn(p, sessionId);
-    expect(await teamsOf(sessionId)).toHaveLength(2); // the 6th check-in made 2 teams of 3
-    await checkIn(players[6], sessionId); // on the bench
-    expect((await teamsOf(sessionId)).map((t) => t.players.length)).toEqual([3, 3]);
+    expect((await teamsOf(sessionId)).map((t) => t.players.length)).toEqual([3, 3]); // the 6th check-in made 2 teams
+    await checkIn(players[6], sessionId);
+    expect((await teamsOf(sessionId)).map((t) => t.players.length)).toEqual([3, 3, 1]); // a new, short Team 3
 
-    // Two late arrivals: the bench has a team's worth.
     await checkIn(players[7], sessionId);
     await ctx.agent.put(`/i-one/sessions/${sessionId}/check-in/${players[8].id}`).set('Cookie', d1.cookie).expect(ok);
     const teams = await teamsOf(sessionId);
     expect(teams.map((t) => t.name)).toEqual(['Team 1', 'Team 2', 'Team 3']);
     expect(teams[2].players.map(String)).toEqual([players[6], players[7], players[8]].map((p) => p.id));
+  });
+
+  it("8 check in at 3-a-side: Team 3 has 2; when it's up, the captain lends it a Team 2 player for that game only", async () => {
+    const players = await registerAll(['Cap6', 'U2', 'U3', 'U4', 'U5', 'U6', 'U7', 'U8']);
+    const [captain] = players;
+    const sessionId = await potSession(captain, players.slice(1), LOCATION_TIER.FREE);
+    await kickOffIn(sessionId, -1);
+    for (const p of players) await checkIn(p, sessionId);
+    const [one, two, three] = await teamsOf(sessionId);
+    expect([one, two, three].map((t) => t.players.length)).toEqual([3, 3, 2]);
+    const cookieOf = (userId: unknown) => players.find((p) => p.id === String(userId))!.cookie;
+
+    // Game 1: Team 1 v Team 2, a draw won by Team 1 on penalties. Team 3 is up next.
+    const [game1] = (await ctx.agent.post(`/i-one/matches/matchup/${sessionId}`).set('Cookie', captain.cookie).expect(ok)).body;
+    await ctx.agent.post(`/i-one/matches/start/${game1._id}`).set('Cookie', cookieOf(one.players[0])).expect(ok);
+    const ended = (await ctx.agent.post(`/i-one/matches/end/${game1._id}`).set('Cookie', cookieOf(one.players[0])).send({ expectedScoreVersion: 0, penaltyWinner: 'teamOne' }).expect(ok)).body;
+    const game2 = ended.next;
+    expect(String(game2.teamTwo?._id ?? game2.teamTwo)).toBe(String(three._id));
+
+    // A Team 2 player (their team isn't in game 2) is lent to Team 3.
+    const lender = String(two.players[0]);
+    const lendTo = (cookie: string[], userId: string) =>
+      ctx.agent.put(`/i-one/matches/${game2._id}/lend`).set('Cookie', cookie).send({ userId, team: 'teamTwo' });
+    await lendTo(cookieOf(two.players[1]), lender).expect(403); // a plain player can't
+    const refused = await lendTo(captain.cookie, String(one.players[1])).expect(400); // Team 1 is playing
+    expect(refused.body.details).toMatchObject({ code: 'PLAYER_IN_THIS_GAME' });
+    const lent = (await lendTo(captain.cookie, lender).expect(ok)).body;
+    expect(lent.short).toEqual({ teamOne: 0, teamTwo: 0 });
+    expect(lent.lent).toEqual([expect.objectContaining({ userId: lender, team: 'teamTwo', from: String(two._id) })]);
+    const full = await lendTo(captain.cookie, String(two.players[1])).expect(400);
+    expect(full.body.details).toMatchObject({ code: 'TEAM_FULL' });
+
+    // Teams themselves don't change: the loan is on this game only.
+    expect((await teamsOf(sessionId)).map((t) => t.players.length)).toEqual([3, 3, 2]);
   });
 });
