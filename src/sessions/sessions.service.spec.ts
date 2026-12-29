@@ -316,6 +316,48 @@ describe('SessionsService', () => {
       ).rejects.toMatchObject({ status: HttpStatus.UNAUTHORIZED });
     });
 
+    describe('the most players (no fixed number of teams)', () => {
+      const config = (extra: Partial<Parameters<SessionsService['createSession']>[0]>) =>
+        ({ playersPerTeam: 4, timeDuration: 60, minsPerSet: 10, startTime, winningDecider: 'penalties', ...extra }) as Parameters<SessionsService['createSession']>[0];
+      beforeEach(() => {
+        sessionRepository.findOne.mockResolvedValueOnce({ _id: sessionId, location: locationId }).mockResolvedValue(null);
+        captainsService.isCaptain.mockResolvedValue(true);
+        locationRepository.findOne.mockResolvedValue({ _id: locationId, tier: LOCATION_TIER.FREE, openingHour: '00:00', closingHour: '23:59' });
+      });
+
+      it('takes up to maxPlayers (15 at 4-a-side), with no number of teams', async () => {
+        await service.createSession(config({ maxPlayers: 15 }), userId.toString(), sessionId.toString());
+        expect(sessionModel.findOneAndUpdate).toHaveBeenCalledWith(
+          { _id: sessionId },
+          expect.objectContaining({ maxNumber: 15, setNumber: 0, playersPerTeam: 4 }),
+          expect.anything(),
+        );
+      });
+
+      it('an older app sending setNumber still works: playersPerTeam × setNumber', async () => {
+        await service.createSession(config({ setNumber: 5 }), userId.toString(), sessionId.toString());
+        expect(sessionModel.findOneAndUpdate).toHaveBeenCalledWith(
+          { _id: sessionId },
+          expect.objectContaining({ maxNumber: 20, setNumber: 5 }),
+          expect.anything(),
+        );
+      });
+
+      it('neither given: MAX_PLAYERS_REQUIRED', async () => {
+        await expect(service.createSession(config({}), userId.toString(), sessionId.toString())).rejects.toMatchObject({
+          status: HttpStatus.BAD_REQUEST,
+          response: expect.objectContaining({ details: { code: 'MAX_PLAYERS_REQUIRED' } }),
+        });
+        expect(sessionModel.findOneAndUpdate).not.toHaveBeenCalled();
+      });
+
+      it('fewer than 2 teams (7 at 4-a-side): MAX_PLAYERS_TOO_FEW', async () => {
+        await expect(service.createSession(config({ maxPlayers: 7 }), userId.toString(), sessionId.toString())).rejects.toMatchObject({
+          response: expect.objectContaining({ details: { code: 'MAX_PLAYERS_TOO_FEW', minPlayers: 8 } }),
+        });
+      });
+    });
+
     it('rejects sessions outside location operating hours', async () => {
       sessionRepository.findOne.mockResolvedValueOnce({
         _id: sessionId,
@@ -813,6 +855,7 @@ describe('SessionsService', () => {
         timeDuration: 60,
         playersPerTeam: 5,
         setNumber: 2,
+        maxNumber: 10,
         paymentStatus: 'NOT_INITIATED',
       };
       sessionRepository.findOne.mockResolvedValueOnce(before).mockResolvedValue(null);
@@ -851,7 +894,7 @@ describe('SessionsService', () => {
           date: 'Sunday 3 May 2026',
           time: '11:00 AM – 12:00 PM',
           rescheduledBy: 'chidi',
-          format: '5-a-side · 2 teams · 10 players',
+          format: '5-a-side · up to 10 players',
           payment: '₦20,000 for the pitch, split between the players',
         }),
       });
@@ -928,7 +971,7 @@ describe('SessionsService', () => {
           date: 'Sunday 3 May 2026',
           time: '11:00 AM – 12:00 PM', // 10:00 UTC is 11:00 in Lagos
           duration: '1 hour',
-          format: '2-a-side · 2 teams · 4 players',
+          format: '2-a-side · up to 4 players',
           rules: 'Winner stays on · draws: penalties',
           payment: 'Free',
         },
