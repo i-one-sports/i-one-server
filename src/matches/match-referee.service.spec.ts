@@ -365,4 +365,89 @@ describe('MatchRefereeService', () => {
       ).rejects.toMatchObject({ status: HttpStatus.BAD_REQUEST });
     });
   });
+
+  describe('lending a player to a short team (2-a-side: teamTwo has 1)', () => {
+    const teamThree = id();
+    const free = id(); // on Team 3, not in this game
+    const stranger = id(); // not in the session
+    const refUser = id();
+    const session = { _id: sessionId, captain, playersPerTeam: 2, members: [captain, teamOnePlayer, teamTwoPlayer, free, spectator], checkIns: [] };
+    const teams = [
+      { _id: teamOne, players: [teamOnePlayer, captain] },
+      { _id: teamTwo, players: [teamTwoPlayer] },
+      { _id: teamThree, players: [free, spectator] },
+    ];
+
+    beforeEach(() => {
+      // A session's teams come in one read; a match's two teams in another.
+      setRepository.find.mockImplementation(async (f: { session?: Types.ObjectId; _id?: { $in: Types.ObjectId[] } }) =>
+        f.session ? teams : teams.filter((t) => (f._id?.$in ?? []).some((x) => String(x) === String(t._id))),
+      );
+      sessionRepository.findOne.mockResolvedValue(session);
+      matchRepository.findOneAndUpdate.mockImplementation(async (_f, u) =>
+        match({ lent: u.$push ? [u.$push.lent] : [] }),
+      );
+    });
+    const lend = (by: Types.ObjectId, player: Types.ObjectId, team: 'teamOne' | 'teamTwo' = 'teamTwo') =>
+      service.lendPlayer(matchId.toString(), by.toString(), player.toString(), team);
+
+    it('the captain lends a Team 3 player to teamTwo for this game: recorded, screens told, nobody short', async () => {
+      loadMatch(match());
+      const result = await lend(captain, free);
+
+      expect(matchRepository.findOneAndUpdate).toHaveBeenCalledWith(
+        expect.objectContaining({ _id: matchId, status: MATCH_STATUS.SCHEDULED, 'lent.userId': { $ne: free } }),
+        { $push: { lent: expect.objectContaining({ userId: free, team: 'teamTwo', from: teamThree, by: captain }) } },
+      );
+      expect(result.short).toEqual({ teamOne: 0, teamTwo: 0 });
+      expect(setRepository.find).toHaveBeenCalledTimes(1); // the session's teams, read once
+      expect(matchEvents.emitMatchEvent).toHaveBeenCalledWith(expect.objectContaining({ type: 'lent_changed', short: { teamOne: 0, teamTwo: 0 } }));
+    });
+
+    it("the game's referee can lend; a plain player can't", async () => {
+      const ref = ownPhone(refUser);
+      loadMatch(match({ referee: ref._id }));
+      refereesService.findById.mockResolvedValue(ref);
+      await expect(lend(refUser, free)).resolves.toBeDefined();
+      await expect(lend(spectator, free)).rejects.toMatchObject({ status: HttpStatus.FORBIDDEN });
+    });
+
+    it.each([
+      ['the team is full', () => lend(captain, free, 'teamOne'), 'TEAM_FULL'],
+      ["the player's team is in this game", () => lend(captain, teamOnePlayer), 'PLAYER_IN_THIS_GAME'],
+      ["the player isn't in the session", () => lend(captain, stranger), 'NOT_CHECKED_IN'],
+    ])('refused when %s', async (_label, call, code) => {
+      loadMatch(match());
+      await expect(call()).rejects.toMatchObject({ response: expect.objectContaining({ details: { code } }) });
+      expect(matchRepository.findOneAndUpdate).not.toHaveBeenCalled();
+    });
+
+    it('refused once lent already, and once the game has started', async () => {
+      loadMatch(match({ lent: [{ userId: free, team: 'teamTwo' }] }));
+      await expect(lend(captain, free)).rejects.toMatchObject({ response: expect.objectContaining({ details: { code: 'ALREADY_LENT' } }) });
+      loadMatch(match({ status: MATCH_STATUS.LIVE }));
+      await expect(lend(captain, free)).rejects.toMatchObject({ response: expect.objectContaining({ details: { code: 'GAME_STARTED' } }) });
+    });
+
+    it('a lent player plays for that side in this game (goals, assists, referee checks)', async () => {
+      const players = await service.playersOf(match({ lent: [{ userId: free, team: 'teamTwo' }] }));
+      expect([...players.teamTwo]).toEqual([teamTwoPlayer.toString(), free.toString()]);
+      expect(players.teamOne.has(free.toString())).toBe(false);
+    });
+
+    it('the next game has no loans: they are back on their own team', async () => {
+      const players = await service.playersOf(match({ lent: [] }));
+      expect(players.teamTwo.has(free.toString())).toBe(false);
+    });
+
+    it('a loan can be undone before the game starts', async () => {
+      loadMatch(match({ lent: [{ userId: free, team: 'teamTwo' }] }));
+      const result = await service.unlendPlayer(matchId.toString(), captain.toString(), free.toString());
+      expect(matchRepository.findOneAndUpdate).toHaveBeenCalledWith(
+        { _id: matchId, status: MATCH_STATUS.SCHEDULED },
+        { $pull: { lent: { userId: free } } },
+      );
+      expect(result.short).toEqual({ teamOne: 0, teamTwo: 1 });
+    });
+  });
 });

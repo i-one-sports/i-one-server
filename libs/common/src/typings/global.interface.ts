@@ -174,6 +174,15 @@ export type MatchLifecycleEvent =
       // The new referee's roster entry; null = the match is now unofficiated.
       referee: string | Types.ObjectId | null;
       by: string | Types.ObjectId;
+    }
+  | {
+      // A player was lent to a short team for this game, or the loan undone.
+      type: 'lent_changed';
+      matchId: string | Types.ObjectId;
+      sessionId: string | Types.ObjectId;
+      lent: Array<{ userId: string | Types.ObjectId; team: 'teamOne' | 'teamTwo'; from: string | Types.ObjectId | null }>;
+      short: { teamOne: number; teamTwo: number };
+      by: string | Types.ObjectId;
     };
 
 export type MatchStreamEvent = MatchScoreUpdateEvent | MatchLifecycleEvent;

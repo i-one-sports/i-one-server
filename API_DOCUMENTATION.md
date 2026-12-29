@@ -71,7 +71,7 @@ A guest gets a **different, smaller response** from the same route. It never con
 | Session | `_id, location` (pitch view, or its id), `startTime, stopTime, timeDuration, playersPerTeam, matchType, status, phase, inProgress, finished, isFull, maxNumber, memberCount, spotsLeft, paymentRequired, paymentMode, paymentTarget, paymentAmount, requiresPass` (monthly pitch: a pass is needed to join). No member list |
 | Match | `_id, session, sequence, status, isStarted, matchType, teamOne/teamTwo { _id, name, playerCount }, teamOneScore, teamTwoScore, startedAt, endedAt, winner` (team id), `decidedBy, penaltyWinner, goals[{ team, at }]` (which team scored, never who) |
 | Tournament | The public snapshot (see [Tournaments](#tournaments)) — no organiser or owners |
-| Stream events | `score` (scores, and `latestScorer: { team }` only), `match_started`, `match_finished` (no referee), `heartbeat`. `referee_changed` is not sent to guests. The `connected` message has `userId: null` |
+| Stream events | `score` (scores, and `latestScorer: { team }` only), `match_started`, `match_finished` (no referee), `heartbeat`. `referee_changed` and `lent_changed` are not sent to guests. The `connected` message has `userId: null` |
 
 List routes keep their shape: `GET /sessions/all` → `{ sessions: [guest sessions], pagination }`; `GET /tournaments` → `{ tournaments: [snapshots], pagination }`; the others return arrays of guest views.
 
@@ -124,7 +124,7 @@ function handle(stream: 'notifications' | 'match' | 'session' | 'payment' | 'tou
 
   switch (stream) {
     case 'notifications': return onNotification(msg);        // msg.type is the notification type
-    case 'match':         return onMatch(msg);               // msg.type: score | match_started | match_finished | referee_changed
+    case 'match':         return onMatch(msg);               // msg.type: score | match_started | match_finished | referee_changed | lent_changed
     case 'session':       return onSession(msg);             // msg.type: session_snapshot | session_update
     case 'payment':       return onPool(msg.snapshot);       // msg.type: pool_snapshot | pool_update
     case 'tournament':    return onTournament(msg.snapshot); // msg.event: status.changed | pitch.updated | details.updated | …
@@ -189,6 +189,8 @@ function onMatch(msg) {
       return;
     case 'referee_changed': // msg.referee is the new referee's roster entry, or null (no referee)
       return setReferee(msg.matchId, msg.referee);
+    case 'lent_changed':    // players lent to a short team for this game
+      return setLent(msg.matchId, msg.lent, msg.short);
   }
 }
 ```
@@ -206,7 +208,8 @@ function onSession(msg) {
     case 'paid':          return toast('A player paid');
     case 'checked_in':    return refreshCheckIns(); // session view's checkedIn
     case 'teams_ready':   return openTeams(); // GET /sets/:sessionId
-    case 'team_added':    return openTeams(); // a late team joined the queue
+    case 'teams_changed': return openTeams(); // a late arrival joined the short team
+    case 'team_added':    return openTeams(); // a late arrival started a new team
     case 'cancelled':     return showCancelled();
   }
 }
@@ -1354,13 +1357,13 @@ All of these are push only, with `payload: { sessionId, startTime }`. The amount
 | T−30 to the end | Check-in is open: a player taps "I'm here" within 300 m of the pitch, or the captain or a deputy ticks them |
 | T−20 to T | The captain or a deputy can tap "Make teams" early, from whoever has checked in |
 | T | Teams are made automatically from the checked-in players, if there are at least 2 teams' worth (and the pot is full). Otherwise they're made the moment enough check in, or the pot fills |
-| After teams are made | A late check-in goes to the **bench**. When the bench has a full team's worth, it becomes the next team, at the back of the queue (winner-stays only; in round-robin, late arrivals stay subs) |
+| After teams are made | A late check-in joins the last team while it's short. Once it's full, the next late arrival starts a new team at the back of the queue (winner-stays only; in round-robin the fixtures are fixed, so late arrivals only fill the short team) |
 
-- Teams: as many full teams as there are checked-in players for (players ÷ `playersPerTeam`, rounded down; an older session with a `setNumber` makes at most that many). The rest of the checked-in players are the bench. Players are dealt in check-in order.
+- Teams: as many full teams as there are checked-in players for (players ÷ `playersPerTeam`, rounded down; an older session with a `setNumber` makes at most that many). The players left over are **a team too**, still short (14 at 4-a-side → Teams 1–3 of 4 and Team 4 of 2), at the back of the queue. Full teams are dealt in check-in order; the last to arrive make up the short team. **Sessions have no subs or bench**: when the short team's game comes up, players from teams not in that game are [lent](#put-matchesmatchidlend) to it for that game.
 - **Nobody checked in** (an app version without check-in): teams are made from everyone who joined, as before.
 - **Too few checked in** at kick-off: nothing is cancelled. Teams wait until enough check in.
 - A paid player who never checks in doesn't play and isn't refunded (`pool.noShowPolicy`).
-- Session views return `checkedIn: [userId]`, in check-in order. Every change sends `session_update` with `reason: "checked_in"`; a new team from the bench sends `reason: "team_added"`.
+- Session views return `checkedIn: [userId]`, in check-in order. Every change sends `session_update` with `reason: "checked_in"`; a late arrival joining the short team sends `reason: "teams_changed"`, and one starting a new team sends `reason: "team_added"`.
 
 #### POST /sessions/:sessionId/check-in
 "I'm here". **Auth**: a member of the session.
@@ -1514,7 +1517,7 @@ Configure a session that was started. Only the session captain can call this.
 ```
 
 **Notes**:
-- **No number of teams** (Session Testing, Fix 1). The captain sets `playersPerTeam` and `maxPlayers`, the most players allowed (e.g. 24, so the pitch isn't overrun). People join until the lock, and at kick-off the app makes as many full teams as the checked-in players fill: 15 at 4-a-side = 3 teams + 3 on the bench, 23 = 5 teams + 3.
+- **No number of teams** (Session Testing, Fix 1). The captain sets `playersPerTeam` and `maxPlayers`, the most players allowed (e.g. 24, so the pitch isn't overrun). People join until the lock, and at kick-off the app makes as many full teams as the checked-in players fill: 15 at 4-a-side = 3 full teams + a short Team 4 of 3, 23 = 5 full teams + a short Team 6 of 3.
 - `maxPlayers` (required) — whole number, at least 2 teams' worth (`2 × playersPerTeam`). `maxNumber` = `maxPlayers`. Missing → `400 MAX_PLAYERS_REQUIRED`; too small → `400 MAX_PLAYERS_TOO_FEW` (`details.minPlayers`, e.g. 8 at 4-a-side).
 - `setNumber` (older apps only, optional) — a fixed number of teams. Sent without `maxPlayers`, the limit is `setNumber × playersPerTeam` as before, and teams are made up to `setNumber`. New apps should drop it. Saved as `0` when not sent.
 - `minsPerSet` is the length of **one game**.
@@ -1705,7 +1708,8 @@ Each member's `payment`:
 | `refund_requested` / `refunded` | A refund was started / returned the money |
 | `checked_in` | A player checked in, was ticked in, or had a check-in taken back (`checkedIn` on the session view) |
 | `teams_ready` | The teams were made — load them with `GET /sets/:sessionId` |
-| `team_added` | Late arrivals on the bench became a new team at the back of the queue — reload `GET /sets/:sessionId` |
+| `teams_changed` | A late arrival joined the short team — reload `GET /sets/:sessionId` |
+| `team_added` | A late arrival started a new team at the back of the queue — reload `GET /sets/:sessionId` |
 | `cancelled` | The session was cancelled |
 | `pool_opened`, `reserved`, `reservation_released`, `recomputed` | Pool sessions: the pot opened, a checkout is holding part of it, a hold ran out, or the pot was recounted |
 
@@ -1891,7 +1895,7 @@ Sets (teams) are made **automatically at kick-off from the players who checked i
 3. If it hasn't arrived after **~5 seconds**, call `GET /sets/:sessionId` once (the event may have been missed during a reconnect). Still empty → show a "Taking longer than expected" state with a **manual retry** button that calls `POST /sets/create/:sessionId` — this is the same endpoint auto-allocation uses internally, so retrying is safe and won't create duplicates (see error responses below).
 
 ### POST /sets/create/:sessionId
-"Make teams". Teams come from the checked-in players (everyone who joined, if nobody checked in): as many full teams as there are players for — players ÷ `playersPerTeam`, rounded down (at most `setNumber` for an older session that has one), at least 2 — dealt in check-in order. The rest are the **bench** (subs). Example: 15 checked in at 4-a-side → 3 teams of 4 and 3 on the bench.
+"Make teams". Teams come from the checked-in players (everyone who joined, if nobody checked in): as many full teams as there are players for — players ÷ `playersPerTeam`, rounded down (at most `setNumber` for an older session that has one), at least 2 — dealt in check-in order. The players left over are one more team, still short, at the back of the queue (no bench). Example: 15 checked in at 4-a-side → 3 teams of 4 and Team 4 of 3. At least 2 **full** teams are needed.
 
 **Auth required**: Yes (JWT cookie). From the lock (T−20) until kick-off: the captain or a deputy. From kick-off: any member (the retry button).
 
@@ -1903,17 +1907,17 @@ Sets (teams) are made **automatically at kick-off from the players who checked i
 {
   "message": "Sets created successfully",
   "sets": [ { "_id": "507f...", "session": "507f...", "name": "Team 1", "players": [...] }, ... ],
-  "bench": ["507f...", "507f..."]
+  "bench": []
 }
 ```
-- `bench` — ids of checked-in members not in a team. Returned only by this call; `GET /sets/:sessionId` returns the teams, and the bench is every checked-in member (`checkedIn` on the session) not in one.
+- `bench` — kept for older apps; normally empty. Only an older session at its `setNumber` limit can leave players without a team.
 
 **Error Responses**:
 - `403` — caller is not a member of this session, or it's before kick-off and the caller isn't the captain or a deputy
 - `402` — the session requires payment and isn't fully paid yet. Teams are made once it is (the pot is full, or every member has paid), the same as the automatic path
 - `400` — sets already exist for this session (safe to ignore when retrying — just call `GET /sets/:sessionId` instead), or the session has no team size
 - `400` `details.code: "TEAMS_NOT_YET"` — before the lock (20 min before kick-off)
-- `400` `details.code: "NOT_ENOUGH_PLAYERS"` — fewer than two teams' worth of checked-in players
+- `400` `details.code: "NOT_ENOUGH_PLAYERS"` — fewer than two full teams' worth of checked-in players
 - `404` — session not found
 
 ---
@@ -2258,6 +2262,9 @@ data: {
 // Referee assigned, handed off or removed (PUT / DELETE /matches/:matchId/referee)
 data: {"type":"referee_changed","matchId":"...","sessionId":"...","referee":"507f..." | null,"by":"<user id>"}
 
+// A player lent to a short team for this game, or the loan undone (PUT / DELETE /matches/:matchId/lend)
+data: {"type":"lent_changed","matchId":"...","sessionId":"...","lent":[{"userId":"...","team":"teamTwo","from":"<team id>" | null}],"short":{"teamOne":0,"teamTwo":1},"by":"<user id>"}
+
 // Heartbeat (every 30s)
 data: {"type":"heartbeat","timestamp":1234567890}
 ```
@@ -2333,6 +2340,43 @@ Remove the referee. The match carries on **unofficiated**: either playing team c
 **Success Response** `200 OK`: Updated match document.
 
 **Error Responses**: same as `PUT /matches/:matchId/referee`.
+
+---
+
+### PUT /matches/:matchId/lend
+Lend a player to a **short team** for this one game. Sessions have no subs: the players left over after full teams are a team too, and when its game comes up, players whose team isn't in that game fill it. After the game they're back on their own team (the next game has no loans).
+
+Example: 4-a-side, Team 4 has 2. Team 1 has just beaten Team 3; Team 4 is up against Team 1. The referee lends Ada and Bola from Team 2 to Team 4. Ada scores: the goal and that game's stats are Ada's, for Team 4.
+
+**Auth required**: Yes. The game's referee, the session captain or a deputy.
+
+**Request Body**: `{ "userId": "<player>", "team": "teamOne" | "teamTwo" }` (the side to lend them to).
+
+- Only while the game is `SCHEDULED`. It can still start short; nothing makes lending required.
+- The player must be checked in (or, if nobody has checked in, a member), must not already be playing in this game (their own team isn't one of the two sides, and they aren't lent already) and must not be its referee.
+- A lent player counts for that side in this game: goals, assists, the no-referee scoreboard, and a stats row for that side. Their own team gets nothing from this game.
+
+**Success Response** `200 OK`:
+```json
+{
+  "match": { "...": "the match, with lent" },
+  "lent": [ { "userId": "...", "team": "teamTwo", "from": "<their own team id, or null>" } ],
+  "short": { "teamOne": 0, "teamTwo": 1 }
+}
+```
+- `short` — how many each side still needs to be full (`playersPerTeam` − its players − lent to it).
+- Every change sends a match stream event `lent_changed` with the same `lent` and `short` (not sent to guests).
+
+**Error Responses**:
+- `400` `details.code`: `TEAM_FULL` · `PLAYER_IN_THIS_GAME` · `ALREADY_LENT` · `NOT_CHECKED_IN` · `PLAYER_IS_REFEREE` · `GAME_STARTED`
+- `403` — not the game's referee, the captain or a deputy
+- `404` — match or session not found
+- `409` — the game changed at the same moment (another loan filled the spot, or it started). Refresh and try again.
+
+### DELETE /matches/:matchId/lend/:userId
+Undo a loan before the game starts. Same people as above. **Success**: same body as `PUT`. **Errors**: `400 GAME_STARTED`, `403`, `404`.
+
+**For the app (referee screen):** before each game, if `short` on a side is above 0, show "Team 4 needs 2" and a picker of players not in this game (checked in, own team shown). Show lent players on that side with a "lent" tag, and let them be picked as scorers.
 
 ---
 

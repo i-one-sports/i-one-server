@@ -2,10 +2,13 @@ import { HttpStatus, Injectable } from '@nestjs/common';
 import { Types } from 'mongoose';
 import {
   CustomHttpException,
+  LentPlayer,
+  Match,
   MATCH_RESULT_STATUS,
   MATCH_STATUS,
   REFEREE_MODE,
   REFEREE_STATUS,
+  Session,
   SessionReferee,
 } from '@app/common';
 import { MatchRepository } from './matches.repository';
@@ -16,6 +19,7 @@ import { MatchStatsService } from 'src/stats/match-stats.service';
 import { MatchEventService } from './match-event.service';
 import { NotificationOutboxService } from 'src/notifications/notification-outbox.service';
 import { NOTIFICATION_TYPE } from 'src/notifications/notification.types';
+import { teamPlayers } from 'src/sets/sets.service';
 
 // How long the opposing side has to dispute a Referee-mode result. The result
 // counts toward stats immediately; a dispute inside this window voids it.
@@ -23,6 +27,11 @@ export const RESULT_REVIEW_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 type TeamSide = 'teamOne' | 'teamTwo';
 type Players = Record<TeamSide, globalThis.Set<string>>;
+type Id = Types.ObjectId | string;
+// What playersOf / shortOf need from a match.
+type Lineup = { teamOne: unknown; teamTwo: unknown; lent?: Array<Pick<LentPlayer, 'userId' | 'team'>> };
+type TeamRow = { _id: Id; players?: Id[] };
+const lentCount = (match: Lineup, side: TeamSide): number => (match.lent ?? []).filter((l) => l.team === side).length;
 
 export interface Officiating {
   match: any;
@@ -218,13 +227,106 @@ export class MatchRefereeService {
     return players.teamOne.has(userId) || players.teamTwo.has(userId);
   }
 
-  async playersOf(match: { teamOne: any; teamTwo: any }): Promise<Players> {
-    const sets = await this.setRepository.find({ _id: { $in: [match.teamOne, match.teamTwo] } });
-    const playersFor = (teamId: any) =>
-      new globalThis.Set<string>(
-        (sets.find((s: any) => s._id.toString() === teamId?.toString())?.players ?? []).map((p: any) => p.toString()),
-      );
-    return { teamOne: playersFor(match.teamOne), teamTwo: playersFor(match.teamTwo) };
+  // Who plays for each side in this game: the team's players plus anyone
+  // lent to it for this game. Used for goals, assists, referee eligibility
+  // and the no-referee scoreboard.
+  async playersOf(match: Lineup): Promise<Players> {
+    const sets: Array<{ _id: Id; players?: Id[] }> = await this.setRepository.find({ _id: { $in: [match.teamOne, match.teamTwo] } });
+    const playersFor = (side: TeamSide) =>
+      new globalThis.Set<string>([
+        ...(sets.find((s) => String(s._id) === String(match[side]))?.players ?? []).map(String),
+        ...(match.lent ?? []).filter((l) => l.team === side).map((l) => String(l.userId)),
+      ]);
+    return { teamOne: playersFor('teamOne'), teamTwo: playersFor('teamTwo') };
+  }
+
+  // Lends a player to a short team for this one game (sessions have no subs:
+  // the players left over after full teams are a team too). Before the game
+  // starts, by its referee, the session captain or a deputy. The player must
+  // be at the pitch (checked in) and not playing in this game already; after
+  // it they're back on their own team.
+  //
+  // The checks that need other collections (teams, check-ins, referee) run on
+  // one read of each, in memory; the update itself re-checks what can change
+  // underneath it (still scheduled, not lent yet, room on that side).
+  async lendPlayer(matchId: string, userId: string, playerId: string, team: TeamSide) {
+    const ctx = await this.forLending(matchId, userId);
+    const { match, size } = ctx;
+    if (!teamPlayers(ctx.session).includes(playerId)) {
+      throw new CustomHttpException("That player isn't checked in to this session", HttpStatus.BAD_REQUEST, { code: 'NOT_CHECKED_IN' });
+    }
+    if ((match.lent ?? []).some((l) => String(l.userId) === playerId)) {
+      throw new CustomHttpException('That player is already lent for this game', HttpStatus.BAD_REQUEST, { code: 'ALREADY_LENT' });
+    }
+    const own = ctx.teams.find((t) => (t.players ?? []).some((p) => String(p) === playerId));
+    if (own && [String(match.teamOne), String(match.teamTwo)].includes(String(own._id))) {
+      throw new CustomHttpException("That player's team is in this game", HttpStatus.BAD_REQUEST, { code: 'PLAYER_IN_THIS_GAME' });
+    }
+    if (ctx.referee && String(ctx.referee.user) === playerId) {
+      throw new CustomHttpException('That player is refereeing this game', HttpStatus.BAD_REQUEST, { code: 'PLAYER_IS_REFEREE' });
+    }
+    const room = size - ctx.sizeOf(match[team]);
+    if (room - lentCount(match, team) <= 0) {
+      throw new CustomHttpException('That team is already full', HttpStatus.BAD_REQUEST, { code: 'TEAM_FULL' });
+    }
+
+    const player = new Types.ObjectId(playerId);
+    const updated: Match | null = await this.matchRepository.findOneAndUpdate(
+      {
+        _id: match._id,
+        status: MATCH_STATUS.SCHEDULED,
+        'lent.userId': { $ne: player },
+        $expr: { $lt: [{ $size: { $filter: { input: { $ifNull: ['$lent', []] }, as: 'l', cond: { $eq: ['$$l.team', team] } } } }, room] },
+      },
+      { $push: { lent: { userId: player, team, from: own?._id ?? null, by: new Types.ObjectId(userId), at: new Date() } } },
+    );
+    if (!updated) {
+      throw new CustomHttpException('The game changed while lending — refresh and try again', HttpStatus.CONFLICT);
+    }
+    return this.lentChanged(updated, userId, ctx);
+  }
+
+  async unlendPlayer(matchId: string, userId: string, playerId: string) {
+    const ctx = await this.forLending(matchId, userId);
+    const updated: Match | null = await this.matchRepository.findOneAndUpdate(
+      { _id: ctx.match._id, status: MATCH_STATUS.SCHEDULED },
+      { $pull: { lent: { userId: new Types.ObjectId(playerId) } } },
+    );
+    if (!updated) throw new CustomHttpException("This game has started: lent players can't change", HttpStatus.BAD_REQUEST, { code: 'GAME_STARTED' });
+    return this.lentChanged(updated, userId, ctx);
+  }
+
+  // One read each of the match, the session, its teams and the referee, then
+  // the permission check.
+  private async forLending(matchId: string, userId: string) {
+    const match: Match | null = await this.matchRepository.findOne({ _id: matchId });
+    if (!match) throw new CustomHttpException('Match not found', HttpStatus.NOT_FOUND);
+    if (match.status !== MATCH_STATUS.SCHEDULED) {
+      throw new CustomHttpException("This game has started: lent players can't change", HttpStatus.BAD_REQUEST, { code: 'GAME_STARTED' });
+    }
+    const [session, teams, referee]: [Session | null, TeamRow[], SessionReferee | null] = await Promise.all([
+      this.sessionRepository.findOne({ _id: match.session }),
+      this.setRepository.find({ session: match.session }),
+      match.referee ? this.refereesService.findById(match.referee) : Promise.resolve(null),
+    ]);
+    if (!session) throw new CustomHttpException('Session not found', HttpStatus.NOT_FOUND);
+
+    const isReferee = !!referee && referee.status === REFEREE_STATUS.ACCEPTED && this.actsAs(referee, userId);
+    if (!isReferee && !(await this.refereesService.isCaptain(session, userId))) {
+      throw new CustomHttpException("Only this game's referee, the captain or a deputy can lend players", HttpStatus.FORBIDDEN);
+    }
+    const sizeOf = (teamId: unknown) => (teams.find((t) => String(t._id) === String(teamId))?.players ?? []).length;
+    return { match, session, teams, referee, sizeOf, size: Number(session.playersPerTeam) || 0 };
+  }
+
+  private lentChanged(match: Match, userId: string, ctx: { size: number; sizeOf: (teamId: unknown) => number }) {
+    const short = (side: TeamSide) => Math.max(0, ctx.size - ctx.sizeOf(match[side]) - lentCount(match, side));
+    const shortBy = { teamOne: short('teamOne'), teamTwo: short('teamTwo') };
+    const lent = (match.lent ?? []).map((l) => ({ userId: l.userId, team: l.team, from: l.from ?? null }));
+    this.matchEvents
+      .emitMatchEvent({ type: 'lent_changed', matchId: match._id, sessionId: match.session, lent, short: shortBy, by: new Types.ObjectId(userId) })
+      .catch(() => undefined);
+    return { match, lent, short: shortBy };
   }
 
   private actsAs(referee: SessionReferee, userId: string): boolean {

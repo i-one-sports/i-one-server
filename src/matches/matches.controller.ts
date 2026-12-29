@@ -32,7 +32,7 @@ import { MatchScoreUpdateEvent, CurrentUser, User } from '@app/common';
 import { randomUUID } from 'crypto';
 import { GuestReadable } from 'src/auth/decorators/guest-readable.decorator';
 import { toGuestMatch, toGuestStreamEvent } from 'src/guest/guest-views';
-import { EndMatchDto, RecordGoalScorerDto, ScoreChangeDto } from './dto/match.dto';
+import { EndMatchDto, LendPlayerDto, RecordGoalScorerDto, ScoreChangeDto } from './dto/match.dto';
 import { AssignRefereeDto } from 'src/referees/dto/referees.dto';
 import { MatchRefereeService } from './match-referee.service';
 import { CanViewSessionPaymentsGuard } from 'src/billing/guards/can-view-session-payments.guard';
@@ -115,6 +115,20 @@ export class MatchesController {
   async removeReferee(@Param('matchId') matchId: string, @CurrentUser() user: any) {
     const userId = user?._id?.toString() || user?.id?.toString();
     return this.matchRefereeService.remove(matchId, userId);
+  }
+
+  // Lend a player to a short team for this game, before it starts: the
+  // game's referee, the session captain or a deputy.
+  @Put(':matchId/lend')
+  async lendPlayer(@Param('matchId') matchId: string, @Body() data: LendPlayerDto, @CurrentUser() user: User) {
+    const userId = user._id.toString();
+    return this.matchRefereeService.lendPlayer(matchId, userId, data.userId, data.team);
+  }
+
+  @Delete(':matchId/lend/:userId')
+  async unlendPlayer(@Param('matchId') matchId: string, @Param('userId') playerId: string, @CurrentUser() user: User) {
+    const userId = user._id.toString();
+    return this.matchRefereeService.unlendPlayer(matchId, userId, playerId);
   }
 
   @Post(':matchId/confirm')

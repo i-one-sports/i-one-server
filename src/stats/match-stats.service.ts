@@ -1,7 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { Types } from 'mongoose';
-import { MATCH_OUTCOME, MATCH_RESULT_STATUS, MATCH_STATUS, PLAYER_POSITION, PlayerMatchStat, lagosParts } from '@app/common';
+import { LentPlayer, MATCH_OUTCOME, MATCH_RESULT_STATUS, MATCH_STATUS, PLAYER_POSITION, PlayerMatchStat, lagosParts } from '@app/common';
 import { PlayerMatchStatRepository } from './player-match-stat.repository';
 import { MatchRepository } from 'src/matches/matches.repository';
 import { SetRepository } from 'src/sets/sets.repository';
@@ -91,8 +91,13 @@ export class MatchStatsService {
   // never reach goalScorers, so they never count.
   async buildRows(match: any): Promise<Array<Partial<PlayerMatchStat>>> {
     const sets = await this.setRepository.playersOf([match.teamOne, match.teamTwo]);
-    const playersOf = (teamId: any): string[] =>
-      (sets.find((s) => s._id.toString() === teamId.toString())?.players ?? []).map((p: any) => p.toString());
+    // A side's players for this game: its team plus anyone lent to it.
+    const lent: Array<Pick<LentPlayer, 'userId' | 'team'>> = match.lent ?? [];
+    const lentTo = (side: Side): string[] => lent.filter((l) => l.team === side).map((l) => String(l.userId));
+    const playersOf = (teamId: unknown, side: Side): string[] => [
+      ...(sets.find((s) => String(s._id) === String(teamId))?.players ?? []).map(String),
+      ...lentTo(side),
+    ];
 
     const goals = new Map<string, number>();
     const assists = new Map<string, number>();
@@ -103,7 +108,7 @@ export class MatchStatsService {
 
     // Positions as they are now, frozen into the rows (a later change never
     // re-rates this match).
-    const positionOf = await this.userRepository.positionsOf(sets.flatMap((s) => s.players ?? []));
+    const positionOf = await this.userRepository.positionsOf([...sets.flatMap((s) => s.players ?? []), ...lent.map((l) => l.userId)]);
 
     const season = lagosParts(new Date(match.endedAt)).year;
     const outcome = (teamId: any): MATCH_OUTCOME => {
@@ -116,7 +121,7 @@ export class MatchStatsService {
       const teamId = match[side];
       const conceded = (side === 'teamOne' ? match.teamTwoScore : match.teamOneScore) ?? 0;
       // A player listed on both teams (shouldn't happen) is counted once, on teamOne.
-      for (const user of playersOf(teamId)) {
+      for (const user of playersOf(teamId, side)) {
         if (rows.some((r) => r.user.toString() === user)) continue;
         const position = positionOf.get(user) as PLAYER_POSITION | undefined;
         rows.push({

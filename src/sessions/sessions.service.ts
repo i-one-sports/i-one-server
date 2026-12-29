@@ -784,10 +784,11 @@ export class SessionsService implements OnModuleInit {
       const madeTeams = await this.makeTeamsIfDue(sessionId, now);
       if (!madeTeams) {
         try {
-          const team = await this.setsService.addTeamFromBench(sessionId, now);
-          if (team) await this.sessionPaymentService.publishSessionUpdate(sessionId, 'team_added');
+          const placed = await this.setsService.placeLateArrivals(sessionId, now);
+          if (placed.created > 0) await this.sessionPaymentService.publishSessionUpdate(sessionId, 'team_added');
+          else if (placed.joined > 0) await this.sessionPaymentService.publishSessionUpdate(sessionId, 'teams_changed');
         } catch (error: unknown) {
-          this.logger.error(`Adding a team from the bench for session ${sessionId} failed: ${error instanceof Error ? error.message : String(error)}`);
+          this.logger.error(`Placing late arrivals for session ${sessionId} failed: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
     }

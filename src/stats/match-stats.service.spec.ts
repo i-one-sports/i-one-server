@@ -125,6 +125,21 @@ describe('MatchStatsService', () => {
       );
     });
 
+    it('a player lent to a short team gets this game\'s row for that side, goals included', async () => {
+      const lent = new Types.ObjectId();
+      const rows = await service.buildRows(
+        finished({
+          lent: [{ userId: lent, team: 'teamTwo' }],
+          teamOneScore: 0,
+          teamTwoScore: 1,
+          winner: teamTwo,
+          goalScorers: [{ player: lent, team: 'teamTwo' }],
+        }),
+      );
+      expect(rows).toHaveLength(5);
+      expect(by(rows, lent)).toMatchObject({ side: 'teamTwo', goals: 1, result: MATCH_OUTCOME.WON });
+    });
+
     it('a draw that stayed a draw is DRAWN for everyone', async () => {
       const rows = await service.buildRows(finished({ teamOneScore: 0, teamTwoScore: 0, winner: null, goalScorers: [] }));
       expect(rows.every((r) => r.result === MATCH_OUTCOME.DRAWN && r.conceded === 0)).toBe(true);
