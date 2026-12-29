@@ -13,7 +13,7 @@ const sanSiro: SessionEmailInput = {
   stopTime: new Date('2026-10-31T01:45:00.000Z'),
   timeDuration: 120,
   playersPerTeam: 5,
-  setNumber: 2,
+  maxNumber: 10,
   rotationFormat: ROTATION_FORMAT.WINNER_STAYS,
   winningDecider: WINNING_DECIDER.PENALTY,
   paymentRequired: true,
@@ -28,7 +28,7 @@ describe('sessionEmailDetails', () => {
       date: 'Saturday 31 October 2026',
       time: '12:45 AM – 2:45 AM',
       duration: '2 hours',
-      format: '5-a-side · 2 teams · 10 players',
+      format: '5-a-side · up to 10 players',
       rules: 'Winner stays on · draws: penalties',
       payment: '₦10,000 per player (monthly pass)',
     });

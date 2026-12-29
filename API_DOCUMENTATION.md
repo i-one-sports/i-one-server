@@ -1356,7 +1356,7 @@ All of these are push only, with `payload: { sessionId, startTime }`. The amount
 | T | Teams are made automatically from the checked-in players, if there are at least 2 teams' worth (and the pot is full). Otherwise they're made the moment enough check in, or the pot fills |
 | After teams are made | A late check-in goes to the **bench**. When the bench has a full team's worth, it becomes the next team, at the back of the queue (winner-stays only; in round-robin, late arrivals stay subs) |
 
-- Teams: as many full teams as there are checked-in players for (players ÷ `playersPerTeam`, rounded down, at most `setNumber`). The rest of the checked-in players are the bench. Players are dealt in check-in order.
+- Teams: as many full teams as there are checked-in players for (players ÷ `playersPerTeam`, rounded down; an older session with a `setNumber` makes at most that many). The rest of the checked-in players are the bench. Players are dealt in check-in order.
 - **Nobody checked in** (an app version without check-in): teams are made from everyone who joined, as before.
 - **Too few checked in** at kick-off: nothing is cancelled. Teams wait until enough check in.
 - A paid player who never checks in doesn't play and isn't refunded (`pool.noShowPolicy`).
@@ -1503,8 +1503,8 @@ Configure a session that was started. Only the session captain can call this.
 **Request Body**:
 ```json
 {
-  "setNumber": 3,
-  "playersPerTeam": 5,
+  "maxPlayers": 24,
+  "playersPerTeam": 4,
   "timeDuration": 120,
   "minsPerSet": 30,
   "startTime": "2025-11-10T14:00:00.000Z",
@@ -1514,7 +1514,10 @@ Configure a session that was started. Only the session captain can call this.
 ```
 
 **Notes**:
-- `setNumber` is the number of **teams**. `minsPerSet` is the length of **one game**.
+- **No number of teams** (Session Testing, Fix 1). The captain sets `playersPerTeam` and `maxPlayers`, the most players allowed (e.g. 24, so the pitch isn't overrun). People join until the lock, and at kick-off the app makes as many full teams as the checked-in players fill: 15 at 4-a-side = 3 teams + 3 on the bench, 23 = 5 teams + 3.
+- `maxPlayers` (required) — whole number, at least 2 teams' worth (`2 × playersPerTeam`). `maxNumber` = `maxPlayers`. Missing → `400 MAX_PLAYERS_REQUIRED`; too small → `400 MAX_PLAYERS_TOO_FEW` (`details.minPlayers`, e.g. 8 at 4-a-side).
+- `setNumber` (older apps only, optional) — a fixed number of teams. Sent without `maxPlayers`, the limit is `setNumber × playersPerTeam` as before, and teams are made up to `setNumber`. New apps should drop it. Saved as `0` when not sent.
+- `minsPerSet` is the length of **one game**.
 - `rotationFormat` (optional, default `winner_stays`) — who plays next once a game ends:
   - `winner_stays` — played **in team order**: Team 1 vs Team 2, the winner plays Team 3, that winner plays Team 4, and so on. The winner stays on and the loser goes to the back of the queue. Never shuffled.
   - `round_robin` — every team plays every other team in a fixed order, repeating until `stopTime`.
@@ -1522,7 +1525,6 @@ Configure a session that was started. Only the session captain can call this.
   - `penalties` — the end-match request must say who won the shootout.
   - `both_off` — both teams leave and the next two in the queue come on. With 3 teams, the team that stayed on leaves and the team that just came on plays the waiting team. With 2 teams they play again.
 - Any other value for either field returns `400`.
-- `maxNumber` is computed as `setNumber × playersPerTeam`
 - Returns `409` if the time slot overlaps another session at the same pitch. Sessions at other pitches, and cancelled or refunded sessions, don't block the slot. Back-to-back sessions (one ends at 11:00, the next starts at 11:00) are fine. The check and the save happen as one atomic step per pitch, so if two captains book the same slot at the same moment, exactly one succeeds and the other gets this `409`.
 - Also `409` ("This pitch is booked for a tournament (…) at that time") if a tournament holds the pitch then — from the organiser's submit until the tournament ends, approved or still waiting for the owner. A draft or cancelled tournament doesn't block. Same atomic step, so a session and a tournament booking the same slot at once can't both win.
 - Returns `400` with `details.code: "START_TOO_SOON"` if `startTime` is less than 20 minutes from now (or in the past). Joining closes 20 minutes before kick-off (the [lock](#lock-shares-and-deputies)), so a sooner game could never be joined.
@@ -1889,7 +1891,7 @@ Sets (teams) are made **automatically at kick-off from the players who checked i
 3. If it hasn't arrived after **~5 seconds**, call `GET /sets/:sessionId` once (the event may have been missed during a reconnect). Still empty → show a "Taking longer than expected" state with a **manual retry** button that calls `POST /sets/create/:sessionId` — this is the same endpoint auto-allocation uses internally, so retrying is safe and won't create duplicates (see error responses below).
 
 ### POST /sets/create/:sessionId
-"Make teams". Teams come from the checked-in players (everyone who joined, if nobody checked in): as many full teams as there are players for — players ÷ `playersPerTeam`, rounded down, at most `setNumber`, at least 2 — dealt in check-in order. The rest are the **bench** (subs). Example: 15 checked in at 4-a-side → 3 teams of 4 and 3 on the bench.
+"Make teams". Teams come from the checked-in players (everyone who joined, if nobody checked in): as many full teams as there are players for — players ÷ `playersPerTeam`, rounded down (at most `setNumber` for an older session that has one), at least 2 — dealt in check-in order. The rest are the **bench** (subs). Example: 15 checked in at 4-a-side → 3 teams of 4 and 3 on the bench.
 
 **Auth required**: Yes (JWT cookie). From the lock (T−20) until kick-off: the captain or a deputy. From kick-off: any member (the retry button).
 
@@ -5136,9 +5138,9 @@ interface Session {
   location: string;           // Location ID
   captain: string;            // User ID
   members: string[];          // User IDs
-  maxNumber: number;          // setNumber × playersPerTeam
+  maxNumber: number;          // the most players: maxPlayers (or setNumber × playersPerTeam from older apps)
   playersPerTeam: number;
-  setNumber: number;
+  setNumber: number;          // 0 = no fixed number of teams; older apps only
   minsPerSet: number;
   timeDuration: number;       // total minutes
   startTime: Date;

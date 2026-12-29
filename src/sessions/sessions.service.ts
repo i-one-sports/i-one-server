@@ -55,6 +55,23 @@ import { PitchAvailabilityService } from 'src/locations/availability/pitch-avail
 
 const CLOSED_STATUSES: string[] = [SESSION_STATUS.CANCELLED, SESSION_STATUS.REFUNDED, SESSION_STATUS.COMPLETED];
 
+// The most players a session takes (Session Testing, Fix 1): the captain's
+// `maxPlayers`, or playersPerTeam × setNumber from an older app. It must fit at
+// least 2 teams, the fewest that can play.
+export function sessionCap(playersPerTeam: number, maxPlayers?: number, setNumber?: number): number {
+  const cap = maxPlayers ?? (setNumber ? playersPerTeam * setNumber : 0);
+  if (!(cap > 0)) {
+    throw new CustomHttpException('Set the most players allowed', HttpStatus.BAD_REQUEST, { code: 'MAX_PLAYERS_REQUIRED' });
+  }
+  if (cap < 2 * playersPerTeam) {
+    throw new CustomHttpException(`At least ${2 * playersPerTeam} players are needed for 2 teams`, HttpStatus.BAD_REQUEST, {
+      code: 'MAX_PLAYERS_TOO_FEW',
+      minPlayers: 2 * playersPerTeam,
+    });
+  }
+  return cap;
+}
+
 // A match from the nearby-sessions aggregation, with its session joined in.
 type NearbyMatch = Record<string, unknown> & { session?: PhaseFields & Record<string, unknown> };
 
@@ -506,6 +523,7 @@ export class SessionsService implements OnModuleInit {
 
   async createSession(
     {
+      maxPlayers,
       setNumber,
       playersPerTeam,
       timeDuration,
@@ -541,6 +559,7 @@ export class SessionsService implements OnModuleInit {
     }
 
     this.assertStartsAfterLock(new Date(startTime));
+    const maxNumber = sessionCap(playersPerTeam, maxPlayers, setNumber);
 
     const addedStopTime = new Date(
       new Date(startTime).getTime() + timeDuration * 60000,
@@ -562,14 +581,12 @@ export class SessionsService implements OnModuleInit {
       throw await this.passRequired(location._id, sessionId);
     }
 
-    const maxNumber = playersPerTeam * setNumber;
-
     const newSession = await this.bookSlot(
       session,
       new Date(startTime),
       addedStopTime,
       {
-        setNumber,
+        setNumber: setNumber ?? 0,
         playersPerTeam,
         minsPerSet,
         timeDuration,
@@ -611,7 +628,7 @@ export class SessionsService implements OnModuleInit {
         stopTime: addedStopTime,
         timeDuration,
         playersPerTeam,
-        setNumber,
+        maxNumber,
         rotationFormat: rotationFormat ?? ROTATION_FORMAT.WINNER_STAYS,
         winningDecider,
         paymentRequired: paymentConfig.paymentRequired,
@@ -1261,7 +1278,7 @@ export class SessionsService implements OnModuleInit {
         stopTime,
         timeDuration: after.timeDuration,
         playersPerTeam: after.playersPerTeam,
-        setNumber: after.setNumber,
+        maxNumber: after.maxNumber,
         rotationFormat: after.rotationFormat,
         winningDecider: after.winningDecider,
         paymentRequired: after.paymentRequired,

@@ -11,7 +11,7 @@ export interface SessionEmailInput {
   stopTime: Date;
   timeDuration: number;
   playersPerTeam: number;
-  setNumber: number;
+  maxNumber: number;
   rotationFormat?: ROTATION_FORMAT;
   winningDecider?: WINNING_DECIDER;
   paymentRequired: boolean;
@@ -93,7 +93,7 @@ export function sessionEmailDetails(s: SessionEmailInput): SessionEmailDetails {
   return {
     ...sessionWhen(s.startTime, s.stopTime),
     duration: durationText(s.timeDuration),
-    format: `${s.playersPerTeam}-a-side · ${s.setNumber} teams · ${s.playersPerTeam * s.setNumber} players`,
+    format: `${s.playersPerTeam}-a-side · up to ${s.maxNumber} players`,
     rules: [
       s.rotationFormat === ROTATION_FORMAT.ROUND_ROBIN ? 'Round robin' : 'Winner stays on',
       s.winningDecider === WINNING_DECIDER.BOTH_OFF ? 'draws: both teams off' : 'draws: penalties',

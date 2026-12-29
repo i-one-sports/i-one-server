@@ -64,8 +64,8 @@ describe('session lock, shares and deputies (e2e)', () => {
     ctx.connection.collection('notificationoutbox').find({ type, 'payload.sessionId': sessionId }).toArray();
   const pushedTo = async (sessionId: string, type: string) => (await pushes(sessionId, type)).map((p) => String(p.targetUserId)).sort();
 
-  // A ₦40,000/hour pot session at the test pitch, 3-a-side, up to 3 teams
-  // (max 9), booked for tomorrow at noon, then joined by `players`.
+  // A ₦40,000/hour pot session at the test pitch, 3-a-side, up to 9 players
+  // (no number of teams), booked for tomorrow at noon, then joined by `players`.
   const potSession = async (captain: Player, players: Player[], tier = LOCATION_TIER.PAID) => {
     const location = tier === LOCATION_TIER.PAID ? pitchId : await freePitch();
     const start = (await ctx.agent.post('/i-one/sessions/start').set('Cookie', captain.cookie).send({ locationId: location }).expect(201)).body;
@@ -74,7 +74,7 @@ describe('session lock, shares and deputies (e2e)', () => {
     await ctx.agent
       .post(`/i-one/sessions/create/${start._id}`)
       .set('Cookie', captain.cookie)
-      .send({ setNumber: 3, playersPerTeam: 3, timeDuration: 60, minsPerSet: 10, startTime: noonTomorrow.toISOString(), winningDecider: 'penalties' })
+      .send({ maxPlayers: 9, playersPerTeam: 3, timeDuration: 60, minsPerSet: 10, startTime: noonTomorrow.toISOString(), winningDecider: 'penalties' })
       .expect(201);
     for (const p of players) await ctx.agent.post(`/i-one/sessions/join/${start._id}`).set('Cookie', p.cookie).expect(201);
     return start._id as string;
