@@ -80,6 +80,13 @@ export function groupSizes(teams: number, groups: number): number[] {
   return Array.from({ length: groups }, (_, i) => base + (i < extra ? 1 : 0));
 }
 
+// Top 2 from an even number of groups: groups play in twos, both ways
+// (A1 v B2 and A2 v B1, C1 v D2 and C2 v D1 …). Odd counts can't be created
+// any more; a tournament made before that keeps the bracket cross. 2 groups
+// already play that way in the bracket (A1 v B2, B1 v A2 are the semis).
+export const pairsGroups = (groups: { count: number; advancePerGroup: number }) =>
+  groups.advancePerGroup === 2 && groups.count >= 4 && groups.count % 2 === 0;
+
 export function roundsFor(input: FormatInput): number[] {
   switch (input.format) {
     case TournamentFormat.KNOCKOUT:
@@ -94,7 +101,10 @@ export function roundsFor(input: FormatInput): number[] {
       const stage = Array.from({ length: groupRounds }, (_, i) =>
         perGroup.reduce((sum, rounds) => sum + (rounds[i] ?? 0), 0),
       );
-      return [...stage, ...knockoutRounds(groups.count * groups.advancePerGroup, input.thirdPlaceMatch)];
+      const knockout = pairsGroups(groups)
+        ? [groups.count, ...knockoutRounds(groups.count, input.thirdPlaceMatch)]
+        : knockoutRounds(groups.count * groups.advancePerGroup, input.thirdPlaceMatch);
+      return [...stage, ...knockout];
     }
   }
 }
@@ -109,6 +119,7 @@ export function formatProblem(input: FormatInput): string | null {
     return groups ? 'groups only applies to the Groups + Knockout format' : null;
   }
   if (!groups) return 'Groups + Knockout needs groups.count and groups.advancePerGroup';
+  if (groups.count % 2 !== 0) return 'Pick an even number of groups (2, 4, 6 or 8): in the knockout, groups play each other in twos';
   const sizes = groupSizes(teamCount, groups.count);
   if (Math.min(...sizes) < 3 || Math.max(...sizes) > 6) {
     return `${teamCount} teams in ${groups.count} groups gives groups of ${Math.min(...sizes)}–${Math.max(...sizes)}; groups must have 3–6 teams`;

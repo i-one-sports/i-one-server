@@ -2543,7 +2543,7 @@ any state before LIVE ──organiser cancels──▶ CANCELLED
 |---|---|
 | `KNOCKOUT` | 2–32 teams. Draws go to penalties. Sizes that aren't a power of 2 give the top seeds a bye. Optional `thirdPlaceMatch`. |
 | `LEAGUE` | 3–32 teams, single round robin. Odd counts give one team a bye each round. |
-| `GROUPS_KNOCKOUT` | `groups: { count, advancePerGroup }`. Groups are as even as possible and must have 3–6 teams; `advancePerGroup` must be less than the smallest group. The groups' top teams play a knockout. |
+| `GROUPS_KNOCKOUT` | `groups: { count, advancePerGroup }`. `count` must be **even** (2, 4, 6 or 8; odd → `400`). Groups are as even as possible and must have 3–6 teams; `advancePerGroup` must be less than the smallest group. The groups' top teams play a knockout. |
 
 ### Prize (display only)
 
@@ -2925,7 +2925,10 @@ Once teams are confirmed (`TEAMS_LOCKED`, `fundsReleased: true`) the organiser *
 **How matches are drawn**
 - **Knockout:** standard bracket — 8 teams: 1v8, 4v5, 2v7, 3v6 (seeds 1 and 2 can only meet in the final). Not a power of 2 → the top seeds get byes and start in round 2 (no bye matches). Optional third-place match between the losing semi-finalists.
 - **League:** everyone plays everyone once (an odd count gives one team a rest each matchday).
-- **Groups → knockout:** groups filled in a snake (seeds 1..g into A..g, then back), round robin in each group; the knockout crosses groups (A1 v B2, B1 v A2; with 4 groups A1 v D2, B1 v C2 …).
+- **Groups → knockout:** groups filled in a snake (seeds 1..g into A..g, then back), round robin in each group.
+  - **Top 2 go through:** groups meet in twos, both ways: A1 v B2 and A2 v B1, C1 v D2 and C2 v D1, and so on. The A1 v B2 games are in one half of the draw and the A2 v B1 games in the other, so two teams from the same group can only meet again in the final. With 6 groups, the winners of A1 v B2 and A2 v B1 go straight to the semi-finals.
+  - Other `advancePerGroup`: the knockout is seeded winners first, then runners-up, …, keeping teams from the same group apart in round 1.
+  - A tournament created with an odd number of groups before this rule keeps the older draw.
 
 **How matches are timed:** each day is cut into slots of match length + changeover (30 + 10 → 14:00, 14:40, 15:20, 16:00 …), one per pitch. A match is never before the matches feeding it (a semi-final after both its quarter-finals; a knockout after all of its groups' matches) and, where the day allows, no team plays two slots in a row. Example — 8 teams, 2 pitches, 14:00–17:00: quarter-finals 14:00 and 14:40, semi-finals 15:20, final 16:00.
 
