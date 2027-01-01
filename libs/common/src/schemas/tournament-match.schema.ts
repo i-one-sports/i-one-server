@@ -109,6 +109,38 @@ export class TournamentGoalScorer {
 }
 export const TournamentGoalScorerSchema = SchemaFactory.createForClass(TournamentGoalScorer);
 
+// One organiser correction to a finished match: the score, or a goal added,
+// changed (scorer, assist, side) or removed. Kept as an audit trail.
+export enum TournamentCorrectionKind {
+  SCORE = 'SCORE',
+  GOAL_ADDED = 'GOAL_ADDED',
+  GOAL_CHANGED = 'GOAL_CHANGED',
+  GOAL_REMOVED = 'GOAL_REMOVED',
+}
+
+@Schema({ _id: false })
+export class TournamentCorrection {
+  @Prop({ type: String, enum: Object.values(TournamentCorrectionKind), required: true })
+  kind: TournamentCorrectionKind;
+
+  // The goal it touched (GOAL_* only).
+  @Prop({ type: String })
+  eventId?: string;
+
+  @Prop({ type: Object, required: true })
+  before: { teamOneScore: number; teamTwoScore: number; winner: Types.ObjectId | null; goal?: TournamentGoalScorer | null };
+
+  @Prop({ type: Object, required: true })
+  after: { teamOneScore: number; teamTwoScore: number; winner: Types.ObjectId | null; goal?: TournamentGoalScorer | null };
+
+  @Prop({ type: SchemaTypes.ObjectId, ref: 'User', required: true })
+  by: Types.ObjectId;
+
+  @Prop({ type: Date, required: true })
+  at: Date;
+}
+export const TournamentCorrectionSchema = SchemaFactory.createForClass(TournamentCorrection);
+
 export enum LineupSource {
   CAPTAIN = 'CAPTAIN', // submitted by the captain
   AUTO_LAST = 'AUTO_LAST', // missed the deadline: the team's last team sheet
@@ -309,6 +341,9 @@ export class TournamentMatch extends AbstractDocument {
 
   @Prop({ type: [TournamentGoalScorerSchema], default: [] })
   goalScorers: TournamentGoalScorer[];
+
+  @Prop({ type: [TournamentCorrectionSchema], default: [] })
+  corrections: TournamentCorrection[];
 
   // Until when the result can be confirmed or disputed (endedAt + 10 min).
   @Prop({ type: Date })

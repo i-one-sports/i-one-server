@@ -2780,8 +2780,10 @@ Guest-readable; same visibility as `GET /tournaments/:id`. It sends `{"type":"co
 | `lineups.locked` | team sheets locked at their deadline (or at an early kick-off), missing ones filled in |
 | `status.changed` | also: `LIVE` (first match started), `COMPLETED` |
 | `awards.updated` | award voting opened (champions, runners-up, Golden Boot decided) or closed (results in) |
+| `result.corrected` | the organiser corrected a finished match (score or goals) — standings, bracket and `awards` (champion, runner-up, Golden Boot) already follow it |
 
 - Every event carries the **whole** snapshot. Replace what's on screen; never merge.
+- A result (full time, walkover, settled dispute) sends **one** event, the biggest change: `bracket.updated` if a team moved on, else `standings.updated` (group or league match), else `match.updated`. The snapshot has all of it.
 - Once `COMPLETED`, the snapshot (and `GET /tournaments/:id`) has `awards`: `null` until voting opens, then `{ "status": "OPEN" | "CLOSED", "opensAt", "closesAt", "champion": "<teamId>", "runnerUp": "<teamId>", "goldenBoot": "<userId>" | null, "voted": [{ "award": "PLAYER_OF_TOURNAMENT", "winner": "<userId>" | null, "method": "VOTE" | "STATS" | "NOT_AWARDED" | null }] }`. `winner`/`method` stay `null` until voting closes. Before `COMPLETED` the field isn't there.
 - If you can't watch it (not found or not visible to you) or the stream is full, the response is still `200 text/event-stream`, with a single `event: error` (e.g. `Tournament not found`) and then the stream closes.
 - Guests share a cap of 1,000 connections across tournaments; each tournament allows 500.
@@ -3060,7 +3062,7 @@ Matches are recorded **exactly like session matches**: the same paths after `/to
 - **Start:** both teams known (`400 TEAMS_NOT_DECIDED`), and no result feeding it disputed (`409 FEEDER_DISPUTED`). Starting locks both [team sheets](#team-sheets) (filling in a missing one). The first match started makes the tournament `LIVE`.
 - **Scorers:** only players who have appeared for that side so far (started, or came on — even if since subbed off) can be the scorer or the assist; for a match with no sheet (played before team sheets), anyone in the squad.
 - **Full time:** a **knockout** draw needs `penaltyWinner` (`400 PENALTY_WINNER_REQUIRED`; penalty goals never touch the score); a group or league draw stands; `penaltyWinner` on a non-draw → `400 PENALTIES_NOT_NEEDED`.
-- Match stream events (same shapes as sessions, with `tournamentId`): `score`, `match_started`, `match_finished`, `referee_changed`, and (tournaments only) `substitution` — see below.
+- Match stream events (same shapes as sessions, with `tournamentId`): `score`, `match_started`, `match_finished`, `referee_changed`, and (tournaments only) `substitution` and `result_corrected` — see below.
 - Answers also carry `onPitch: { "teamOne": [userId], "teamTwo": [userId] }` (who's on the pitch now, from the team sheet and substitutions) and `substitutions` (see below).
 
 #### Substitutions and no-show swaps
@@ -3093,7 +3095,32 @@ Match `SCHEDULED`, sheet locked: `{ "eventId": "swap-9e8d7c6b", "team": "teamOne
 - Either captain can **dispute** within the 10 minutes (`POST …/dispute`) → `"DISPUTED"`, the organiser is notified. A disputed knockout result holds back the match it feeds; disputed group/league results don't count in the table until settled.
 
 #### POST /tournaments/:id/matches/:matchId/resolve
-Organiser. `{ "confirm": true }` or a correction `{ "teamOneScore": 2, "teamTwoScore": 1, "penaltyWinner"?: "teamOne" }` → `CONFIRMED`. A correction that changes who goes through moves the right team into the next match — `409 NEXT_MATCH_STARTED` if that match has already kicked off.
+Organiser, **any time** after full time (even once the tournament is `COMPLETED`). `{ "confirm": true }` or a correction `{ "teamOneScore": 2, "teamTwoScore": 1, "penaltyWinner"?: "teamOne", "expectedScoreVersion"?: 4 }` → **`200`** `{ matchId, resultStatus: "CONFIRMED", teamOneScore, teamTwoScore, scoreVersion }`. To change **who** scored, use the goal endpoints below; this one is for the score alone (goals with no named scorer).
+- `400 SCORE_BELOW_SCORERS`: the score is lower than that side's named scorers (remove a goal instead).
+- A knockout correction left drawn needs `penaltyWinner` (`400 PENALTY_WINNER_REQUIRED`), unless it was already a draw (the shoot-out winner stays).
+- `expectedScoreVersion` (optional here): the match's `scoreVersion` the screen showed; `409 SCORE_VERSION_STALE` if it moved.
+
+**Corrections carry through** (this endpoint and the three below), in one go:
+- **Who goes through:** a changed knockout winner replaces the team in the next match; a group correction that changes its places re-seeds the knockout matches fed by them. `409 NEXT_MATCH_STARTED` (nothing saved) if such a match has already kicked off.
+- **Stats** are rebuilt for that match. Who played doesn't change: a match without a team sheet keeps the players it first counted.
+- **Podium:** once award voting has opened, the champion, runner-up and Golden Boot are worked out again; their awards move to the right players and the new champions (and the organiser) get a push. Voted awards (Player of the Tournament…) keep their shortlists and votes.
+- The match's `scoreVersion` goes up by one; `corrections` keeps a log: `[{ "kind": "SCORE" | "GOAL_ADDED" | "GOAL_CHANGED" | "GOAL_REMOVED", "eventId"?, "before": { teamOneScore, teamTwoScore, winner, goal? }, "after": {…}, "by": "<userId>", "at" }]`.
+- Tournament SSE `result.corrected` (full snapshot) · match stream `{ "type": "result_corrected", "matchId", "tournamentId", "teamOneScore", "teamTwoScore", "scoreVersion", "winner": "<teamId>" | null, "decidedBy", "penaltyWinner"? }` (no names: reload the match for scorers).
+
+#### POST /tournaments/:id/matches/:matchId/goals
+Organiser, match finished (not a walkover), any time: a goal the referee missed. `{ "team": "teamTwo", "playerId"?: "<userId>", "assistedBy"?: "<userId>", "expectedScoreVersion": 4, "penaltyWinner"?: "teamOne" }` → **`201`** `{ eventId, matchId, teamOneScore, teamTwoScore, winner, decidedBy, penaltyWinner, scoreVersion, resultStatus }`. That side +1.
+
+#### PUT /tournaments/:id/matches/:matchId/goals/:eventId
+Change a goal: its scorer, its assist, or the side it counts for. `{ "team"?: "teamTwo", "playerId"?: "<userId>" | null, "assistedBy"?: "<userId>" | null, "expectedScoreVersion": 4, "penaltyWinner"?: … }` → **`200`** same shape. Left out: unchanged; `null`: cleared. Moving a goal to the other side (−1 / +1) clears its scorer and assist unless you send new ones from that side.
+- Example — the final: 1–0 recorded for A (Ada), but it was B's goal by Chidi → `PUT …/goals/<eventId>` `{ "team": "teamTwo", "playerId": "<Chidi>", "expectedScoreVersion": 5 }` → 0–1, B are champions.
+- `eventId`: a goal's, from the match's `goalScorers` (named) or `events` (`type: "GOAL"`, not undone).
+
+#### DELETE /tournaments/:id/matches/:matchId/goals/:eventId?expectedScoreVersion=4&penaltyWinner=teamOne
+A goal that shouldn't count: that side −1 → **`200`** same shape. The match log keeps the goal with an `UNDO` after it (`recordedByUser`: the organiser, `referee: null`).
+
+Errors (the three goal endpoints): `400 NOT_IN_MATCH` (the scorer or assist didn't play for that side: the team sheet's players who appeared, or for a match without a sheet, the players it counted) · `400` the assist is the scorer, or an assist without a scorer · `400 WALKOVER` · `400 PENALTY_WINNER_REQUIRED` / `PENALTIES_NOT_NEEDED` · `400` match not finished · `403` not the organiser · `404` unknown tournament, match or goal · `409 SCORE_VERSION_STALE` · `409 NEXT_MATCH_STARTED`.
+
+**For the app (organiser, finished match):** list the goals with "Change" / "Remove", and "Add goal". Send the `scoreVersion` you showed; on `409 SCORE_VERSION_STALE` reload the match and ask again. On `PENALTY_WINNER_REQUIRED`, ask who won the shoot-out and resend with `penaltyWinner`.
 
 #### POST /tournaments/:id/matches/:matchId/walkover
 Organiser, 10 minutes after kick-off time, match not started: `{ "winner": "teamOne" }` → finished 3–0 (`walkover: true`, confirmed, not disputable). `400 TOO_EARLY`.

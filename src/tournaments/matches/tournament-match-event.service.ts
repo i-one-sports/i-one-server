@@ -51,6 +51,19 @@ export type TournamentMatchStreamEvent =
     }
   | { type: 'referee_changed'; matchId: string; tournamentId: string; referee: string | null }
   | {
+      // The organiser corrected a finished match (score or goals). No people:
+      // screens reload the match for scorers.
+      type: 'result_corrected';
+      matchId: string;
+      tournamentId: string;
+      teamOneScore: number;
+      teamTwoScore: number;
+      scoreVersion: number;
+      winner: string | null;
+      decidedBy: string;
+      penaltyWinner?: 'teamOne' | 'teamTwo';
+    }
+  | {
       // A referee substitution (SUB), no-show swap (SWAP), or an undone SUB.
       type: 'substitution';
       matchId: string;

@@ -33,6 +33,15 @@ export class TournamentAccoladeRepository extends AbstractRepository<TournamentA
     );
   }
 
+  // A corrected result: the awards decided without a vote (`awards`) are
+  // replaced by `rows` in one ordered round trip. Voted awards aren't touched.
+  async replace(tournament: Types.ObjectId, awards: TOURNAMENT_AWARD[], rows: Array<Omit<TournamentAccolade, '_id'>>): Promise<void> {
+    await this.model.bulkWrite([
+      { deleteMany: { filter: { tournament, award: { $in: awards } } } },
+      ...rows.map((row) => ({ insertOne: { document: { _id: new Types.ObjectId(), ...row } } })),
+    ]);
+  }
+
   // { TOURNAMENT_WINNER: 1, GOLDEN_BOOT: 0, … }: every award, zero included.
   async countsFor(user: Types.ObjectId, season?: number): Promise<Record<TOURNAMENT_AWARD, number>> {
     const rows: Array<{ _id: TOURNAMENT_AWARD; n: number }> = await this.model

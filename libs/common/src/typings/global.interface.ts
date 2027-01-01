@@ -201,6 +201,7 @@ export type TournamentEventType =
   | 'schedule.shifted'
   | 'schedule.postponed'
   | 'awards.updated'
+  | 'result.corrected'
   | 'lineup.updated'
   | 'lineups.locked';
 

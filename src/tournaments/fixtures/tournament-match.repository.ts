@@ -68,11 +68,6 @@ export class TournamentMatchRepository extends AbstractRepository<TournamentMatc
       .exec();
   }
 
-  // Matches a side of which comes from this match (the next round, third place).
-  dependents(matchId: Types.ObjectId): Promise<TournamentMatch[]> {
-    return this.model.find({ $or: [{ 'teamOneFrom.match': matchId }, { 'teamTwoFrom.match': matchId }] }).lean<TournamentMatch[]>().exec();
-  }
-
   // Fills a side that comes from elsewhere, only while the match hasn't started.
   async fillSide(matchId: Types.ObjectId, side: 'teamOne' | 'teamTwo', team: Types.ObjectId | null): Promise<boolean> {
     const res = await this.model.updateOne({ _id: matchId, status: MATCH_STATUS.SCHEDULED }, { $set: { [side]: team } }).exec();

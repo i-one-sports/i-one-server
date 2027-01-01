@@ -110,14 +110,7 @@ export class TournamentAwardsService {
 
     // Written before the poll (and again by any retry): unique per person and
     // award, so a crash in between can't lose them.
-    const teamOf = (id: Types.ObjectId | null) => (id ? teams.find((team) => team._id.equals(id)) : undefined);
-    const auto = (team: Team | undefined, award: TOURNAMENT_AWARD): Array<Omit<TournamentAccolade, '_id'>> =>
-      (team?.players ?? []).map((user) => ({ tournament: t._id, user, award, method: AWARD_METHOD.AUTO, team: team!._id, season }));
-    await this.accolades.award([
-      ...auto(teamOf(champion), TOURNAMENT_AWARD.TOURNAMENT_WINNER),
-      ...auto(teamOf(runnerUp), TOURNAMENT_AWARD.TOURNAMENT_RUNNER_UP),
-      ...(boot ? [{ tournament: t._id, user: new Types.ObjectId(boot.user), award: TOURNAMENT_AWARD.GOLDEN_BOOT, method: AWARD_METHOD.STATS, team: new Types.ObjectId(boot.team), season }] : []),
-    ]);
+    await this.accolades.award(unvotedAwards(t._id, teams, champion, runnerUp, boot, season));
 
     const closesAt = new Date(now.getTime() + AWARDS_WINDOW_MS);
     const created = await this.polls.createIfMissing(t._id, {
@@ -135,6 +128,33 @@ export class TournamentAwardsService {
 
     await this.push(voters, t, NOTIFICATION_TYPE.TOURNAMENT_AWARDS_OPEN, `${t.name}: vote for the awards`, 'Vote for Player of the Tournament and the best players. Voting closes in 24 hours.', 'open', closesAt);
     await this.state.publish(t._id, 'awards.updated');
+    return true;
+  }
+
+  // A result was corrected after voting opened: the champion, runner-up and
+  // Golden Boot are worked out again from `matches` (already loaded by the
+  // caller) and the re-synced stats, and their awards replaced. Voted awards
+  // (Player of the Tournament…) keep their shortlists and votes. Before the
+  // poll exists there's nothing to do: open() reads the corrected results.
+  // True if the podium moved (the caller publishes).
+  async refreshPodium(t: Tournament, matches: TournamentMatch[]): Promise<boolean> {
+    const poll = await this.polls.forTournament(t._id);
+    if (!poll) return false;
+    const [teams, lines] = await Promise.all([this.teams.findActive(t._id), this.playerLines(t._id)]);
+    const { champion, runnerUp } = podium(matches, teams);
+    const boot = goldenBoot(lines);
+    const same = (a: unknown, b: unknown) => String(a ?? '') === String(b ?? '');
+    if (same(champion, poll.champion) && same(runnerUp, poll.runnerUp) && same(boot?.user, poll.goldenBoot)) return false;
+
+    await Promise.all([
+      this.accolades.replace(t._id, UNVOTED_AWARDS, unvotedAwards(t._id, teams, champion, runnerUp, boot, poll.season)),
+      this.polls.setPodium(t._id, { champion, runnerUp, goldenBoot: boot ? new Types.ObjectId(boot.user) : null }),
+    ]);
+    if (champion && !same(champion, poll.champion)) {
+      const winners = teams.find((team) => team._id.equals(champion));
+      // Keyed by the champion, so a second correction to another team pushes again.
+      await this.push([...(winners?.players ?? []), t.organizer], t, NOTIFICATION_TYPE.TOURNAMENT_AWARDS_RESULT, `${t.name}: result corrected`, `The final result was corrected. ${winners?.name ?? 'The new winners'} are the champions.`, `champion-${champion}`);
+    }
     return true;
   }
 
@@ -379,6 +399,29 @@ export class TournamentAwardsService {
       )
       .catch((error: Error) => this.logger.error(`Queuing award ${kind} pushes for ${t._id} failed: ${error.message}`));
   }
+}
+
+// The awards decided without a vote: the champions' and runners-up's whole
+// squads, and the Golden Boot.
+const UNVOTED_AWARDS = [TOURNAMENT_AWARD.TOURNAMENT_WINNER, TOURNAMENT_AWARD.TOURNAMENT_RUNNER_UP, TOURNAMENT_AWARD.GOLDEN_BOOT];
+
+function unvotedAwards(
+  tournament: Types.ObjectId,
+  teams: Team[],
+  champion: Types.ObjectId | null,
+  runnerUp: Types.ObjectId | null,
+  boot: PlayerLine | null,
+  season: number,
+): Array<Omit<TournamentAccolade, '_id'>> {
+  const squad = (id: Types.ObjectId | null, award: TOURNAMENT_AWARD): Array<Omit<TournamentAccolade, '_id'>> => {
+    const team = id ? teams.find((x) => x._id.equals(id)) : undefined;
+    return (team?.players ?? []).map((user) => ({ tournament, user, award, method: AWARD_METHOD.AUTO, team: team!._id, season }));
+  };
+  return [
+    ...squad(champion, TOURNAMENT_AWARD.TOURNAMENT_WINNER),
+    ...squad(runnerUp, TOURNAMENT_AWARD.TOURNAMENT_RUNNER_UP),
+    ...(boot ? [{ tournament, user: new Types.ObjectId(boot.user), award: TOURNAMENT_AWARD.GOLDEN_BOOT, method: AWARD_METHOD.STATS, team: new Types.ObjectId(boot.team), season }] : []),
+  ];
 }
 
 const toNominee = (p: PlayerLine): AwardNominee => ({

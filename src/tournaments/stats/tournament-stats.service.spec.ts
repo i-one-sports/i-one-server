@@ -44,16 +44,21 @@ describe('TournamentStatsService', () => {
       ...over,
     }) as unknown as TournamentMatch;
 
-  let stats: { syncMatch: jest.Mock; voidMatch: jest.Mock; removeMatch: jest.Mock };
+  let stats: { syncMatch: jest.Mock; voidMatch: jest.Mock; removeMatch: jest.Mock; appearancesOf: jest.Mock };
+  let teamReads: jest.Mock;
   let updateOne: jest.Mock;
   let current: TournamentMatch | null;
   let service: TournamentStatsService;
 
   beforeEach(() => {
-    stats = { syncMatch: jest.fn(), voidMatch: jest.fn(), removeMatch: jest.fn() };
+    stats = { syncMatch: jest.fn(), voidMatch: jest.fn(), removeMatch: jest.fn(), appearancesOf: jest.fn().mockResolvedValue([]) };
     updateOne = jest.fn(() => ({ exec: jest.fn() }));
     const matches = { findOne: jest.fn(() => Promise.resolve(current)), findRaw: () => ({ updateOne }) };
-    const teams = { findById: jest.fn((t: Types.ObjectId) => Promise.resolve(squads.get(t.toString()) ?? null)) };
+    // One read for every squad it needs.
+    teamReads = jest.fn((q: { _id: { $in: Types.ObjectId[] } }) => ({
+      select: () => ({ lean: () => ({ exec: () => Promise.resolve(q._id.$in.map((t) => squads.get(t.toString())).filter(Boolean)) }) }),
+    }));
+    const teams = { findRaw: () => ({ find: teamReads }) };
     const users = { positionsOf: jest.fn().mockResolvedValue(positions) };
     service = new TournamentStatsService(
       stats as unknown as TournamentPlayerStatRepository,
@@ -118,6 +123,32 @@ describe('TournamentStatsService', () => {
 
     expect(stats.removeMatch).toHaveBeenCalledTimes(2);
     expect(stats.syncMatch).not.toHaveBeenCalled();
+  });
+
+  it('a re-sync (a correction) keeps who played, not today\'s squad', async () => {
+    const m = match();
+    // Synced before: Ada and Bayo for team one, Chidi alone for team two.
+    // Since then Bayo left and Dayo joined team two.
+    stats.appearancesOf.mockResolvedValue([
+      { user: ada, side: 'teamOne' },
+      { user: bayo, side: 'teamOne' },
+      { user: chidi, side: 'teamTwo' },
+    ]);
+    await expect(service.appearances(m)).resolves.toEqual({ teamOne: [ada, bayo].map(String), teamTwo: [chidi.toString()] });
+    expect(teamReads).not.toHaveBeenCalled();
+  });
+
+  it('first sync without a sheet: the squads, read in one query; with both sheets: no reads', async () => {
+    await expect(service.appearances(match())).resolves.toEqual({ teamOne: [ada, bayo].map(String), teamTwo: [chidi, dayo].map(String) });
+    expect(teamReads).toHaveBeenCalledTimes(1);
+
+    const sheet = (starters: Types.ObjectId[]) => ({ lockedAt: new Date(), starters, subs: [] });
+    teamReads.mockClear();
+    stats.appearancesOf.mockClear();
+    const sheets = match({ lineups: { teamOne: sheet([ada]), teamTwo: sheet([dayo]) } } as unknown as Partial<TournamentMatch>);
+    await expect(service.appearances(sheets)).resolves.toEqual({ teamOne: [ada.toString()], teamTwo: [dayo.toString()] });
+    expect(teamReads).not.toHaveBeenCalled();
+    expect(stats.appearancesOf).not.toHaveBeenCalled();
   });
 
   it('syncQuietly never throws', async () => {

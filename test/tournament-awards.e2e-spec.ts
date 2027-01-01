@@ -200,4 +200,40 @@ describe('tournament awards (e2e)', () => {
       { award: 'PLAYER_OF_TOURNAMENT', winner: mate.id, method: 'VOTE' },
     ]));
   });
+
+  // The Discovery Park final (report, 22 Dec): a goal recorded for the wrong
+  // team, and the corrected score still announced the old champions.
+  it('a corrected final re-does the champions, runners-up and Golden Boot', async () => {
+    const t = await scheduled({ format: 'KNOCKOUT', teamCount: 2 });
+    const [cap0, cap1] = t.captains;
+    const finalMatch = (await fixtures(t.id))[0];
+    const goalId = eventId();
+    await start(t.referee, finalMatch._id).expect(201);
+    await ctx.agent.post(`/i-one/tournament-matches/goal-scorer/${finalMatch._id}`).set('Cookie', t.referee.cookie)
+      .send({ eventId: goalId, expectedScoreVersion: 0, playerId: cap0.id, team: 'teamOne' }).expect(201);
+    await end(t.referee, finalMatch._id, 1).expect(201);
+    await ctx.connection.collection('tournamentmatches').updateOne({ _id: new Types.ObjectId(finalMatch._id) }, { $set: { reviewUntil: new Date(Date.now() - 1000) } });
+    expect((await job()).opened).toBe(1);
+    expect((await awardsOf(t.id, cap0).expect(200)).body).toMatchObject({ champion: { name: 'Team 1' }, goldenBoot: { user: { _id: cap0.id } } });
+    const version = (await ctx.connection.collection('tournamentmatches').findOne({ _id: new Types.ObjectId(finalMatch._id) }))!.scoreVersion as number;
+
+    const move = (p: Player, v: number) =>
+      ctx.agent.put(`/i-one/tournaments/${t.id}/matches/${finalMatch._id}/goals/${goalId}`).set('Cookie', p.cookie).send({ team: 'teamTwo', playerId: cap1.id, expectedScoreVersion: v });
+    await move(cap1, version).expect(403);
+    // It was Team 2's goal, by their captain.
+    expect((await move(t.organiser, version).expect(200)).body).toMatchObject({ teamOneScore: 0, teamTwoScore: 1, scoreVersion: version + 1 });
+    await move(t.organiser, version).expect(409); // a stale screen
+
+    expect((await awardsOf(t.id, cap0).expect(200)).body).toMatchObject({ champion: { name: 'Team 2' }, runnerUp: { name: 'Team 1' }, goldenBoot: { user: { _id: cap1.id } } });
+    expect(await accolades(cap1)).toMatchObject({ TOURNAMENT_WINNER: 1, TOURNAMENT_RUNNER_UP: 0, GOLDEN_BOOT: 1 });
+    expect(await accolades(cap0)).toMatchObject({ TOURNAMENT_WINNER: 0, TOURNAMENT_RUNNER_UP: 1, GOLDEN_BOOT: 0 });
+    const doc = await ctx.connection.collection('tournamentmatches').findOne({ _id: new Types.ObjectId(finalMatch._id) });
+    expect(doc?.corrections).toEqual([expect.objectContaining({ kind: 'GOAL_CHANGED', eventId: goalId })]);
+
+    // The goal didn't count after all: 0–0 needs the shoot-out winner.
+    const remove = (q: string) => ctx.agent.delete(`/i-one/tournaments/${t.id}/matches/${finalMatch._id}/goals/${goalId}?expectedScoreVersion=${version + 1}${q}`).set('Cookie', t.organiser.cookie);
+    await remove('').expect(400);
+    expect((await remove('&penaltyWinner=teamOne').expect(200)).body).toMatchObject({ teamOneScore: 0, teamTwoScore: 0, decidedBy: 'PENALTIES' });
+    expect((await awardsOf(t.id, cap0).expect(200)).body).toMatchObject({ champion: { name: 'Team 1' }, goldenBoot: null });
+  });
 });

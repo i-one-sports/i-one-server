@@ -51,6 +51,11 @@ export class TournamentPlayerStatRepository extends AbstractRepository<Tournamen
     await this.model.deleteMany({ match, user: { $nin: users } }).exec();
   }
 
+  // Who has a row for this match, and on which side.
+  appearancesOf(match: Types.ObjectId): Promise<Array<{ user: Types.ObjectId; side: 'teamOne' | 'teamTwo' }>> {
+    return this.model.find({ match }).select('user side').lean<Array<{ user: Types.ObjectId; side: 'teamOne' | 'teamTwo' }>>().exec();
+  }
+
   async voidMatch(match: Types.ObjectId): Promise<void> {
     await this.model.updateMany({ match }, { $set: { void: true } }).exec();
   }

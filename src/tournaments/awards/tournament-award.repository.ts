@@ -31,6 +31,13 @@ export class TournamentAwardPollRepository extends AbstractRepository<Tournament
     return res.upsertedCount === 1;
   }
 
+  // A corrected result moved the podium.
+  async setPodium(tournament: Types.ObjectId, podium: { champion: Types.ObjectId | null; runnerUp: Types.ObjectId | null; goldenBoot: Types.ObjectId | null }): Promise<void> {
+    const set = Object.fromEntries(Object.entries(podium).filter(([, v]) => v));
+    const unset = Object.fromEntries(Object.entries(podium).filter(([, v]) => !v).map(([k]) => [k, '']));
+    await this.model.updateOne({ tournament }, { ...(Object.keys(set).length && { $set: set }), ...(Object.keys(unset).length && { $unset: unset }) }).exec();
+  }
+
   async tournamentsWithPoll(ids: Types.ObjectId[]): Promise<Set<string>> {
     const polls = await this.model.find({ tournament: { $in: ids } }).select('tournament').lean<Array<{ tournament: Types.ObjectId }>>().exec();
     return new Set(polls.map((p) => p.tournament.toString()));
