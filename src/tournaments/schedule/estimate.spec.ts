@@ -68,7 +68,22 @@ describe('rounds', () => {
 describe('formatProblem', () => {
   it('accepts valid formats', () => {
     expect(formatProblem({ format: TournamentFormat.KNOCKOUT, teamCount: 8 })).toBeNull();
-    expect(formatProblem({ format: TournamentFormat.GROUPS_KNOCKOUT, teamCount: 12, groups: { count: 3, advancePerGroup: 2 } })).toBeNull();
+    expect(formatProblem({ format: TournamentFormat.GROUPS_KNOCKOUT, teamCount: 12, groups: { count: 4, advancePerGroup: 2 } })).toBeNull();
+  });
+
+  // Fix #4: groups meet in twos in the knockout, so the count must be even.
+  it('refuses an odd number of groups', () => {
+    for (const count of [3, 5, 7]) {
+      expect(formatProblem({ format: TournamentFormat.GROUPS_KNOCKOUT, teamCount: count * 4, groups: { count, advancePerGroup: 2 } })).toMatch(/even number of groups/);
+      expect(formatProblem({ format: TournamentFormat.GROUPS_KNOCKOUT, teamCount: count * 4, groups: { count, advancePerGroup: 1 } })).toMatch(/even number of groups/);
+    }
+  });
+
+  it('paired groups: the first knockout round has one match per group', () => {
+    // 16 teams in 4 groups of 4: 3 group rounds of 8, then 4 · 2 · 1.
+    expect(roundsFor({ format: TournamentFormat.GROUPS_KNOCKOUT, teamCount: 16, groups: { count: 4, advancePerGroup: 2 } })).toEqual([8, 8, 8, 4, 2, 1]);
+    // 24 in 6 groups: 6 games, then 2 (and 2 byes), 2 semis, final.
+    expect(roundsFor({ format: TournamentFormat.GROUPS_KNOCKOUT, teamCount: 24, groups: { count: 6, advancePerGroup: 2 } }).slice(3)).toEqual([6, 2, 2, 1]);
   });
 
   it('rejects bad groups and counts', () => {

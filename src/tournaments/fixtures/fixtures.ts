@@ -1,5 +1,5 @@
 import { FEEDER_RESULT, TOURNAMENT_STAGE, TournamentFormat } from '@app/common';
-import { groupSizes } from '../schedule/estimate';
+import { groupSizes, pairsGroups } from '../schedule/estimate';
 
 // Pure: who plays whom, and what feeds what. No database, no clock.
 // Teams come in seed order (index 0 = seed 1). Matches are identified by a
@@ -256,6 +256,8 @@ function groupsThenKnockout(teams: SeededTeam[], groups: { count: number; advanc
     });
   });
 
+  if (pairsGroups(groups)) return [...specs, ...paired(drawn.length, thirdPlace, lastPhase + 1)];
+
   // Group winners first (A1, B1, …), then runners-up (A2, B2, …): with the
   // bracket order this crosses groups (A1 v D2, B1 v C2 …).
   const entrants: Side[] = [];
@@ -263,4 +265,39 @@ function groupsThenKnockout(teams: SeededTeam[], groups: { count: number; advanc
     drawn.forEach((_, g) => entrants.push({ kind: 'group', groupKey: GROUP_KEYS[g], place }));
   }
   return [...specs, ...knockout(entrants, 'KO', thirdPlace, lastPhase + 1)];
+}
+
+// See pairsGroups. Round 1: each two groups play both ways, A1 v B2 and
+// A2 v B1 (then C and D, …). The A1 v B2 games go in the top half of the
+// draw and the A2 v B1 games in the bottom, so two teams from the same group
+// can only meet again in the final. 6 groups: 6 winners, so the winners of
+// the first two games (A1 v B2, A2 v B1) get byes into the semi-finals.
+function paired(count: number, thirdPlace: boolean, firstPhase: number): FixtureSpec[] {
+  const stage = stageFor(nextPowerOfTwo(count * 2));
+  const group = (g: number, place: number): Side => ({ kind: 'group', groupKey: GROUP_KEYS[g], place });
+  const game = (one: [number, number], two: [number, number], n: number): FixtureSpec => ({
+    key: `KO-R1-M${n}`,
+    stage,
+    round: 1,
+    order: n,
+    label: `${STAGE_NAME[stage]} ${n} · ${GROUP_KEYS[one[0]]}${one[1]} v ${GROUP_KEYS[two[0]]}${two[1]}`,
+    teamOne: group(...one),
+    teamTwo: group(...two),
+    phase: firstPhase,
+  });
+  const top: FixtureSpec[] = [];
+  const bottom: FixtureSpec[] = [];
+  for (let g = 0; g < count; g += 2) {
+    top.push(game([g, 1], [g + 1, 2], top.length + bottom.length + 1));
+    bottom.push(game([g, 2], [g + 1, 1], top.length + bottom.length + 1));
+  }
+  // Seeds for the next rounds: the top half's seeds go to `top`, in order.
+  const size = nextPowerOfTwo(count);
+  const half = bracketOrder(size).slice(0, size / 2).filter((s) => s <= count).sort((a, b) => a - b);
+  const seeds = new Array<FixtureSpec>(count);
+  let t = 0;
+  let b = 0;
+  for (let s = 1; s <= count; s++) seeds[s - 1] = half.includes(s) ? top[t++] : bottom[b++];
+  const winners = seeds.map((m): Side => ({ kind: 'match', key: m.key, result: FEEDER_RESULT.WINNER }));
+  return [...top.flatMap((m, i) => [m, bottom[i]]), ...knockout(winners, 'KO-N', thirdPlace, firstPhase + 1)];
 }

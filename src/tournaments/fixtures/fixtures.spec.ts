@@ -80,6 +80,52 @@ describe('fixtures', () => {
     expect(semis.every((s) => s.phase > Math.max(...specs.filter((g) => g.stage === TOURNAMENT_STAGE.GROUP).map((g) => g.phase)))).toBe(true);
   });
 
+  // Fix #4 (23 Dec): groups meet in twos, both ways.
+  const koNames = (specs: FixtureSpec[], stage: TOURNAMENT_STAGE) => specs.filter((s) => s.stage === stage).map((s) => [sideName(s.teamOne), sideName(s.teamTwo)]);
+  const winnerOf = (specs: FixtureSpec[], side: Side) => (side.kind === 'match' ? specs.find((s) => s.key === side.key)! : null);
+  const groupsIn = (specs: FixtureSpec[], side: Side): string[] => {
+    const m = winnerOf(specs, side);
+    if (!m) return side.kind === 'group' ? [side.groupKey] : [];
+    return [...groupsIn(specs, m.teamOne), ...groupsIn(specs, m.teamTwo)];
+  };
+
+  it('4 groups: A1 v B2, A2 v B1, C1 v D2, C2 v D1; group mates only meet again in the final', () => {
+    const specs = buildFixtures({ format: TournamentFormat.GROUPS_KNOCKOUT, teams: teams(16), groups: { count: 4, advancePerGroup: 2 }, thirdPlaceMatch: true });
+    expect(koNames(specs, TOURNAMENT_STAGE.QF)).toEqual([['A1', 'B2'], ['A2', 'B1'], ['C1', 'D2'], ['C2', 'D1']]);
+    expect(specs.filter((s) => s.stage === TOURNAMENT_STAGE.QF).map((s) => s.label)[0]).toBe('Quarter-final 1 · A1 v B2');
+    const semis = specs.filter((s) => s.stage === TOURNAMENT_STAGE.SF);
+    // Semi 1: W(A1 v B2) v W(C1 v D2); semi 2: W(A2 v B1) v W(C2 v D1).
+    expect(semis.map((s) => [winnerOf(specs, s.teamOne)!.label, winnerOf(specs, s.teamTwo)!.label].map((l) => l.split(' · ')[1]))).toEqual([['A1 v B2', 'C1 v D2'], ['A2 v B1', 'C2 v D1']]);
+    expect(specs.filter((s) => s.stage === TOURNAMENT_STAGE.THIRD)).toHaveLength(1);
+  });
+
+  it('6 and 8 groups: every first knockout game is 1st v 2nd of its partner group; halves never share a group', () => {
+    for (const count of [6, 8]) {
+      const specs = buildFixtures({ format: TournamentFormat.GROUPS_KNOCKOUT, teams: teams(count * 4), groups: { count, advancePerGroup: 2 }, thirdPlaceMatch: true });
+      const first = specs.filter((s) => s.key.startsWith('KO-R1-'));
+      const expected = Array.from({ length: count / 2 }, (_, p) => {
+        const [x, y] = ['ABCDEFGH'[2 * p], 'ABCDEFGH'[2 * p + 1]];
+        return [[`${x}1`, `${y}2`], [`${x}2`, `${y}1`]];
+      }).flat();
+      expect(first.map((s) => [sideName(s.teamOne), sideName(s.teamTwo)])).toEqual(expected);
+      const semis = specs.filter((s) => s.stage === TOURNAMENT_STAGE.SF);
+      expect(semis).toHaveLength(2);
+      const halves = semis.map((s) => [...groupsIn(specs, s.teamOne), ...groupsIn(specs, s.teamTwo)]);
+      // Each group has one team in each half.
+      for (const g of 'ABCDEFGH'.slice(0, count)) expect(halves.map((h) => h.filter((x) => x === g).length)).toEqual([1, 1]);
+    }
+    // 6 groups: the winners of A1 v B2 and A2 v B1 go straight to the semis.
+    const six = buildFixtures({ format: TournamentFormat.GROUPS_KNOCKOUT, teams: teams(24), groups: { count: 6, advancePerGroup: 2 } });
+    const straight = six.filter((s) => s.stage === TOURNAMENT_STAGE.SF).flatMap((s) => [s.teamOne, s.teamTwo]).filter((side) => side.kind === 'match' && side.key.startsWith('KO-R1-'));
+    expect(straight.map((side) => winnerOf(six, side)!.label.split(' · ')[1]).sort()).toEqual(['A1 v B2', 'A2 v B1']);
+  });
+
+  it('2 groups are unchanged: A1 v B2, B1 v A2 in the semis', () => {
+    const specs = buildFixtures({ format: TournamentFormat.GROUPS_KNOCKOUT, teams: teams(8), groups: { count: 2, advancePerGroup: 2 }, thirdPlaceMatch: true });
+    expect(koNames(specs, TOURNAMENT_STAGE.SF)).toEqual([['A1', 'B2'], ['B1', 'A2']]);
+    expect(specs.filter((s) => s.stage === TOURNAMENT_STAGE.THIRD)).toHaveLength(1);
+  });
+
   it('knockout from groups never pairs two teams of the same group in round 1 when it can be avoided', () => {
     for (const [n, count, advance] of [[16, 4, 2], [12, 3, 2], [9, 3, 2], [18, 3, 3], [20, 4, 3]]) {
       const specs = buildFixtures({ format: TournamentFormat.GROUPS_KNOCKOUT, teams: teams(n), groups: { count, advancePerGroup: advance } });
@@ -97,7 +143,9 @@ describe('fixtures', () => {
       { format: TournamentFormat.KNOCKOUT, teamCount: 13, thirdPlaceMatch: true },
       { format: TournamentFormat.KNOCKOUT, teamCount: 32 },
       { format: TournamentFormat.LEAGUE, teamCount: 9 },
-      { format: TournamentFormat.GROUPS_KNOCKOUT, teamCount: 12, groups: { count: 3, advancePerGroup: 2 } },
+      { format: TournamentFormat.GROUPS_KNOCKOUT, teamCount: 12, groups: { count: 3, advancePerGroup: 2 } }, // made before odd counts were refused
+      { format: TournamentFormat.GROUPS_KNOCKOUT, teamCount: 24, groups: { count: 6, advancePerGroup: 2 }, thirdPlaceMatch: true },
+      { format: TournamentFormat.GROUPS_KNOCKOUT, teamCount: 32, groups: { count: 8, advancePerGroup: 2 }, thirdPlaceMatch: true },
       { format: TournamentFormat.GROUPS_KNOCKOUT, teamCount: 24, groups: { count: 6, advancePerGroup: 1 }, thirdPlaceMatch: true },
     ];
     for (const c of cases) {
