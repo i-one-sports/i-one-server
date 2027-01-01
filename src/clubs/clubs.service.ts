@@ -6,14 +6,17 @@ import {
   CLUB_MAX_PLAYERS,
   ClubStatus,
   CustomHttpException,
+  MATCH_STATUS,
   newJoinCode,
   PITCH_CITY,
   PUBLIC_USER_FIELDS,
   Team,
   Tournament,
+  TournamentMatch,
   TournamentStatus,
   TournamentTeamStatus,
 } from '@app/common';
+import { TournamentMatchRepository } from 'src/tournaments/fixtures/tournament-match.repository';
 import { TeamRepository } from 'src/tournaments/teams.repository';
 import { TournamentRepository } from 'src/tournaments/tournaments.repository';
 import { UserRepository } from 'src/users/users.repository';
@@ -71,6 +74,12 @@ export interface SquadPlace {
   entryId: string;
 }
 
+// A squad the player couldn't leave, and why: on a locked team sheet of a
+// match not yet over, or the squad would drop below the players on the pitch.
+export interface KeptSquadPlace extends SquadPlace {
+  reason: 'ON_A_TEAM_SHEET' | 'SQUAD_TOO_SMALL';
+}
+
 export interface ClubView {
   _id: string;
   name: string;
@@ -124,6 +133,7 @@ export class ClubsService {
     private readonly tournaments: TournamentRepository,
     private readonly users: UserRepository,
     private readonly outbox: NotificationOutboxService,
+    private readonly matches: TournamentMatchRepository,
     @InjectConnection() private readonly connection: Connection,
   ) {}
 
@@ -246,10 +256,15 @@ export class ClubsService {
     return this.view(club._id.toString(), userId);
   }
 
-  // A player leaves, or the captain removes them. Squads already entered in
-  // a tournament are left alone (the captain edits those on the entry, where
-  // the squad rules apply): `stillInSquads` says which ones still have them.
-  async removePlayer(clubId: string, actorId: string, playerId: string): Promise<{ removed: true; stillInSquads: SquadPlace[] }> {
+  // A player leaves, or the captain removes them. They also leave the club's
+  // squads in running tournaments, where the squad rules allow (as
+  // PATCH …/squad): `leftSquads` and `stillInSquads` (with why) say which.
+  // Their tournament stats stay (marked as having left the team).
+  async removePlayer(
+    clubId: string,
+    actorId: string,
+    playerId: string,
+  ): Promise<{ removed: true; leftSquads: SquadPlace[]; stillInSquads: KeptSquadPlace[] }> {
     const id = oid(clubId);
     const actor = oid(actorId);
     const player = oid(playerId);
@@ -262,7 +277,67 @@ export class ClubsService {
       throw bad("The captain can't leave: hand the captaincy to another player first", 'CAPTAIN_CANNOT_LEAVE');
     }
     if (!(await this.clubs.removePlayer(id, player))) throw new CustomHttpException('Player not found', HttpStatus.NOT_FOUND);
-    return { removed: true, stillInSquads: await this.squadsWith(id, player) };
+    return { removed: true, ...(await this.leaveSquads(id, player)) };
+  }
+
+  // Three reads whatever the number of squads (entries; then their
+  // tournaments and any locked sheet with the player, in parallel), then one
+  // guarded update per squad, in parallel. Each update re-checks the minimum
+  // on the database, so a squad changing meanwhile can't go below it.
+  private async leaveSquads(clubId: Types.ObjectId, player: Types.ObjectId): Promise<{ leftSquads: SquadPlace[]; stillInSquads: KeptSquadPlace[] }> {
+    const entries = await this.entries
+      .findRaw()
+      .find({ club: clubId, active: true, players: player })
+      .select('_id tournamentId')
+      .lean<Array<{ _id: Types.ObjectId; tournamentId: Types.ObjectId }>>()
+      .exec();
+    if (!entries.length) return { leftSquads: [], stillInSquads: [] };
+    const entryIds = entries.map((e) => e._id);
+    const onSheet = (side: 'teamOne' | 'teamTwo') => ({
+      [side]: { $in: entryIds },
+      [`lineups.${side}.lockedAt`]: { $exists: true },
+      $or: [{ [`lineups.${side}.starters`]: player }, { [`lineups.${side}.subs`]: player }],
+    });
+    const [tournaments, sheets] = await Promise.all([
+      this.tournaments
+        .findRaw()
+        .find({ _id: { $in: entries.map((e) => e.tournamentId) }, status: { $in: RUNNING } })
+        .select('_id name status playersPerSide entry.closesAt')
+        .lean<Array<Pick<Tournament, '_id' | 'name' | 'status' | 'playersPerSide' | 'entry'>>>()
+        .exec(),
+      this.matches
+        .findRaw()
+        .find({ tournament: { $in: entries.map((e) => e.tournamentId) }, status: { $ne: MATCH_STATUS.FINISHED }, $or: [onSheet('teamOne'), onSheet('teamTwo')] })
+        .select('teamOne teamTwo lineups.teamOne.starters lineups.teamOne.subs lineups.teamOne.lockedAt lineups.teamTwo.starters lineups.teamTwo.subs lineups.teamTwo.lockedAt')
+        .lean<TournamentMatch[]>()
+        .exec(),
+    ]);
+    const locked = new Set(
+      sheets.flatMap((m) =>
+        (['teamOne', 'teamTwo'] as const)
+          .filter((side) => m.lineups?.[side]?.lockedAt && [...(m.lineups[side]!.starters ?? []), ...(m.lineups[side]!.subs ?? [])].some((p) => p.equals(player)))
+          .map((side) => String(m[side])),
+      ),
+    );
+    const byId = new Map(tournaments.map((t) => [t._id.toString(), t]));
+    const now = new Date();
+    const results = await Promise.all(
+      entries.map(async (e): Promise<SquadPlace | KeptSquadPlace | null> => {
+        const t = byId.get(e.tournamentId.toString());
+        if (!t) return null; // over: the squad stays as it played
+        const place: SquadPlace = { tournamentId: t._id.toString(), name: t.name, entryId: e._id.toString() };
+        if (locked.has(e._id.toString())) return { ...place, reason: 'ON_A_TEAM_SHEET' };
+        const entriesOpen = t.status === TournamentStatus.OPEN && new Date(t.entry.closesAt) > now;
+        if (!(await this.entries.removePlayer(e._id, player, entriesOpen ? undefined : t.playersPerSide))) return { ...place, reason: 'SQUAD_TOO_SMALL' };
+        if (entriesOpen) await this.entries.markFormingIfShort(e._id);
+        return place;
+      }),
+    );
+    const done = results.filter((r): r is SquadPlace | KeptSquadPlace => r !== null);
+    return {
+      leftSquads: done.filter((r) => !('reason' in r)),
+      stillInSquads: done.filter((r): r is KeptSquadPlace => 'reason' in r),
+    };
   }
 
   // The new captain also becomes captain of the club's active entries, and
@@ -401,28 +476,6 @@ export class ClubsService {
   private async tournamentName(tournamentId: Types.ObjectId): Promise<string> {
     const t = await this.tournaments.findRaw().findById(tournamentId).select('name').lean<Pick<Tournament, 'name'>>().exec();
     return t?.name ?? 'the tournament';
-  }
-
-  // The club's entries in running tournaments whose squad has this player.
-  private async squadsWith(clubId: Types.ObjectId, player: Types.ObjectId): Promise<SquadPlace[]> {
-    const entries = await this.entries
-      .findRaw()
-      .find({ club: clubId, active: true, players: player })
-      .select('_id tournamentId')
-      .lean<Array<{ _id: Types.ObjectId; tournamentId: Types.ObjectId }>>()
-      .exec();
-    if (!entries.length) return [];
-    const tournaments = await this.tournaments
-      .findRaw()
-      .find({ _id: { $in: entries.map((e) => e.tournamentId) }, status: { $in: RUNNING } })
-      .select('_id name')
-      .lean<Array<Pick<Tournament, '_id' | 'name'>>>()
-      .exec();
-    const byId = new Map(tournaments.map((t) => [t._id.toString(), t]));
-    return entries.flatMap((e) => {
-      const t = byId.get(e.tournamentId.toString());
-      return t ? [{ tournamentId: t._id.toString(), name: t.name, entryId: e._id.toString() }] : [];
-    });
   }
 
   private async currentTournaments(clubId: Types.ObjectId): Promise<ClubTournamentView[]> {

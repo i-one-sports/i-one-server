@@ -157,16 +157,19 @@ export class TournamentStatsService {
     const t = await this.tournaments.findRaw().findById(tournamentId).select('_id status').lean<Tournament>().exec();
     if (!t) throw new CustomHttpException('Tournament not found', HttpStatus.NOT_FOUND);
     const rows = await this.stats.leaderboard(t._id);
-    const people = await this.users
-      .findRaw()
-      .find({ _id: { $in: rows.map((r) => r._id) } })
-      .select(PUBLIC_USER_FIELDS)
-      .lean<Array<{ _id: Types.ObjectId }>>()
-      .exec();
+    // Names, and each row's team now: a player who left it keeps their numbers, marked.
+    const [people, teams] = await Promise.all([
+      this.users.findRaw().find({ _id: { $in: rows.map((r) => r._id) } }).select(PUBLIC_USER_FIELDS).lean<Array<{ _id: Types.ObjectId }>>().exec(),
+      this.teams.findRaw().find({ _id: { $in: [...new Set(rows.map((r) => String(r.team)))].map((id) => new Types.ObjectId(id)) } }).select('players').lean<Array<Pick<Team, '_id' | 'players'>>>().exec(),
+    ]);
+    const person = new Map(people.map((p) => [p._id.toString(), p]));
+    const squad = new Map(teams.map((team) => [team._id.toString(), new Set(team.players.map(String))]));
     return {
       players: rows.map((r, i) => ({
         position: i + 1,
-        user: people.find((p) => p._id.equals(r._id)) ?? { _id: r._id },
+        user: person.get(r._id.toString()) ?? { _id: r._id },
+        team: String(r.team),
+        leftTeam: !squad.get(String(r.team))?.has(r._id.toString()),
         matches: r.matches,
         goals: r.goals,
         assists: r.assists,

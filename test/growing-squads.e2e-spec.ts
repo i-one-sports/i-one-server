@@ -127,7 +127,14 @@ describe('squads that grow (e2e)', () => {
     // While LIVE too; then over.
     await ctx.connection.collection('tournaments').updateOne({ _id: new Types.ObjectId(t) }, { $set: { status: 'LIVE' } });
     expect((await squad(t, ada, entry._id, { add: [bola] }).expect(200)).body.players).toBe(3);
-    await ctx.agent.delete(`/i-one/tournaments/${t}/entries/${entry._id}/players/${bola.id}`).set('Cookie', bola.cookie).expect(200);
+    // Fix #9: leaving the team leaves its squad too, where the rules allow.
+    const bolaLeft = (await ctx.agent.delete(`/i-one/teams/${lions}/players/${bola.id}`).set('Cookie', bola.cookie).expect(200)).body;
+    expect(bolaLeft).toEqual({ removed: true, leftSquads: [{ tournamentId: t, name: 'Island Christmas Cup', entryId: entry._id }], stillInSquads: [] });
+    // Chi too, but the squad is down to the 2 on the pitch: Chi stays in it.
+    const chiLeft = (await ctx.agent.delete(`/i-one/teams/${lions}/players/${chi.id}`).set('Cookie', ada.cookie).expect(200)).body;
+    expect(chiLeft).toMatchObject({ leftSquads: [], stillInSquads: [{ entryId: entry._id, reason: 'SQUAD_TOO_SMALL' }] });
+    const squadNow = await ctx.connection.collection('teams').findOne({ _id: new Types.ObjectId(entry._id) });
+    expect(squadNow?.players.map(String).sort()).toEqual([ada.id, chi.id].sort());
     await ctx.connection.collection('tournaments').updateOne({ _id: new Types.ObjectId(t) }, { $set: { status: 'COMPLETED' } });
     expect((await squad(t, ada, entry._id, { add: [bola] }).expect(400)).body.details.code).toBe('TOURNAMENT_OVER');
   });
