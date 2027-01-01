@@ -43,7 +43,8 @@ describe('TournamentAwardsService', () => {
   let matches: object[];
   let polls: Record<string, jest.Mock>;
   let votes: Record<string, jest.Mock>;
-  let accolades: { award: jest.Mock };
+  let accolades: { award: jest.Mock; replace: jest.Mock };
+  let leaderboard: jest.Mock;
   let outbox: { enqueueMany: jest.Mock };
   let state: { publish: jest.Mock };
   let service: TournamentAwardsService;
@@ -59,7 +60,10 @@ describe('TournamentAwardsService', () => {
       claimReminder: jest.fn().mockResolvedValue(null),
     };
     votes = { cast: jest.fn().mockResolvedValue(true), mine: jest.fn().mockResolvedValue([]), tally: jest.fn().mockResolvedValue([]), countsByAward: jest.fn().mockResolvedValue(new Map()) };
-    accolades = { award: jest.fn() };
+    accolades = { award: jest.fn(), replace: jest.fn() };
+    leaderboard = jest.fn().mockResolvedValue([
+      lb(ada, teamA, { goals: 2, wins: 1 }), lb(bayo, teamA, { cleanSheets: 1, wins: 1 }), lb(chidi, teamB, { conceded: 2 }), lb(dayo, teamB, { conceded: 2 }),
+    ]);
     outbox = { enqueueMany: jest.fn().mockResolvedValue(0) };
     state = { publish: jest.fn() };
     const findById = jest.fn(() => ({ lean: () => ({ exec: () => Promise.resolve(tournament) }) }));
@@ -67,11 +71,7 @@ describe('TournamentAwardsService', () => {
       polls as unknown as TournamentAwardPollRepository,
       votes as unknown as TournamentAwardVoteRepository,
       accolades as unknown as TournamentAccoladeRepository,
-      {
-        leaderboard: jest.fn().mockResolvedValue([
-          lb(ada, teamA, { goals: 2, wins: 1 }), lb(bayo, teamA, { cleanSheets: 1, wins: 1 }), lb(chidi, teamB, { conceded: 2 }), lb(dayo, teamB, { conceded: 2 }),
-        ]),
-      } as unknown as TournamentPlayerStatRepository,
+      { leaderboard } as unknown as TournamentPlayerStatRepository,
       { findRaw: () => ({ findById }) } as unknown as TournamentRepository,
       { findActive: jest.fn().mockResolvedValue(teams) } as unknown as TeamRepository,
       { forTournament: jest.fn(() => Promise.resolve(matches)) } as unknown as TournamentMatchRepository,
@@ -223,5 +223,56 @@ describe('TournamentAwardsService', () => {
     votes.mine.mockImplementation((_poll: Types.ObjectId, v: Types.ObjectId) => Promise.resolve(v.equals(ref) ? [{}] : []));
     await expect(service.remindDue(now)).resolves.toBe(1);
     expect(outbox.enqueueMany.mock.calls[0][0].map((i: { params: { targetUserId: string } }) => i.params.targetUserId)).toEqual([ada.toString()]);
+  });
+
+  describe('refreshPodium (a corrected result)', () => {
+    const poll = (over: object = {}) => ({ tournament: tid, champion: teamA, runnerUp: teamB, goldenBoot: ada, season: 2026, ...over });
+    beforeEach(() => {
+      polls.setPodium = jest.fn();
+    });
+
+    it('does nothing before voting opened', async () => {
+      polls.forTournament.mockResolvedValue(null);
+      await expect(service.refreshPodium(tournament as never, [final()] as never)).resolves.toBe(false);
+      expect(accolades.replace).not.toHaveBeenCalled();
+    });
+
+    it('does nothing when the podium is the same', async () => {
+      polls.forTournament.mockResolvedValue(poll());
+      await expect(service.refreshPodium(tournament as never, [final()] as never)).resolves.toBe(false);
+      expect(accolades.replace).not.toHaveBeenCalled();
+      expect(polls.setPodium).not.toHaveBeenCalled();
+    });
+
+    it('the final flipped: champions, runners-up and the poll follow, and the new champions hear it', async () => {
+      polls.forTournament.mockResolvedValue(poll());
+      // The goal was B's: B won 2–1; Chidi now tops the scoring.
+      leaderboard.mockResolvedValue([lb(ada, teamA, { goals: 1 }), lb(bayo, teamA), lb(chidi, teamB, { goals: 2, wins: 1 }), lb(dayo, teamB, { wins: 1 })]);
+      const flipped = final({ teamOneScore: 1, teamTwoScore: 2, winner: teamB });
+      const organiser = id();
+      tournament = { ...tournament, organizer: organiser };
+      await expect(service.refreshPodium(tournament as never, [flipped] as never)).resolves.toBe(true);
+
+      const [tour, awards, rows] = accolades.replace.mock.calls[0];
+      expect(tour).toBe(tid);
+      expect(awards).toEqual([TOURNAMENT_AWARD.TOURNAMENT_WINNER, TOURNAMENT_AWARD.TOURNAMENT_RUNNER_UP, TOURNAMENT_AWARD.GOLDEN_BOOT]);
+      const of = (award: TOURNAMENT_AWARD) => rows.filter((r: { award: string }) => r.award === award).map((r: { user: Types.ObjectId }) => r.user.toString());
+      expect(of(TOURNAMENT_AWARD.TOURNAMENT_WINNER)).toEqual([chidi, dayo].map(String));
+      expect(of(TOURNAMENT_AWARD.TOURNAMENT_RUNNER_UP)).toEqual([ada, bayo].map(String));
+      expect(of(TOURNAMENT_AWARD.GOLDEN_BOOT)).toEqual([chidi.toString()]);
+      expect(polls.setPodium).toHaveBeenCalledWith(tid, { champion: teamB, runnerUp: teamA, goldenBoot: chidi });
+
+      const sent = outbox.enqueueMany.mock.calls.flatMap(([items]) => items);
+      expect(sent.map((n: { params: { targetUserId: string } }) => n.params.targetUserId)).toEqual([chidi, dayo, organiser].map(String));
+      expect(sent.every((n: { options: { dedupeKey: string } }) => n.options.dedupeKey.includes(`champion-${teamB}`))).toBe(true);
+    });
+
+    it('only the Golden Boot moved: no champion push', async () => {
+      polls.forTournament.mockResolvedValue(poll());
+      leaderboard.mockResolvedValue([lb(ada, teamA, { goals: 1, wins: 1 }), lb(bayo, teamA, { goals: 2, wins: 1 }), lb(chidi, teamB), lb(dayo, teamB)]);
+      await expect(service.refreshPodium(tournament as never, [final()] as never)).resolves.toBe(true);
+      expect(polls.setPodium).toHaveBeenCalledWith(tid, { champion: teamA, runnerUp: teamB, goldenBoot: bayo });
+      expect(outbox.enqueueMany).not.toHaveBeenCalled();
+    });
   });
 });

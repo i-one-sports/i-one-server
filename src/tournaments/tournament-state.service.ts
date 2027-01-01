@@ -1,5 +1,5 @@
 import { HttpStatus, Injectable, Logger } from '@nestjs/common';
-import { CustomHttpException, Tournament, TournamentAwardPoll, TournamentEventType, TournamentStatus } from '@app/common';
+import { CustomHttpException, Tournament, TournamentAwardPoll, TournamentEventType, TournamentMatch, TournamentStatus } from '@app/common';
 import { ClientSession, FilterQuery, Types, UpdateQuery } from 'mongoose';
 import { HOLDING_STATUSES, TournamentRepository } from './tournaments.repository';
 import { TournamentEventService } from './tournament-event.service';
@@ -117,7 +117,8 @@ export class TournamentStateService {
   // Sends the tournament's public snapshot to everyone watching. Never
   // throws: the write has already happened; a missed event is corrected by
   // the next one (each carries the full snapshot).
-  async publish(tournament: Tournament | Types.ObjectId, event: TournamentEventType): Promise<void> {
+  // `loaded` skips re-reading what the caller already has.
+  async publish(tournament: Tournament | Types.ObjectId, event: TournamentEventType, loaded: { matches?: TournamentMatch[] } = {}): Promise<void> {
     try {
       const doc =
         tournament instanceof Types.ObjectId
@@ -131,7 +132,7 @@ export class TournamentStateService {
         snapshot: toTournamentSnapshot(
           doc,
           await this.teams.findActive(doc._id),
-          fixturesPublished(doc.status) ? await this.matches.forTournament(doc._id) : undefined,
+          fixturesPublished(doc.status) ? (loaded.matches ?? (await this.matches.forTournament(doc._id))) : undefined,
           await this.awardsFor(doc),
         ),
         at: new Date().toISOString(),

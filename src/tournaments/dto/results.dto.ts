@@ -1,4 +1,5 @@
 import { SubstitutionReason } from '@app/common';
+import { Type } from 'class-transformer';
 import { ArrayMaxSize, ArrayMinSize, ArrayUnique, IsArray, IsBoolean, IsEnum, IsIn, IsInt, IsMongoId, IsOptional, IsString, Length, Matches, Max, MaxLength, Min, ValidateIf } from 'class-validator';
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -23,6 +24,73 @@ export class ResolveResultDto {
   teamTwoScore?: number;
 
   // A corrected knockout draw: who won the penalties.
+  @IsOptional()
+  @IsEnum(['teamOne', 'teamTwo'])
+  penaltyWinner?: 'teamOne' | 'teamTwo';
+
+  // The scoreVersion the organiser's screen showed; refused (409) if it moved.
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  expectedScoreVersion?: number;
+}
+
+// Organiser, after full time: a goal the referee missed.
+export class AddGoalDto {
+  @IsEnum(['teamOne', 'teamTwo'])
+  team: 'teamOne' | 'teamTwo';
+
+  @IsOptional()
+  @IsMongoId()
+  playerId?: string;
+
+  @IsOptional()
+  @IsMongoId()
+  assistedBy?: string;
+
+  @IsInt()
+  @Min(0)
+  expectedScoreVersion: number;
+
+  // Only when the goal leaves a knockout match drawn.
+  @IsOptional()
+  @IsEnum(['teamOne', 'teamTwo'])
+  penaltyWinner?: 'teamOne' | 'teamTwo';
+}
+
+// Organiser, after full time: change a goal's scorer or assist, or move it
+// to the other side. Left out: unchanged. null: cleared.
+export class ChangeGoalDto {
+  @IsOptional()
+  @IsEnum(['teamOne', 'teamTwo'])
+  team?: 'teamOne' | 'teamTwo';
+
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null)
+  @IsMongoId()
+  playerId?: string | null;
+
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null)
+  @IsMongoId()
+  assistedBy?: string | null;
+
+  @IsInt()
+  @Min(0)
+  expectedScoreVersion: number;
+
+  @IsOptional()
+  @IsEnum(['teamOne', 'teamTwo'])
+  penaltyWinner?: 'teamOne' | 'teamTwo';
+}
+
+// Organiser, after full time: a goal that shouldn't count (query string).
+export class RemoveGoalDto {
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  expectedScoreVersion: number;
+
   @IsOptional()
   @IsEnum(['teamOne', 'teamTwo'])
   penaltyWinner?: 'teamOne' | 'teamTwo';

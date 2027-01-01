@@ -1,14 +1,19 @@
 import { HttpStatus, Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
-import { Types } from 'mongoose';
+import { randomUUID } from 'crypto';
+import { Types, UpdateQuery } from 'mongoose';
 import {
   CustomHttpException,
+  MATCH_EVENT_TYPE,
   FEEDER_RESULT,
   MATCH_DECIDED_BY,
   MATCH_RESULT_STATUS,
   MATCH_STATUS,
   Team,
   Tournament,
+  TournamentCorrection,
+  TournamentCorrectionKind,
+  TournamentGoalScorer,
   TournamentMatch,
   TournamentPitchDayStatus,
   TournamentStatus,
@@ -25,6 +30,26 @@ import { TournamentAwardsService } from '../awards/tournament-awards.service';
 import { TournamentRefereeRepository } from '../referees/tournament-referee.repository';
 import { isCounted, StandingTable, tableFor, tablesFor } from './standings';
 import { lineupDueAt } from '../lineups/lineups';
+import { TournamentMatchEventService } from './tournament-match-event.service';
+
+type Side = 'teamOne' | 'teamTwo';
+const SIDES: Side[] = ['teamOne', 'teamTwo'];
+
+// One organiser correction to a finished match, worked out in memory before
+// the single guarded write (see applyCorrection).
+interface Correction {
+  kind: TournamentCorrectionKind;
+  eventId?: string;
+  teamOneScore: number;
+  teamTwoScore: number;
+  penaltyWinner?: Side;
+  goalScorers: TournamentGoalScorer[];
+  goalBefore?: TournamentGoalScorer | null;
+  goalAfter?: TournamentGoalScorer | null;
+  // The goal's own entry in the match log: a new GOAL (added), an UNDO
+  // (removed), or the GOAL rewritten in place (changed).
+  event?: { push: Record<string, unknown> } | { set: Record<string, unknown>; eventId: string };
+}
 
 const S = TournamentStatus;
 // Captains have this long after full time to confirm or dispute.
@@ -45,6 +70,11 @@ const oid = (id: string | Types.ObjectId) => {
 };
 
 export const isKnockout = (stage: TOURNAMENT_STAGE) => stage !== TOURNAMENT_STAGE.GROUP && stage !== TOURNAMENT_STAGE.LEAGUE;
+
+// Matches a side of which comes from `match` (the next round, third place),
+// from the tournament's matches already loaded.
+const dependentsIn = (all: TournamentMatch[], match: TournamentMatch) =>
+  all.filter((m) => [m.teamOneFrom, m.teamTwoFrom].some((from) => from?.match?.equals(match._id as Types.ObjectId)));
 
 // Who won a finished match: the scores, or the penalty winner on a knockout draw.
 export function outcome(
@@ -84,66 +114,81 @@ export class TournamentResultsService {
     private readonly referees: TournamentRefereeRepository,
     private readonly playerStats: TournamentStatsService,
     private readonly awards: TournamentAwardsService,
+    private readonly matchEvents: TournamentMatchEventService,
   ) {}
 
   // ─── After a result ─────────────────────────────────────────────────────
-  // Safe to run again (every step only fills what isn't filled yet).
+  // Safe to run again (every step only fills what isn't filled yet). The
+  // tournament's matches are read once and shared by every step.
   async afterResult(match: TournamentMatch): Promise<void> {
-    const t = await this.tournaments.findRaw().findById(match.tournament).lean<Tournament>().exec();
+    const [t, all] = await Promise.all([
+      this.tournaments.findRaw().findById(match.tournament).lean<Tournament>().exec(),
+      this.matches.forTournament(match.tournament),
+    ]);
     if (!t) return;
     // Player stats follow the result (counted, corrected or voided).
     await this.playerStats.syncQuietly(match._id as Types.ObjectId);
-    let bracketMoved = false;
-    if (isCounted(match) && isKnockout(match.stage)) bracketMoved = await this.advance(match);
-    if (match.groupKey && isCounted(match)) bracketMoved = (await this.fillFromGroup(t, match.groupKey)) || bracketMoved;
-    await this.state.publish(t._id, 'match.updated');
-    if (!isKnockout(match.stage)) await this.state.publish(t._id, 'standings.updated');
-    if (bracketMoved) await this.state.publish(t._id, 'bracket.updated');
-    await this.completeIfDone(t._id);
+    const bracketMoved = await this.carryThrough(t, match, all, false);
+    // One snapshot (it carries everything); the event names the biggest change.
+    await this.state.publish(t._id, bracketMoved ? 'bracket.updated' : isKnockout(match.stage) ? 'match.updated' : 'standings.updated', { matches: all });
+    await this.completeIfDone(t._id, all);
+  }
+
+  // What a result moves: knockout winners/losers on, and a complete group's
+  // places into the knockout. `allowChange`: a correction may replace a team
+  // already placed (only in a match that hasn't started). `all` is kept in
+  // step with what was written.
+  private async carryThrough(t: Tournament, match: TournamentMatch, all: TournamentMatch[], allowChange: boolean): Promise<boolean> {
+    let moved = false;
+    if (isCounted(match) && isKnockout(match.stage)) moved = await this.advance(match, all, allowChange);
+    if (match.groupKey && isCounted(match)) moved = (await this.fillFromGroup(match.groupKey, all, allowChange)) || moved;
+    return moved;
   }
 
   // Winner (and, for third place, loser) into the matches it feeds.
-  private async advance(match: TournamentMatch, allowChange = false): Promise<boolean> {
+  private async advance(match: TournamentMatch, all: TournamentMatch[], allowChange: boolean): Promise<boolean> {
     if (!match.winner || !match.teamOne || !match.teamTwo) return false;
     const loser = match.winner.equals(match.teamOne) ? match.teamTwo : match.teamOne;
     let moved = false;
-    for (const next of await this.matches.dependents(match._id as Types.ObjectId)) {
-      for (const side of ['teamOne', 'teamTwo'] as const) {
-        const from = side === 'teamOne' ? next.teamOneFrom : next.teamTwoFrom;
+    for (const next of dependentsIn(all, match)) {
+      for (const side of SIDES) {
+        const from = next[`${side}From`];
         if (!from?.match?.equals(match._id as Types.ObjectId)) continue;
         const team = from.result === FEEDER_RESULT.LOSER ? loser : match.winner;
-        const current = next[side];
-        if (current?.equals(team)) continue;
-        if (current && !allowChange) continue;
-        if (next.status !== MATCH_STATUS.SCHEDULED) {
-          throw conflict(`${next.label} has already started — it can't change teams now`, 'NEXT_MATCH_STARTED');
-        }
-        if (await this.matches.fillSide(next._id as Types.ObjectId, side, team)) moved = true;
+        moved = (await this.place(next, side, team, allowChange)) || moved;
       }
     }
     return moved;
   }
 
   // A group's places into the knockout, once all its matches count.
-  private async fillFromGroup(t: Tournament, groupKey: string): Promise<boolean> {
-    const all = await this.matches.forTournament(t._id);
+  private async fillFromGroup(groupKey: string, all: TournamentMatch[], allowChange: boolean): Promise<boolean> {
     const group = all.filter((m) => m.groupKey === groupKey);
     if (!group.every(isCounted)) return false;
     const table = tableFor(group);
     let moved = false;
-    for (const next of all.filter((m) => isKnockout(m.stage) && m.status === MATCH_STATUS.SCHEDULED)) {
-      for (const side of ['teamOne', 'teamTwo'] as const) {
-        const from = side === 'teamOne' ? next.teamOneFrom : next.teamTwoFrom;
-        if (from?.groupKey !== groupKey || next[side] || !from.place) continue;
-        const row = table[from.place - 1];
-        if (row && (await this.matches.fillSide(next._id as Types.ObjectId, side, new Types.ObjectId(row.teamId)))) moved = true;
+    for (const next of all.filter((m) => isKnockout(m.stage))) {
+      for (const side of SIDES) {
+        const from = next[`${side}From`];
+        const row = from?.groupKey === groupKey && from.place ? table[from.place - 1] : undefined;
+        if (row) moved = (await this.place(next, side, new Types.ObjectId(row.teamId), allowChange)) || moved;
       }
     }
     return moved;
   }
 
-  private async completeIfDone(tournamentId: Types.ObjectId): Promise<void> {
-    const all = await this.matches.forTournament(tournamentId);
+  private async place(next: TournamentMatch, side: Side, team: Types.ObjectId, allowChange: boolean): Promise<boolean> {
+    const current = next[side];
+    if (current?.equals(team) || (current && !allowChange)) return false;
+    if (next.status !== MATCH_STATUS.SCHEDULED) {
+      throw conflict(`${next.label} has already started — it can't change teams now`, 'NEXT_MATCH_STARTED');
+    }
+    if (!(await this.matches.fillSide(next._id as Types.ObjectId, side, team))) return false;
+    next[side] = team;
+    return true;
+  }
+
+  private async completeIfDone(tournamentId: Types.ObjectId, all: TournamentMatch[]): Promise<void> {
     if (!all.length || !all.every(isCounted)) return;
     const done = await this.state.transition(tournamentId, S.LIVE, S.COMPLETED).catch(() => null); // only one caller moves it
     if (done) this.logger.log(`Tournament ${tournamentId} completed`);
@@ -212,38 +257,301 @@ export class TournamentResultsService {
     return { matchId, resultStatus: MATCH_RESULT_STATUS.DISPUTED };
   }
 
-  // Organiser: confirm the result as it stands, or correct the score.
-  async resolve(tournamentId: string, matchId: string, organiserId: string, correction: { confirm?: boolean; teamOneScore?: number; teamTwoScore?: number; penaltyWinner?: 'teamOne' | 'teamTwo' }) {
-    const { match, t } = await this.finished(matchId);
-    if (!t._id.equals(oid(tournamentId))) throw notFound('Match');
-    if (!t.organizer.equals(oid(organiserId))) throw forbidden('Only the organiser can settle a result');
-    if (match.resultStatus === MATCH_RESULT_STATUS.CONFIRMED && correction.confirm) return { matchId, resultStatus: MATCH_RESULT_STATUS.CONFIRMED };
+  // Organiser: confirm the result as it stands, or correct the score. Any
+  // time after full time, even once the tournament is over.
+  async resolve(
+    tournamentId: string,
+    matchId: string,
+    organiserId: string,
+    correction: { confirm?: boolean; teamOneScore?: number; teamTwoScore?: number; penaltyWinner?: Side; expectedScoreVersion?: number },
+  ) {
+    const { match, t, all } = await this.editable(tournamentId, matchId, organiserId);
+    if (correction.confirm) {
+      if (match.resultStatus === MATCH_RESULT_STATUS.CONFIRMED) return { matchId, resultStatus: MATCH_RESULT_STATUS.CONFIRMED };
+      const updated = await this.matches
+        .findRaw()
+        .findOneAndUpdate(
+          { _id: match._id, status: MATCH_STATUS.FINISHED, resultStatus: match.resultStatus },
+          { $set: { resultStatus: MATCH_RESULT_STATUS.CONFIRMED, confirmedBy: oid(organiserId), confirmedAt: new Date() } },
+          { new: true },
+        )
+        .lean<TournamentMatch>()
+        .exec();
+      if (!updated) throw conflict('This match just changed — refresh and try again');
+      await this.afterResult(updated);
+      return { matchId, resultStatus: MATCH_RESULT_STATUS.CONFIRMED, teamOneScore: updated.teamOneScore, teamTwoScore: updated.teamTwoScore };
+    }
 
-    const set: Partial<TournamentMatch> = { resultStatus: MATCH_RESULT_STATUS.CONFIRMED, confirmedBy: oid(organiserId), confirmedAt: new Date() };
-    let changed = false;
-    if (!correction.confirm) {
-      if (correction.teamOneScore === undefined || correction.teamTwoScore === undefined) throw bad('Send confirm: true, or both corrected scores');
-      const result = outcome(match.stage, correction.teamOneScore, correction.teamTwoScore, correction.penaltyWinner);
-      const winner = result.winnerSide ? match[result.winnerSide] : null;
-      changed = String(winner ?? '') !== String(match.winner ?? '');
-      Object.assign(set, {
-        teamOneScore: correction.teamOneScore,
-        teamTwoScore: correction.teamTwoScore,
+    const { teamOneScore, teamTwoScore } = correction;
+    if (teamOneScore === undefined || teamTwoScore === undefined) throw bad('Send confirm: true, or both corrected scores');
+    // Named scorers stay: the score can't drop below them (remove the goal instead).
+    for (const side of SIDES) {
+      const named = (match.goalScorers ?? []).filter((g) => g.team === side).length;
+      if ((side === 'teamOne' ? teamOneScore : teamTwoScore) < named) {
+        throw bad(`${side} has ${named} named scorer(s) — remove a goal instead of lowering the score`, 'SCORE_BELOW_SCORERS');
+      }
+    }
+    const updated = await this.applyCorrection(t, all, match, organiserId, correction.expectedScoreVersion, {
+      kind: TournamentCorrectionKind.SCORE,
+      teamOneScore,
+      teamTwoScore,
+      penaltyWinner: correction.penaltyWinner,
+      goalScorers: match.goalScorers ?? [],
+    });
+    return { matchId, resultStatus: MATCH_RESULT_STATUS.CONFIRMED, teamOneScore: updated.teamOneScore, teamTwoScore: updated.teamTwoScore, scoreVersion: updated.scoreVersion };
+  }
+
+  // ─── Goal corrections (organiser, after full time) ───────────────────────
+  // A goal the referee missed: that side +1.
+  async addGoal(
+    tournamentId: string,
+    matchId: string,
+    organiserId: string,
+    data: { team: Side; playerId?: string; assistedBy?: string; expectedScoreVersion: number; penaltyWinner?: Side },
+  ) {
+    const { match, t, all } = await this.editable(tournamentId, matchId, organiserId, true);
+    const goal = data.playerId ? await this.checkedGoal(match, data.team, data.playerId, data.assistedBy ?? null) : null;
+    if (!goal && data.assistedBy) throw bad('An assist needs a scorer');
+    const eventId = randomUUID();
+    const stamped = goal && { ...goal, eventId, recordedAt: new Date() };
+    const updated = await this.applyCorrection(t, all, match, organiserId, data.expectedScoreVersion, {
+      kind: TournamentCorrectionKind.GOAL_ADDED,
+      eventId,
+      ...this.scores(match, { [data.team]: +1 }),
+      penaltyWinner: data.penaltyWinner,
+      goalScorers: [...(match.goalScorers ?? []), ...(stamped ? [stamped] : [])],
+      goalAfter: stamped,
+      event: { push: this.logEntry(eventId, MATCH_EVENT_TYPE.GOAL, data.team, organiserId, { scorer: goal?.player, assistedBy: goal?.assistedBy }) },
+    });
+    return { eventId, ...this.corrected(updated) };
+  }
+
+  // Change a goal's scorer or assist, or move it to the other side (−1 / +1).
+  async changeGoal(
+    tournamentId: string,
+    matchId: string,
+    organiserId: string,
+    eventId: string,
+    data: { team?: Side; playerId?: string | null; assistedBy?: string | null; expectedScoreVersion: number; penaltyWinner?: Side },
+  ) {
+    const { match, t, all } = await this.editable(tournamentId, matchId, organiserId, true);
+    const found = this.goalOf(match, eventId);
+    const team = data.team ?? found.team;
+    const moved = team !== found.team;
+    // Left out: kept unless the goal moves sides (the old players didn't play for the new side).
+    const playerId = data.playerId !== undefined ? data.playerId : moved ? null : (found.named?.player.toString() ?? null);
+    const assistedBy = data.assistedBy !== undefined ? data.assistedBy : moved ? null : (found.named?.assistedBy?.toString() ?? null);
+    if (!playerId && assistedBy) throw bad('An assist needs a scorer');
+    const goal = playerId ? await this.checkedGoal(match, team, playerId, assistedBy) : null;
+    const after = goal && { ...goal, eventId, ...(found.named?.recordedBy && { recordedBy: found.named.recordedBy }), recordedAt: found.named?.recordedAt ?? new Date() };
+    const others = (match.goalScorers ?? []).filter((g) => g.eventId !== eventId);
+    const updated = await this.applyCorrection(t, all, match, organiserId, data.expectedScoreVersion, {
+      kind: TournamentCorrectionKind.GOAL_CHANGED,
+      eventId,
+      ...this.scores(match, moved ? { [found.team]: -1, [team]: +1 } : {}),
+      penaltyWinner: data.penaltyWinner,
+      // Keeps the goal's place in the order it was scored.
+      goalScorers: found.named ? (match.goalScorers ?? []).flatMap((g) => (g.eventId === eventId ? (after ? [after] : []) : [g])) : [...others, ...(after ? [after] : [])],
+      goalBefore: found.named,
+      goalAfter: after,
+      ...(found.logged && { event: { eventId, set: { team, scorer: goal?.player ?? null, assistedBy: goal?.assistedBy ?? null } } }),
+    });
+    return { eventId, ...this.corrected(updated) };
+  }
+
+  // A goal that shouldn't count: that side −1.
+  async removeGoal(tournamentId: string, matchId: string, organiserId: string, eventId: string, data: { expectedScoreVersion: number; penaltyWinner?: Side }) {
+    const { match, t, all } = await this.editable(tournamentId, matchId, organiserId, true);
+    const found = this.goalOf(match, eventId);
+    const updated = await this.applyCorrection(t, all, match, organiserId, data.expectedScoreVersion, {
+      kind: TournamentCorrectionKind.GOAL_REMOVED,
+      eventId,
+      ...this.scores(match, { [found.team]: -1 }),
+      penaltyWinner: data.penaltyWinner,
+      goalScorers: (match.goalScorers ?? []).filter((g) => g.eventId !== eventId),
+      goalBefore: found.named,
+      goalAfter: null,
+      // The log keeps the goal; an UNDO cancels it, as a live undo does.
+      event: { push: this.logEntry(randomUUID(), MATCH_EVENT_TYPE.UNDO, found.team, organiserId, { undoes: eventId }) },
+    });
+    return { eventId, ...this.corrected(updated) };
+  }
+
+  // The one correction path. Works the new result out in memory, refuses it
+  // if it would change a team in a match that has started, writes it in one
+  // guarded update (finished, and the score version the organiser saw), then
+  // carries it through: the bracket, stats, the podium and its awards, one
+  // snapshot and the match stream.
+  private async applyCorrection(
+    t: Tournament,
+    all: TournamentMatch[],
+    match: TournamentMatch,
+    organiserId: string,
+    expectedScoreVersion: number | undefined,
+    change: Correction,
+  ): Promise<TournamentMatch> {
+    const version = match.scoreVersion ?? 0;
+    if (expectedScoreVersion !== undefined && expectedScoreVersion !== version) {
+      throw conflict('The score changed since you loaded it — refresh and try again', 'SCORE_VERSION_STALE');
+    }
+    if (change.teamOneScore < 0 || change.teamTwoScore < 0) throw bad('A score can\'t go below 0');
+    // A drawn knockout that stays drawn keeps its shoot-out winner unless a new one is sent.
+    const draw = change.teamOneScore === change.teamTwoScore;
+    const wasDraw = match.teamOneScore === match.teamTwoScore;
+    const result = outcome(match.stage, change.teamOneScore, change.teamTwoScore, change.penaltyWinner ?? (draw && wasDraw ? match.penaltyWinner : undefined));
+    const winner = result.winnerSide ? (match[result.winnerSide] ?? null) : null;
+    const next: TournamentMatch = {
+      ...match,
+      teamOneScore: change.teamOneScore,
+      teamTwoScore: change.teamTwoScore,
+      winner: winner ?? undefined,
+      decidedBy: result.decidedBy,
+      penaltyWinner: result.penaltyWinner,
+      resultStatus: MATCH_RESULT_STATUS.CONFIRMED,
+    };
+    this.assertNothingStarted(all, match, next);
+
+    const now = new Date();
+    const summary = (m: TournamentMatch, goal?: TournamentGoalScorer | null) => ({ teamOneScore: m.teamOneScore, teamTwoScore: m.teamTwoScore, winner: m.winner ?? null, ...(goal !== undefined && { goal }) });
+    const entry: TournamentCorrection = { kind: change.kind, ...(change.eventId && { eventId: change.eventId }), before: summary(match, change.goalBefore), after: summary(next, change.goalAfter), by: oid(organiserId), at: now };
+    const event = change.event;
+    const update: UpdateQuery<TournamentMatch> = {
+      $set: {
+        teamOneScore: next.teamOneScore,
+        teamTwoScore: next.teamTwoScore,
         winner,
-        decidedBy: result.decidedBy,
-        penaltyWinner: result.penaltyWinner,
-      });
+        decidedBy: next.decidedBy,
+        penaltyWinner: next.penaltyWinner ?? null,
+        goalScorers: change.goalScorers,
+        resultStatus: MATCH_RESULT_STATUS.CONFIRMED,
+        confirmedBy: oid(organiserId),
+        confirmedAt: now,
+        ...(event && 'set' in event && Object.fromEntries(Object.entries(event.set).map(([k, v]) => [`events.$[goal].${k}`, v]))),
+      },
+      $inc: { scoreVersion: 1 },
+      $push: { corrections: entry, ...(event && 'push' in event && { events: event.push }) },
+    };
+    const updated = await this.matches
+      .findRaw()
+      .findOneAndUpdate(
+        // Old matches have no scoreVersion: 0 matches a missing one too.
+        { _id: match._id, status: MATCH_STATUS.FINISHED, scoreVersion: version === 0 ? { $in: [0, null] } : version },
+        update,
+        { new: true, ...(event && 'set' in event && { arrayFilters: [{ 'goal.eventId': event.eventId, 'goal.type': MATCH_EVENT_TYPE.GOAL }] }) },
+      )
+      .lean<TournamentMatch>()
+      .exec();
+    if (!updated) throw conflict('The score changed since you loaded it — refresh and try again', 'SCORE_VERSION_STALE');
+
+    const index = all.findIndex((m) => m._id.equals(updated._id as Types.ObjectId));
+    if (index >= 0) all[index] = updated;
+    await this.carryThrough(t, updated, all, true);
+    await this.playerStats.syncMatch(updated).catch((error: Error) => this.logger.error(`Stats for corrected match ${updated._id} failed; the repair job will retry: ${error.message}`));
+    // The podium and its awards were fixed when voting opened: work them out again.
+    if (t.status === S.COMPLETED) {
+      await this.awards.refreshPodium(t, all).catch((error: Error) => this.logger.error(`Podium refresh for ${t._id} failed: ${error.message}`));
     }
-    // Who goes through may change: check the next matches haven't started before writing.
-    if (changed && isKnockout(match.stage)) {
-      const started = (await this.matches.dependents(match._id as Types.ObjectId)).find((n) => n.status !== MATCH_STATUS.SCHEDULED);
-      if (started) throw conflict(`${started.label} has already started — this result can't change who went through`, 'NEXT_MATCH_STARTED');
+    await this.state.publish(t, 'result.corrected', { matches: all });
+    await this.matchEvents.emit({
+      type: 'result_corrected',
+      matchId: updated._id.toString(),
+      tournamentId: t._id.toString(),
+      teamOneScore: updated.teamOneScore,
+      teamTwoScore: updated.teamTwoScore,
+      scoreVersion: updated.scoreVersion ?? 0,
+      winner: updated.winner?.toString() ?? null,
+      decidedBy: updated.decidedBy!,
+      ...(updated.penaltyWinner && { penaltyWinner: updated.penaltyWinner }),
+    });
+    // A disputed result just settled may have been the last one.
+    if (t.status === S.LIVE) await this.completeIfDone(t._id, all);
+    return updated;
+  }
+
+  // Before writing: would the correction change a team already placed in a
+  // match that has started? Knockout: who goes on. Group: a place that feeds
+  // the knockout (only once the group is complete; until then nothing is placed).
+  private assertNothingStarted(all: TournamentMatch[], before: TournamentMatch, after: TournamentMatch) {
+    const started = (m: TournamentMatch) => m.status !== MATCH_STATUS.SCHEDULED;
+    if (isKnockout(before.stage)) {
+      if (String(before.winner ?? '') === String(after.winner ?? '')) return;
+      const next = dependentsIn(all, before).find(started);
+      if (next) throw conflict(`${next.label} has already started — this result can't change who went through`, 'NEXT_MATCH_STARTED');
+      return;
     }
-    const updated = await this.matches.findOneAndUpdate({ _id: match._id, status: MATCH_STATUS.FINISHED }, set);
-    if (!updated) throw conflict('This match just changed — refresh and try again');
-    if (isKnockout(match.stage)) await this.advance(updated, true);
-    await this.afterResult(updated);
-    return { matchId, resultStatus: MATCH_RESULT_STATUS.CONFIRMED, teamOneScore: updated.teamOneScore, teamTwoScore: updated.teamTwoScore };
+    if (!before.groupKey) return;
+    const group = all.filter((m) => m.groupKey === before.groupKey);
+    const corrected = group.map((m) => (m._id.equals(before._id as Types.ObjectId) ? after : m));
+    if (!corrected.every(isCounted)) return;
+    const was = group.every(isCounted) ? tableFor(group) : [];
+    const now = tableFor(corrected);
+    for (const next of all.filter((m) => isKnockout(m.stage) && started(m))) {
+      for (const side of SIDES) {
+        const from = next[`${side}From`];
+        if (from?.groupKey !== before.groupKey || !from.place) continue;
+        if (was[from.place - 1]?.teamId !== now[from.place - 1]?.teamId) {
+          throw conflict(`${next.label} has already started — this result would change who went through`, 'NEXT_MATCH_STARTED');
+        }
+      }
+    }
+  }
+
+  // The match, its tournament and all the tournament's matches: two reads, in
+  // parallel. Organiser only; finished; `goals`: not a walkover (no goals).
+  private async editable(tournamentId: string, matchId: string, organiserId: string, goals = false) {
+    const id = oid(tournamentId);
+    const [t, all] = await Promise.all([this.tournaments.findRaw().findById(id).lean<Tournament>().exec(), this.matches.forTournament(id)]);
+    if (!t) throw notFound('Tournament');
+    const match = all.find((m) => m._id.equals(oid(matchId)));
+    if (!match) throw notFound('Match');
+    if (!t.organizer.equals(oid(organiserId))) throw forbidden('Only the organiser can correct a result');
+    if (match.status !== MATCH_STATUS.FINISHED) throw bad('This match hasn\'t finished');
+    if (goals && match.walkover) throw bad('A walkover has no goals to edit — correct the score instead', 'WALKOVER');
+    return { t, all, match };
+  }
+
+  // The scorer and assister played for that side (the team sheet, else who
+  // the match's stats counted, else the squad), and aren't the same person.
+  private async checkedGoal(match: TournamentMatch, team: Side, playerId: string, assistedBy: string | null): Promise<TournamentGoalScorer> {
+    const played = new Set((await this.playerStats.appearances(match))[team]);
+    if (!played.has(oid(playerId).toString())) throw bad(`That player didn't play for ${team}`, 'NOT_IN_MATCH');
+    if (assistedBy && (assistedBy === playerId || !played.has(oid(assistedBy).toString()))) {
+      throw bad('The assist must come from a teammate of the scorer', 'NOT_IN_MATCH');
+    }
+    return { player: oid(playerId), team, ...(assistedBy && { assistedBy: oid(assistedBy) }) };
+  }
+
+  // A goal by its eventId: a named scorer, or a goal logged without one
+  // (and not undone). Either can be changed or removed.
+  private goalOf(match: TournamentMatch, eventId: string): { team: Side; named: TournamentGoalScorer | null; logged: boolean } {
+    const named = (match.goalScorers ?? []).find((g) => g.eventId === eventId) ?? null;
+    const events = match.events ?? [];
+    const undone = events.some((e) => e.type === MATCH_EVENT_TYPE.UNDO && e.undoes === eventId);
+    const logged = !undone ? events.find((e) => e.type === MATCH_EVENT_TYPE.GOAL && e.eventId === eventId) : undefined;
+    if (!named && !logged) throw notFound('Goal');
+    return { team: named?.team ?? logged!.team, named, logged: !!logged };
+  }
+
+  private scores(match: TournamentMatch, delta: Partial<Record<Side, number>>) {
+    return { teamOneScore: (match.teamOneScore ?? 0) + (delta.teamOne ?? 0), teamTwoScore: (match.teamTwoScore ?? 0) + (delta.teamTwo ?? 0) };
+  }
+
+  private logEntry(eventId: string, type: MATCH_EVENT_TYPE, team: Side, organiserId: string, extra: Record<string, unknown>) {
+    const clean = Object.fromEntries(Object.entries(extra).filter(([, v]) => v !== undefined));
+    return { eventId, type, team, ...clean, recordedByUser: oid(organiserId), referee: null, at: new Date() };
+  }
+
+  private corrected(m: TournamentMatch) {
+    return {
+      matchId: m._id.toString(),
+      teamOneScore: m.teamOneScore,
+      teamTwoScore: m.teamTwoScore,
+      winner: m.winner?.toString() ?? null,
+      decidedBy: m.decidedBy,
+      penaltyWinner: m.penaltyWinner ?? null,
+      scoreVersion: m.scoreVersion ?? 0,
+      resultStatus: m.resultStatus,
+    };
   }
 
   @Cron(CronExpression.EVERY_MINUTE, { name: 'tournament-result-reviews' })

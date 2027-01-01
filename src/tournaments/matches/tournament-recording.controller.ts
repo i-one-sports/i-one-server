@@ -1,4 +1,4 @@
-import { Body, Controller, HttpException, HttpStatus, Param, Post, Put, Query, Sse, UseGuards, Get } from '@nestjs/common';
+import { Body, Controller, Delete, HttpException, HttpStatus, Param, Post, Put, Query, Sse, UseGuards, Get } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import { Observable, defer, filter, finalize, map, merge, startWith, switchMap } from 'rxjs';
 import { CurrentUser, User } from '@app/common';
@@ -7,7 +7,7 @@ import { GuestReadable } from 'src/auth/decorators/guest-readable.decorator';
 import { GUEST_CONNECTION_PREFIX } from 'src/matches/match-event.service';
 import { EndMatchDto, RecordGoalScorerDto, ScoreChangeDto } from 'src/matches/dto/match.dto';
 import { FixturesService } from '../fixtures/fixtures.service';
-import { PostponeDto, RescheduleDto, ResolveResultDto, SubstitutionDto, UndoSubstitutionDto, WalkoverDto } from '../dto/results.dto';
+import { AddGoalDto, ChangeGoalDto, PostponeDto, RemoveGoalDto, RescheduleDto, ResolveResultDto, SubstitutionDto, UndoSubstitutionDto, WalkoverDto } from '../dto/results.dto';
 import { TournamentRecordingService } from './tournament-recording.service';
 import { TournamentResultsService } from './tournament-results.service';
 import { TournamentMatchEventService } from './tournament-match-event.service';
@@ -139,6 +139,22 @@ export class TournamentResultsController {
   @Post('matches/:matchId/resolve')
   resolve(@Param('id') id: string, @Param('matchId') matchId: string, @Body() dto: ResolveResultDto, @CurrentUser() user: User) {
     return this.results.resolve(id, matchId, user._id.toString(), dto);
+  }
+
+  // Organiser, any time after full time: add, change or remove a goal.
+  @Post('matches/:matchId/goals')
+  addGoal(@Param('id') id: string, @Param('matchId') matchId: string, @Body() dto: AddGoalDto, @CurrentUser() user: User) {
+    return this.results.addGoal(id, matchId, user._id.toString(), dto);
+  }
+
+  @Put('matches/:matchId/goals/:eventId')
+  changeGoal(@Param('id') id: string, @Param('matchId') matchId: string, @Param('eventId') eventId: string, @Body() dto: ChangeGoalDto, @CurrentUser() user: User) {
+    return this.results.changeGoal(id, matchId, user._id.toString(), eventId, dto);
+  }
+
+  @Delete('matches/:matchId/goals/:eventId')
+  removeGoal(@Param('id') id: string, @Param('matchId') matchId: string, @Param('eventId') eventId: string, @Query() dto: RemoveGoalDto, @CurrentUser() user: User) {
+    return this.results.removeGoal(id, matchId, user._id.toString(), eventId, dto);
   }
 
   @Post('matches/:matchId/walkover')

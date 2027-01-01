@@ -47,7 +47,11 @@ export class TournamentStatsService {
   // finished → none.
   async sync(matchId: Types.ObjectId): Promise<void> {
     const match = await this.matches.findOne({ _id: matchId });
-    if (!match) return;
+    if (match) await this.syncMatch(match);
+  }
+
+  // As sync(), for a match the caller already has (a correction).
+  async syncMatch(match: TournamentMatch): Promise<void> {
     if (match.status !== MATCH_STATUS.FINISHED || match.walkover) {
       await this.stats.removeMatch(match._id as Types.ObjectId);
     } else if (match.resultStatus === MATCH_RESULT_STATUS.DISPUTED) {
@@ -83,23 +87,13 @@ export class TournamentStatsService {
   }
 
   async buildRows(match: TournamentMatch): Promise<Array<Partial<TournamentPlayerStat>>> {
-    const [one, two] = await Promise.all([
-      match.teamOne ? this.teams.findById(match.teamOne) : null,
-      match.teamTwo ? this.teams.findById(match.teamTwo) : null,
-    ]);
+    const squads = await this.appearances(match);
     const goals = new Map<string, number>();
     const assists = new Map<string, number>();
     for (const g of match.goalScorers ?? []) {
       goals.set(g.player.toString(), (goals.get(g.player.toString()) ?? 0) + 1);
       if (g.assistedBy) assists.set(g.assistedBy.toString(), (assists.get(g.assistedBy.toString()) ?? 0) + 1);
     }
-    // Who appeared (LU-8): on the locked team sheet, those who started or came
-    // on; a match without a sheet (played before sheets) counts the squad.
-    const played = (side: Side, team: Team | null) => {
-      const sheet = match.lineups?.[side];
-      return (sheet?.lockedAt ? appeared(sheet, side, match.substitutions ?? []) : (team?.players ?? [])).map(String);
-    };
-    const squads: Record<Side, string[]> = { teamOne: played('teamOne', one), teamTwo: played('teamTwo', two) };
     const positionOf = await this.users.positionsOf([...squads.teamOne, ...squads.teamTwo].map((id) => new Types.ObjectId(id)));
     const playedAt = new Date(match.endedAt ?? match.slotEnd);
     const season = lagosParts(playedAt).year;
@@ -134,6 +128,26 @@ export class TournamentStatsService {
       }
     }
     return rows;
+  }
+
+  // Who appeared for each side (LU-8): on the locked team sheet, those who
+  // started or came on. A match without a sheet (played before sheets) counts
+  // the squad, once: after its first sync those players are kept, so a later
+  // re-sync (a correction, the repair job) can't rewrite who played from
+  // today's squad. Reads only what it needs: nothing with two sheets.
+  async appearances(match: TournamentMatch): Promise<Record<Side, string[]>> {
+    const sides: Side[] = ['teamOne', 'teamTwo'];
+    const sheet = (side: Side) => (match.lineups?.[side]?.lockedAt ? appeared(match.lineups[side]!, side, match.substitutions ?? []).map(String) : null);
+    const fromSheets = { teamOne: sheet('teamOne'), teamTwo: sheet('teamTwo') };
+    if (fromSheets.teamOne && fromSheets.teamTwo) return { teamOne: fromSheets.teamOne, teamTwo: fromSheets.teamTwo };
+
+    const kept = await this.stats.appearancesOf(match._id as Types.ObjectId);
+    const keptFor = (side: Side) => kept.filter((r) => r.side === side).map((r) => r.user.toString());
+    const needSquad = sides.filter((side) => !fromSheets[side] && keptFor(side).length === 0 && match[side]);
+    const squads: Team[] = needSquad.length ? await this.teams.findRaw().find({ _id: { $in: needSquad.map((side) => match[side]) } }).select('players').lean<Team[]>().exec() : [];
+    const squadOf = (side: Side) => (squads.find((t) => t._id.equals(match[side]!))?.players ?? []).map(String);
+    const pick = (side: Side) => fromSheets[side] ?? (keptFor(side).length ? keptFor(side) : squadOf(side));
+    return { teamOne: pick('teamOne'), teamTwo: pick('teamTwo') };
   }
 
   // Goals, assists, clean sheets per player in one tournament — the Golden
