@@ -151,6 +151,32 @@ describe('TournamentStatsService', () => {
     expect(stats.appearancesOf).not.toHaveBeenCalled();
   });
 
+  // Fix #9: a player who left the team keeps their numbers, marked.
+  it('leaderboard: one read each for names and squads; a player no longer in the squad is marked leftTeam', async () => {
+    const chainOf = <T>(v: T) => ({ select: () => ({ lean: () => ({ exec: () => Promise.resolve(v) }) }) });
+    const rows = [
+      { _id: ada, team: teamOne, matches: 2, goals: 3, assists: 0, cleanSheets: 0, wins: 2 },
+      { _id: bayo, team: teamOne, matches: 1, goals: 1, assists: 1, cleanSheets: 0, wins: 1 },
+    ];
+    const userFind = jest.fn(() => chainOf([{ _id: ada, nickname: 'ada9' }, { _id: bayo, nickname: 'bayo' }]));
+    // Bayo has since left team one.
+    const squadFind = jest.fn(() => chainOf([{ _id: teamOne, players: [ada] }]));
+    const board = new TournamentStatsService(
+      { leaderboard: jest.fn().mockResolvedValue(rows) } as unknown as TournamentPlayerStatRepository,
+      {} as TournamentMatchRepository,
+      { findRaw: () => ({ find: squadFind }) } as unknown as TeamRepository,
+      { findRaw: () => ({ find: userFind }) } as unknown as UserRepository,
+      { findRaw: () => ({ findById: () => chainOf({ _id: tournament, status: 'LIVE' }) }) } as unknown as TournamentRepository,
+    );
+    const { players } = await board.leaderboard(tournament.toString());
+    expect(players).toEqual([
+      expect.objectContaining({ position: 1, user: { _id: ada, nickname: 'ada9' }, team: teamOne.toString(), leftTeam: false, goals: 3 }),
+      expect.objectContaining({ position: 2, user: { _id: bayo, nickname: 'bayo' }, team: teamOne.toString(), leftTeam: true, goals: 1 }),
+    ]);
+    expect(userFind).toHaveBeenCalledTimes(1);
+    expect(squadFind).toHaveBeenCalledTimes(1);
+  });
+
   it('syncQuietly never throws', async () => {
     current = match();
     stats.syncMatch.mockRejectedValue(new Error('db down'));

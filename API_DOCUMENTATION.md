@@ -3171,8 +3171,9 @@ Guest-readable once published. `{ "tables": [{ "groupKey": "A" | null, "rows": [
 #### GET /tournaments/:id/stats
 Signed in (it names players). The tournament's player leaderboard — the Golden Boot race.
 ```json
-{ "players": [{ "position": 1, "user": { "_id": "…", "firstName": "Ada", "lastName": "…", "nickname": "ada9", "avatar": "…", "position": "ST" }, "matches": 3, "goals": 4, "assists": 1, "cleanSheets": 0, "wins": 2 }] }
+{ "players": [{ "position": 1, "user": { "_id": "…", "firstName": "Ada", "lastName": "…", "nickname": "ada9", "avatar": "…", "position": "ST" }, "team": "<entryId>", "leftTeam": false, "matches": 3, "goals": 4, "assists": 1, "cleanSheets": 0, "wins": 2 }] }
 ```
+`team`: the entry they played for. `leftTeam: true`: they're no longer in its squad — their goals and matches still count (show e.g. "left the team").
 Order: goals → assists → fewer matches. Counted results only (same rules as player stats below: a disputed match drops out until settled; a walkover adds nothing). Players with no counted match aren't listed. `400` invalid id · `401` signed out · `404` unknown tournament.
 
 #### Awards
@@ -3402,9 +3403,13 @@ Signed in, also `"captain": { "firstName", "lastName", "nickname", "avatar" }` a
 A player leaves (their own id), or the captain removes someone →
 ```json
 { "removed": true,
-  "stillInSquads": [{ "tournamentId": "…", "name": "Discovery Park Tournament", "entryId": "…" }] }
+  "leftSquads": [{ "tournamentId": "…", "name": "Island Cup", "entryId": "…" }],
+  "stillInSquads": [{ "tournamentId": "…", "name": "Discovery Park Tournament", "entryId": "…", "reason": "ON_A_TEAM_SHEET" | "SQUAD_TOO_SMALL" }] }
 ```
-Leaving the team doesn't take anyone out of a tournament squad the team is already in (the squad rules apply there: minimum size, locked team sheets). `stillInSquads` lists the running tournaments whose squad still has them (empty if none). **App:** show it, e.g. "Still in the Discovery Park squad. Remove them there too?", and remove with [`PATCH /tournaments/:id/entries/:entryId/squad`](#tournaments).
+Leaving the team also takes them out of its squads in running tournaments (entry until the last match), under the squad rules:
+- `leftSquads`: squads they've left. While entries are open there's no minimum (a `READY` team short of players goes back to `FORMING`); after that a squad keeps at least `playersPerSide`. What they paid stays in the team's pool.
+- `stillInSquads`: squads they're still in, with why: `ON_A_TEAM_SHEET` (on a locked sheet of a match not over yet — they can be removed once it's over) or `SQUAD_TOO_SMALL` (the squad would drop below the players on the pitch). **App:** show it, e.g. "Still in the Discovery Park squad until their match is over", and remove later with [`PATCH /tournaments/:id/entries/:entryId/squad`](#tournaments).
+- Finished tournaments keep the squad as it played. Their stats stay either way (the leaderboard marks them `leftTeam`).
 - `400 CAPTAIN_CANNOT_LEAVE` · `403 CAPTAIN_ONLY` (removing someone else) · `404` not a player.
 
 ### POST /teams/:teamId/captain

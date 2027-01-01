@@ -32,8 +32,12 @@ describe('ClubsService', () => {
       },
     }),
     addPlayer: jest.fn(),
+    removePlayer: jest.fn(),
+    markFormingIfShort: jest.fn(),
   };
-  let running: Array<{ _id: Types.ObjectId; name: string }>;
+  let running: Array<{ _id: Types.ObjectId; name: string; status?: string; playersPerSide?: number; entry?: { closesAt: Date } }>;
+  let sheets: unknown[];
+  const matches = { findRaw: () => ({ find: () => chain(sheets) }) };
   const tournaments = {
     findRaw: () => ({
       findById: (id: Types.ObjectId) => chain({ name: id.equals(discoveryPark) ? 'Discovery Park Tournament' : 'Island Cup' }),
@@ -41,7 +45,7 @@ describe('ClubsService', () => {
     }),
   };
   const connection = { transaction: jest.fn(async (fn: (tx: string) => Promise<void>) => fn('tx')) };
-  const service = new ClubsService(clubs as never, entries as never, tournaments as never, {} as never, {} as never, connection as never);
+  const service = new ClubsService(clubs as never, entries as never, tournaments as never, {} as never, {} as never, matches as never, connection as never);
   const view = jest.spyOn(service, 'view').mockResolvedValue({ _id: clubId.toString() } as never);
 
   beforeEach(() => {
@@ -49,6 +53,7 @@ describe('ClubsService', () => {
     entryFilters.length = 0;
     entriesFound = [];
     running = [];
+    sheets = [];
   });
 
   describe('handOver — the new captain joins the tournament squads', () => {
@@ -103,25 +108,55 @@ describe('ClubsService', () => {
     });
   });
 
-  describe('removePlayer — says which tournament squads still have them', () => {
+  // Fix #9 (23 Dec): a player removed from the team kept showing in its squad.
+  describe('removePlayer — also leaves the running tournament squads where the rules allow', () => {
     const remove = () => service.removePlayer(clubId.toString(), oldCaptain.toString(), kess.toString());
+    const live = (id: Types.ObjectId, name: string) => ({ _id: id, name, status: 'LIVE', playersPerSide: 5, entry: { closesAt: new Date('2026-12-01') } });
+    const place = (t: Types.ObjectId, name: string, entry: Types.ObjectId) => ({ tournamentId: t.toString(), name, entryId: entry.toString() });
 
-    it('lists the running tournaments whose squad still has the player', async () => {
+    it('leaves each squad, keeping the 5 on the pitch; a finished tournament\'s squad stays as it played', async () => {
+      const finishedEntry = new Types.ObjectId();
       entriesFound = [
         { _id: sambaAtDiscovery, tournamentId: discoveryPark },
-        { _id: sambaAtIsland, tournamentId: islandCup }, // finished: not listed
+        { _id: sambaAtIsland, tournamentId: islandCup },
+        { _id: finishedEntry, tournamentId: new Types.ObjectId() }, // over: untouched
       ];
-      running = [{ _id: discoveryPark, name: 'Discovery Park Tournament' }];
+      running = [live(discoveryPark, 'Discovery Park Tournament'), live(islandCup, 'Island Cup')];
+      // Island Cup's squad is down to 5.
+      entries.removePlayer.mockImplementation(async (entry: Types.ObjectId) => (entry.equals(sambaAtDiscovery) ? { _id: entry } : null));
 
       await expect(remove()).resolves.toEqual({
         removed: true,
-        stillInSquads: [{ tournamentId: discoveryPark.toString(), name: 'Discovery Park Tournament', entryId: sambaAtDiscovery.toString() }],
+        leftSquads: [place(discoveryPark, 'Discovery Park Tournament', sambaAtDiscovery)],
+        stillInSquads: [{ ...place(islandCup, 'Island Cup', sambaAtIsland), reason: 'SQUAD_TOO_SMALL' }],
       });
-      expect(entryFilters).toEqual([{ club: clubId, active: true, players: kess }]);
+      expect(entries.removePlayer).toHaveBeenCalledTimes(2);
+      expect(entries.removePlayer).toHaveBeenCalledWith(sambaAtDiscovery, kess, 5);
+      expect(entries.markFormingIfShort).not.toHaveBeenCalled();
     });
 
-    it('an empty list when they are in no squad', async () => {
-      await expect(remove()).resolves.toEqual({ removed: true, stillInSquads: [] });
+    it('stays in a squad whose locked team sheet has them until that match is over', async () => {
+      entriesFound = [{ _id: sambaAtDiscovery, tournamentId: discoveryPark }];
+      running = [live(discoveryPark, 'Discovery Park Tournament')];
+      sheets = [{ teamOne: new Types.ObjectId(), teamTwo: sambaAtDiscovery, lineups: { teamTwo: { lockedAt: new Date(), starters: [], subs: [kess] } } }];
+
+      await expect(remove()).resolves.toMatchObject({ leftSquads: [], stillInSquads: [{ entryId: sambaAtDiscovery.toString(), reason: 'ON_A_TEAM_SHEET' }] });
+      expect(entries.removePlayer).not.toHaveBeenCalled();
+    });
+
+    it('while entries are open: no minimum, and the team goes back to forming if short', async () => {
+      entriesFound = [{ _id: sambaAtDiscovery, tournamentId: discoveryPark }];
+      running = [{ _id: discoveryPark, name: 'Discovery Park Tournament', status: 'OPEN', playersPerSide: 5, entry: { closesAt: new Date(Date.now() + 86_400_000) } }];
+      entries.removePlayer.mockResolvedValue({ _id: sambaAtDiscovery });
+
+      await expect(remove()).resolves.toMatchObject({ leftSquads: [{ entryId: sambaAtDiscovery.toString() }], stillInSquads: [] });
+      expect(entries.removePlayer).toHaveBeenCalledWith(sambaAtDiscovery, kess, undefined);
+      expect(entries.markFormingIfShort).toHaveBeenCalledWith(sambaAtDiscovery);
+    });
+
+    it('in no squad: one read, nothing else', async () => {
+      await expect(remove()).resolves.toEqual({ removed: true, leftSquads: [], stillInSquads: [] });
+      expect(entryFilters).toEqual([{ club: clubId, active: true, players: kess }]);
     });
   });
 });
