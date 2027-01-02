@@ -51,6 +51,7 @@ export interface TournamentSnapshot {
   _id: string;
   name: string;
   description: string;
+  rules: string;
   status: TournamentStatus;
   city: PITCH_CITY;
   format: TournamentFormat;
@@ -197,6 +198,7 @@ export function toTournamentSnapshot(t: Tournament, teams?: Team[], matches?: To
     _id: t._id.toString(),
     name: t.name,
     description: t.description ?? '',
+    rules: t.rules ?? '',
     status: t.status,
     city: t.city,
     format: t.format,

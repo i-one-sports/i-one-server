@@ -176,6 +176,10 @@ export class Tournament extends AbstractDocument {
   @Prop({ type: String, default: '' })
   description: string;
 
+  // The organiser's own rules, as they type them (fix #6). '' = none.
+  @Prop({ type: String, default: '' })
+  rules: string;
+
   @Prop({ type: SchemaTypes.ObjectId, ref: 'User', required: true })
   organizer: Types.ObjectId;
 

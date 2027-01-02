@@ -170,6 +170,12 @@ export class CreateTournamentDto extends TournamentFormatDto {
   @MaxLength(1000)
   description?: string;
 
+  // Free text: "Rolling subs. 2 yellows = 1 match ban. Kick-off 5 min after the slot."
+  @IsOptional()
+  @IsString()
+  @MaxLength(5000)
+  rules?: string;
+
   // Deprecated: squads have no fixed size (up to a team's 30 players).
   // Still accepted from older apps and stored if sent; never enforced.
   @IsOptional()

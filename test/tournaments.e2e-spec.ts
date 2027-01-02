@@ -242,7 +242,11 @@ describe('tournaments (e2e)', () => {
     await ctx.agent.patch(`/i-one/tournaments/${created._id}`).set('Cookie', ownerA.cookie).send({ name: 'x' }).expect(403);
     await new Promise((r) => setTimeout(r, 300));
     expect(events.find((e) => e.event === 'details.updated')?.snapshot.name).toBe('Lekki Super Cup 2');
-    step('after OPEN: format locked, name/prize editable (details.updated), only by organiser');
+    // Fix #6: the organiser's rules, editable after submit too.
+    await ctx.agent.patch(`/i-one/tournaments/${created._id}`).set('Cookie', organiser.cookie).send({ rules: '  Rolling subs. 2 yellows = 1 match ban.  ' }).expect(200);
+    expect((await ctx.agent.get(`/i-one/tournaments/${created._id}`).expect(200)).body.rules).toBe('Rolling subs. 2 yellows = 1 match ban.');
+    await ctx.agent.patch(`/i-one/tournaments/${created._id}`).set('Cookie', organiser.cookie).send({ rules: 'x'.repeat(5001) }).expect(400);
+    step('after OPEN: format locked, name/prize/rules editable (details.updated), only by organiser');
 
     // Race: tournament submit vs session booking for the same slot, 5 rounds.
     let tournamentWins = 0;

@@ -444,20 +444,30 @@ export class TournamentRecordingService {
       this.assertLive(now);
       throw this.staleScore(now);
     }
-    const teams = await this.teamNames(updated);
+    // The answer's read (teams and scorers named) also gives the stream its
+    // team and scorer names: no read of its own.
+    const view = await this.detail(updated._id as Types.ObjectId);
+    const named = view ?? updated;
+    const scorer = latestScorer && (named.goalScorers ?? []).find((g) => g.eventId === eventId);
     await this.events.emit({
       type: 'score',
       matchId: updated._id.toString(),
       tournamentId: updated.tournament.toString(),
-      teamOne: teams.one,
-      teamTwo: teams.two,
+      teamOne: teamRef(named.teamOne),
+      teamTwo: teamRef(named.teamTwo),
       teamOneScore: updated.teamOneScore,
       teamTwoScore: updated.teamTwoScore,
       scoreVersion: updated.scoreVersion ?? 0,
-      ...(latestScorer && { latestScorer }),
+      ...(latestScorer && {
+        latestScorer: {
+          ...latestScorer,
+          name: displayName(scorer?.player),
+          ...(scorer?.assistedBy && { assist: { player: idOf(scorer.assistedBy), name: displayName(scorer.assistedBy) } }),
+        },
+      }),
     });
     await this.state.publish(updated.tournament, 'match.updated');
-    return this.detail(updated._id as Types.ObjectId);
+    return view;
   }
 
   private event(eventId: string, type: MATCH_EVENT_TYPE, team: TeamSide, userId: string, referee: TournamentReferee | null, extra: Record<string, unknown> = {}) {
@@ -498,4 +508,14 @@ export class TournamentRecordingService {
     const match = await this.matches.detail(matchId);
     return match && { ...match, onPitch: this.pitchOf(match) };
   }
+}
+
+// A side as detail() gives it (populated: { _id, name }) or as stored (an id).
+type NamedRef = Types.ObjectId | { _id: Types.ObjectId; name?: string; firstName?: string; lastName?: string; nickname?: string } | null | undefined;
+const idOf = (ref: NamedRef) => (ref && '_id' in ref ? ref._id.toString() : String(ref ?? ''));
+const teamRef = (ref: NamedRef) => ({ id: idOf(ref), name: ref && 'name' in ref ? (ref.name ?? '') : '' });
+// "ada9", else "Ada Obi".
+function displayName(ref: NamedRef): string {
+  if (!ref || !('_id' in ref) || ref instanceof Types.ObjectId) return '';
+  return ref.nickname || [ref.firstName, ref.lastName].filter(Boolean).join(' ');
 }
