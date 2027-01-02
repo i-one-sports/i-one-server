@@ -7,6 +7,8 @@ export enum PaymentType {
   WALLET_TOPUP = 'WALLET_TOPUP',
   // A share of a tournament team's entry fee (team pool), held for the organiser.
   TOURNAMENT_ENTRY = 'TOURNAMENT_ENTRY',
+  // A 30-day pass for one monthly pitch; the owner is paid at once.
+  MONTHLY_PASS = 'MONTHLY_PASS',
 }
 
 // How the money moves.

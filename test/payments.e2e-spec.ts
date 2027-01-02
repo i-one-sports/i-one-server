@@ -65,7 +65,7 @@ describe('payments (e2e)', () => {
 
     // The fee is shown before paying: ₦10,000 → ₦10,295.62.
     const quote = (await ctx.agent.get('/i-one/wallet/fund/quote?amount=1000000').set('Cookie', player.cookie).expect(200)).body;
-    expect(quote).toEqual({ amount: 1_000_000, processingFee: 29_562, total: 1_029_562 });
+    expect(quote).toEqual({ amount: 1_000_000, processingFee: 29_562, total: 1_029_562, provider: 'paystack' });
     await ctx.agent.get('/i-one/wallet/fund/quote?amount=5000').set('Cookie', player.cookie).expect(400); // under ₦100
 
     const first = (await ctx.agent.post('/i-one/wallet/fund').set('Cookie', player.cookie).send({ amount: 1_000_000 }).expect(201)).body;
@@ -96,7 +96,7 @@ describe('payments (e2e)', () => {
     expect(await balance(player.cookie)).toBe(1_000_000);
 
     const paid = await tx(first.reference);
-    expect(paid).toMatchObject({ status: 'SUCCESS', balanceAfter: 1_000_000 });
+    expect(paid).toMatchObject({ status: 'SUCCESS', balanceAfter: 1_000_000, provider: 'paystack', channel: 'card' });
     const row = await webhookRow(first.reference);
     expect(row).toMatchObject({ outcome: 'CREDITED', paymentType: 'WALLET_TOPUP', processed: true, deliveries: 2, signatureValid: true });
     expect(row?.transactionIds.map(String)).toEqual([String(paid?._id)]);

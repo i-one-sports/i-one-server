@@ -12,12 +12,13 @@ import { MonthlyPassService } from '../services/monthly-pass.service';
 export class MonthlyPassController {
   constructor(private readonly monthlyPassService: MonthlyPassService) {}
 
-  // Opens (or returns the open) Paystack checkout for a 30-day pass.
+  // Buys a 30-day pass: `method` WALLET (paid at once) or PROVIDER (card
+  // checkout; the default, as app builds before wallets send none).
   // `holdSessionId`: buy-to-join — holds the player's spot in that session
   // while they pay, and adds them to it once the payment is confirmed.
   @Post('location/:locationId/monthly-pass/checkout')
   checkout(@Param('locationId') locationId: string, @Body() body: MonthlyPassCheckoutDto, @CurrentUser() user: User) {
-    return this.monthlyPassService.checkout(locationId, { _id: user._id, email: user.email }, body?.holdSessionId);
+    return this.monthlyPassService.buy(locationId, { _id: user._id, email: user.email }, body?.method, body?.holdSessionId);
   }
 
   // This pitch's pass price and the player's current / queued pass there.

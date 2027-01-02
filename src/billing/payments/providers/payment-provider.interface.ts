@@ -47,6 +47,7 @@ export interface ProviderCharge {
   status: 'success' | 'failed' | 'abandoned' | 'pending' | string;
   amount: number; // kobo charged
   fees?: number; // kobo the provider kept
+  channel?: string; // how the payer paid inside the provider: 'card', 'bank_transfer', 'ussd'…
 }
 
 export interface ProviderRefund {
@@ -64,6 +65,7 @@ export interface ProviderEvent {
   amount?: number;
   fees?: number;
   status?: string;
+  channel?: string; // how the payer paid inside the provider: 'card', 'bank_transfer', 'ussd'…
   raw: Record<string, unknown>; // sanitised body, as stored on the webhook record
 }
 

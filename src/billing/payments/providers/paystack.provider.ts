@@ -45,7 +45,7 @@ export class PaystackProvider implements PaymentProvider {
       const data = asObject(await this.paystack.verifyTransaction(reference));
       return {
         response: data,
-        data: { reference: str(data.reference) ?? reference, status: str(data.status) ?? 'unknown', amount: num(data.amount) ?? 0, fees: num(data.fees) },
+        data: { reference: str(data.reference) ?? reference, status: str(data.status) ?? 'unknown', amount: num(data.amount) ?? 0, fees: num(data.fees), channel: str(data.channel) },
       };
     });
   }
@@ -98,6 +98,7 @@ export class PaystackProvider implements PaymentProvider {
       amount: num(data.amount),
       fees: num(data.fees),
       status: str(data.status),
+      channel: str(data.channel),
       raw: sanitize(body),
     };
   }

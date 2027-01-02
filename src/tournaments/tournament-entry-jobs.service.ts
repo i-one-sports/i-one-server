@@ -3,8 +3,9 @@ import { Cron, CronExpression } from '@nestjs/schedule';
 import { TournamentEntriesService } from './tournament-entries.service';
 
 // Every minute, on every instance (each step is atomic, so instances never
-// double up): unpaid card checkouts expire, entries close on time, overdue
-// decisions cancel, and refunds are worked through until none are left.
+// double up): entries close on time, overdue decisions cancel, and refunds
+// are worked through until none are left. (Unpaid card checkouts are expired
+// by the payment jobs, PaymentJobsService.)
 @Injectable()
 export class TournamentEntryJobsService {
   private readonly logger = new Logger(TournamentEntryJobsService.name);
@@ -18,7 +19,6 @@ export class TournamentEntryJobsService {
     this.running = true;
     try {
       const now = new Date();
-      await this.step('expire checkouts', () => this.entries.expireCheckouts(now));
       await this.step('close entries', () => this.entries.closeDue(now));
       await this.step('overdue decisions', () => this.entries.cancelOverdue(now));
       await this.step('refunds', () => this.entries.processRefunds());

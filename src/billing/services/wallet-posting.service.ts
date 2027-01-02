@@ -33,7 +33,7 @@ export interface Posting {
   initiatedBy?: Types.ObjectId;
   holdKey?: string;
   // For the row that is a payment's record.
-  payment?: { paymentType: PaymentType; method: PaymentMethod; provider?: string };
+  payment?: { paymentType: PaymentType; method: PaymentMethod; provider?: string; channel?: string };
   // A PENDING transaction this posting completes in place (provider
   // payments: the row written at checkout). Already completed → nothing done.
   completes?: Types.ObjectId;
@@ -165,6 +165,7 @@ export class WalletPostingService {
       ...(bucket === WalletBucket.HELD && { bucket }),
       ...(p.holdKey && { holdKey: p.holdKey }),
       ...(p.payment && { paymentType: p.payment.paymentType, method: p.payment.method, provider: p.payment.provider }),
+      ...(p.payment?.channel && { channel: p.payment.channel }),
     };
 
     let transaction: Transaction | null;

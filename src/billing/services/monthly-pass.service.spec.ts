@@ -1,12 +1,12 @@
 import { BadRequestException } from '@nestjs/common';
 import { Types } from 'mongoose';
-import { LOCATION_PRICING_OPTION, LOCATION_STATUS, LOCATION_TIER, MONTHLY_PASS_STATUS } from '@app/common';
+import { LOCATION_PRICING_OPTION, LOCATION_STATUS, LOCATION_TIER, MONTHLY_PASS_STATUS, PaymentMethod, PaymentType } from '@app/common';
 import { TransactionSource } from '@app/common/schemas/transaction.schema';
 import { PaystackService } from '@app/common/providers/paystack.service';
 import { LocationRepository } from 'src/locations/locations.repository';
 import { MonthlyPassRepository, MonthlyPassRow } from '../repositories/monthly-pass.repository';
 import { PaymentIdempotencyKeyRepository } from '../repositories/payment-idempotency-key.repository';
-import { MonthlyPassService } from './monthly-pass.service';
+import { MonthlyPassService, PassAlreadyPaidError } from './monthly-pass.service';
 import { PlatformPostingService } from './platform-posting.service';
 import { WalletService } from './wallet.service';
 import { SessionRepository } from 'src/sessions/sessions.repository';
@@ -38,6 +38,7 @@ describe('MonthlyPassService', () => {
   let posting: Record<string, jest.Mock>;
   let wallets: Record<string, jest.Mock>;
   let sessions: Record<string, jest.Mock>;
+  let orchestrator: { pay: jest.Mock; providerName: jest.Mock };
   let service: MonthlyPassService;
 
   beforeEach(() => {
@@ -49,7 +50,7 @@ describe('MonthlyPassService', () => {
       create: jest.fn(),
       findOneAndUpdate: jest.fn().mockImplementation((_q, u) => Promise.resolve(u)),
       findRefundByPaidReference: jest.fn(),
-      findLapsedCheckouts: jest.fn().mockResolvedValue([]),
+      findLapsedLegacyCheckouts: jest.fn().mockResolvedValue([]),
     };
     locations = { findOne: jest.fn().mockResolvedValue(monthlyPitch()) };
     paystack = {
@@ -71,6 +72,7 @@ describe('MonthlyPassService', () => {
       creditWallet: jest.fn().mockResolvedValue({ _id: new Types.ObjectId() }),
     };
     sessions = { findOne: jest.fn(), placePassHold: jest.fn().mockResolvedValue(true), releasePassHold: jest.fn() };
+    orchestrator = { pay: jest.fn(), providerName: jest.fn(() => 'paystack') } as never;
     service = new MonthlyPassService(
       passes as unknown as MonthlyPassRepository,
       locations as unknown as LocationRepository,
@@ -79,61 +81,75 @@ describe('MonthlyPassService', () => {
       posting as unknown as PlatformPostingService,
       wallets as unknown as WalletService,
       sessions as unknown as SessionRepository,
+      orchestrator as never,
     );
   });
 
   const errorCode = async (promise: Promise<unknown>) =>
     promise.then(() => null, (e: { getResponse: () => { details?: { code?: string } } }) => e.getResponse().details?.code);
 
-  describe('checkout', () => {
+  describe('buy (through the PaymentOrchestrator)', () => {
     const user = { _id: userId, email: 'p@x.com' };
+    const quote = { amount: 2_000_000, commission: 300_000, processingFee: 0, total: 2_300_000 };
 
-    it('creates a pending pass at the pitch price and opens Paystack with MONTHLY_PASS metadata', async () => {
-      passes.create.mockImplementation((doc) => Promise.resolve({ _id: new Types.ObjectId(), ...doc }));
-      const result = await service.checkout(pitchId.toString(), user);
+    it('asks the orchestrator for a MONTHLY_PASS paid the chosen way (card by default)', async () => {
+      orchestrator.pay.mockResolvedValue({ status: 'PENDING', reference: 'REF_1', checkoutUrl: 'https://pay/x', accessCode: 'ac', quote });
+      passes.findByReference.mockResolvedValue(pendingPass());
+      await service.buy(pitchId.toString(), user);
+      expect(orchestrator.pay).toHaveBeenCalledWith({
+        type: PaymentType.MONTHLY_PASS,
+        method: PaymentMethod.PROVIDER,
+        payer: { userId, email: 'p@x.com' },
+        amount: 0,
+        context: { locationId: pitchId.toString() },
+      });
+      await service.buy(pitchId.toString(), user, PaymentMethod.WALLET, 'S1');
+      expect(orchestrator.pay).toHaveBeenLastCalledWith(expect.objectContaining({ method: PaymentMethod.WALLET, context: { locationId: pitchId.toString(), holdSessionId: 'S1' } }));
+    });
 
-      const created = passes.create.mock.calls[0][0];
-      expect(created).toMatchObject({ baseAmount: 2_000_000, amount: 2_310_000, status: MONTHLY_PASS_STATUS.PENDING, ownerId });
-      expect(created.expiresAt.getTime() - Date.now()).toBeGreaterThan(29 * 60_000);
-      expect(paystack.initializeTransaction).toHaveBeenCalledWith('p@x.com', 2_310_000, created.paymentReference,
-        expect.objectContaining({ type: 'MONTHLY_PASS', passId: expect.any(String) }));
-      expect(result).toMatchObject({ authorizationUrl: 'https://pay/x', amount: 2_310_000, baseAmount: 2_000_000 });
-      expect(keys.complete).toHaveBeenCalled();
+    it('card: the checkout with the fields app builds before wallets read', async () => {
+      orchestrator.pay.mockResolvedValue({ status: 'PENDING', reference: 'REF_1', checkoutUrl: 'https://pay/x', accessCode: 'ac', quote });
+      const pass = pendingPass();
+      passes.findByReference.mockResolvedValue(pass);
+      await expect(service.buy(pitchId.toString(), user)).resolves.toEqual({
+        status: 'PENDING', checkoutUrl: 'https://pay/x', authorizationUrl: 'https://pay/x', accessCode: 'ac', reference: 'REF_1',
+        passId: pass._id.toString(), amount: 2_310_000, baseAmount: 2_000_000, commissionAmount: 300_000, processingFee: 10_000, expiresAt: pass.expiresAt,
+      });
+    });
+
+    it('wallet: PAID with the pass', async () => {
+      orchestrator.pay.mockResolvedValue({ status: 'PAID', reference: 'REF_1', quote });
+      passes.findByReference.mockResolvedValue(pendingPass({ status: MONTHLY_PASS_STATUS.ACTIVE, method: PaymentMethod.WALLET }));
+      await expect(service.buy(pitchId.toString(), user, PaymentMethod.WALLET)).resolves.toMatchObject({
+        status: 'PAID', reference: 'REF_1', quote, pass: { state: 'ACTIVE', method: PaymentMethod.WALLET },
+      });
+    });
+
+    it('an earlier checkout that turned out paid → "already paid" with that pass', async () => {
+      orchestrator.pay.mockRejectedValue(new PassAlreadyPaidError(pendingPass({ status: MONTHLY_PASS_STATUS.ACTIVE })));
+      await expect(service.buy(pitchId.toString(), user)).resolves.toMatchObject({ alreadyPaid: true, status: 'confirmed', pass: { state: 'ACTIVE' } });
+    });
+
+    it('prices: card adds the processing fee, the wallet does not', async () => {
+      await expect(service.priceFor(2_000_000, PaymentMethod.PROVIDER)).resolves.toEqual({ baseAmount: 2_000_000, commissionPercentage: 15, commissionAmount: 300_000, processingFee: 10_000, amount: 2_310_000 });
+      await expect(service.priceFor(2_000_000, PaymentMethod.WALLET)).resolves.toEqual({ baseAmount: 2_000_000, commissionPercentage: 15, commissionAmount: 300_000, processingFee: 0, amount: 2_300_000 });
     });
 
     it('refuses a pitch that is not monthly, and one with sales paused', async () => {
       locations.findOne.mockResolvedValue({ ...monthlyPitch(), pricingOption: LOCATION_PRICING_OPTION.HOURLY });
-      expect(await errorCode(service.checkout(pitchId.toString(), user))).toBe('NOT_A_MONTHLY_PITCH');
+      expect(await errorCode(service.sellingPitch(pitchId.toString()))).toBe('NOT_A_MONTHLY_PITCH');
       locations.findOne.mockResolvedValue({ ...monthlyPitch(), monthlyPassSalesPaused: true });
-      expect(await errorCode(service.checkout(pitchId.toString(), user))).toBe('PASS_SALES_PAUSED');
-      expect(passes.create).not.toHaveBeenCalled();
+      expect(await errorCode(service.sellingPitch(pitchId.toString()))).toBe('PASS_SALES_PAUSED');
     });
 
-    it('a repeat tap gets the same checkout back', async () => {
-      const pass = pendingPass({ paymentReference: 'REF_OPEN' });
-      keys.findOpen.mockResolvedValue({ _id: new Types.ObjectId(), updatedAt: new Date(), response: { authorizationUrl: 'https://pay/open', reference: 'REF_OPEN' } });
-      passes.findByReference.mockResolvedValue(pass);
-      await expect(service.checkout(pitchId.toString(), user)).resolves.toMatchObject({ authorizationUrl: 'https://pay/open', reference: 'REF_OPEN' });
-      expect(paystack.initializeTransaction).not.toHaveBeenCalled();
-    });
-
-    it('if an earlier page was paid (webhook missed), confirms it instead of charging again', async () => {
+    it('activatePaid: dated 30 days, linked to its payment, once', async () => {
       const pass = pendingPass();
-      passes.findOpenCheckout.mockResolvedValue(pass);
-      paystack.verifyTransaction.mockResolvedValue({ status: 'success', amount: 2_310_000, fees: 44_650 });
-      passes.findByReference.mockResolvedValue(pass);
-      passes.transition.mockResolvedValue({ ...pass, status: MONTHLY_PASS_STATUS.ACTIVE, paidReference: 'REF_1', startsAt: new Date(), endsAt: new Date(Date.now() + 30 * DAY) });
-
-      await expect(service.checkout(pitchId.toString(), user)).resolves.toMatchObject({ alreadyPaid: true });
-      expect(paystack.initializeTransaction).not.toHaveBeenCalled();
-    });
-
-    it('an abandoned checkout at an old price is cancelled and a new one made at the new price', async () => {
-      passes.findOpenCheckout.mockResolvedValue(pendingPass({ baseAmount: 1_500_000 }));
-      passes.create.mockImplementation((doc) => Promise.resolve({ _id: new Types.ObjectId(), ...doc }));
-      await service.checkout(pitchId.toString(), user);
-      expect(passes.transition).toHaveBeenCalledWith(expect.any(Types.ObjectId), MONTHLY_PASS_STATUS.PENDING, { status: MONTHLY_PASS_STATUS.CANCELLED });
-      expect(passes.create.mock.calls[0][0]).toMatchObject({ baseAmount: 2_000_000 });
+      const txId = new Types.ObjectId();
+      passes.transition.mockImplementationOnce((_id, _from, update) => Promise.resolve({ ...pass, ...update })).mockResolvedValueOnce(null);
+      const active = await service.activatePaid(pass, { reference: 'REF_1', transactionId: txId });
+      expect(active).toMatchObject({ status: MONTHLY_PASS_STATUS.ACTIVE, paidReference: 'REF_1', transactionId: txId });
+      expect(active!.endsAt!.getTime() - active!.startsAt!.getTime()).toBe(30 * DAY);
+      await expect(service.activatePaid(pass, { reference: 'REF_1', transactionId: txId })).resolves.toBeNull();
     });
   });
 
@@ -240,10 +256,10 @@ describe('MonthlyPassService', () => {
     });
   });
 
-  describe('expiry job', () => {
+  describe('expiry job (legacy checkouts only)', () => {
     it('cancels a lapsed checkout Paystack has no payment for', async () => {
       const lapsed = pendingPass();
-      passes.findLapsedCheckouts.mockResolvedValue([lapsed]);
+      passes.findLapsedLegacyCheckouts.mockResolvedValue([lapsed]);
       passes.transition.mockResolvedValue({ ...lapsed, status: MONTHLY_PASS_STATUS.CANCELLED });
       await service.expireLapsedCheckouts();
       expect(passes.transition).toHaveBeenCalledWith(lapsed._id, MONTHLY_PASS_STATUS.PENDING, { status: MONTHLY_PASS_STATUS.CANCELLED });
@@ -251,7 +267,7 @@ describe('MonthlyPassService', () => {
     });
 
     it('leaves it for next minute when Paystack is unreachable', async () => {
-      passes.findLapsedCheckouts.mockResolvedValue([pendingPass()]);
+      passes.findLapsedLegacyCheckouts.mockResolvedValue([pendingPass()]);
       paystack.verifyTransaction.mockRejectedValue(new Error('ETIMEDOUT'));
       await service.expireLapsedCheckouts();
       expect(passes.transition).not.toHaveBeenCalled();
@@ -271,20 +287,7 @@ describe('MonthlyPassService', () => {
       passes.findCovering = jest.fn().mockResolvedValue(null);
     });
 
-    it('holds the spot for the 30-minute checkout and remembers the session on the pass', async () => {
-      sessions.findOne.mockResolvedValue(openSession());
-      await service.checkout(pitchId.toString(), user, sessionId.toString());
-      const created = passes.create.mock.calls[0][0];
-      expect(created.holdSessionId).toEqual(sessionId);
-      expect(sessions.placePassHold).toHaveBeenCalledWith(sessionId, userId, expect.any(Types.ObjectId), created.expiresAt);
-    });
-
-    it('a session that filled up meanwhile: 409 SESSION_FULL, Paystack never opened', async () => {
-      sessions.findOne.mockResolvedValue(openSession());
-      sessions.placePassHold.mockResolvedValue(false);
-      expect(await errorCode(service.checkout(pitchId.toString(), user, sessionId.toString()))).toBe('SESSION_FULL');
-      expect(paystack.initializeTransaction).not.toHaveBeenCalled();
-    });
+    const pitch = () => monthlyPitch() as never;
 
     it.each([
       ['a session at another pitch', { location: new Types.ObjectId() }, 'SESSION_NOT_AT_PITCH'],
@@ -294,14 +297,13 @@ describe('MonthlyPassService', () => {
       ['a session beyond what a new pass would cover', { startTime: new Date(Date.now() + 31 * DAY) }, 'PASS_WOULD_NOT_COVER'],
     ])('refuses %s', async (_label, over, code) => {
       sessions.findOne.mockResolvedValue(openSession(over));
-      expect(await errorCode(service.checkout(pitchId.toString(), user, sessionId.toString()))).toBe(code);
-      expect(paystack.initializeTransaction).not.toHaveBeenCalled();
+      expect(await errorCode(service.holdTarget(pitch(), sessionId.toString(), user._id))).toBe(code);
     });
 
     it('refuses when they already hold a pass covering it (join directly)', async () => {
       sessions.findOne.mockResolvedValue(openSession());
       passes.findCovering.mockResolvedValue(pendingPass({ status: MONTHLY_PASS_STATUS.ACTIVE }));
-      expect(await errorCode(service.checkout(pitchId.toString(), user, sessionId.toString()))).toBe('ALREADY_HAS_PASS');
+      expect(await errorCode(service.holdTarget(pitch(), sessionId.toString(), user._id))).toBe('ALREADY_HAS_PASS');
     });
 
     it('on payment: runs the join hook, then releases the hold; a failing hook never fails the payment', async () => {
@@ -320,7 +322,7 @@ describe('MonthlyPassService', () => {
 
     it('a lapsed checkout releases its hold', async () => {
       const lapsed = pendingPass({ holdSessionId: sessionId });
-      passes.findLapsedCheckouts.mockResolvedValue([lapsed]);
+      passes.findLapsedLegacyCheckouts.mockResolvedValue([lapsed]);
       passes.transition.mockResolvedValue({ ...lapsed, status: MONTHLY_PASS_STATUS.CANCELLED });
       await service.expireLapsedCheckouts();
       expect(sessions.releasePassHold).toHaveBeenCalledWith(sessionId, lapsed._id);

@@ -45,6 +45,8 @@ import { PaystackProvider } from './payments/providers/paystack.provider';
 import { PaymentProviders } from './payments/providers/payment-providers';
 import { ProviderPaymentStrategy } from './payments/strategies/provider-payment.strategy';
 import { WalletPaymentStrategy } from './payments/strategies/wallet-payment.strategy';
+import { MonthlyPassHandler } from './payments/handlers/monthly-pass.handler';
+import { PaymentJobsService } from './payments/payment-jobs.service';
 import { WalletPostingService } from './services/wallet-posting.service';
 import { WalletTopUpHandler } from './payments/handlers/wallet-topup.handler';
 import { PaymentOrchestrator } from './payments/payment.orchestrator';
@@ -106,6 +108,8 @@ import { SetsModule } from '../sets/sets.module';
     ProviderPaymentStrategy,
     WalletPaymentStrategy,
     WalletTopUpHandler,
+    MonthlyPassHandler, // registers itself with the orchestrator (it needs the orchestrator)
+    PaymentJobsService,
     // The orchestrator's two lookup tables: add a bill payment strategy / bill
     // handler here (handlers in other modules call orchestrator.registerHandler).
     {

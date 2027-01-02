@@ -67,7 +67,7 @@ describe('PaymentOrchestrator', () => {
   let walletRepository: { findOne: jest.Mock };
   let wallets: { debitWallet: jest.Mock; creditWallet: jest.Mock };
   let platformPosting: { postPaystackFee: jest.Mock };
-  let providers: { find: jest.Mock };
+  let providers: { find: jest.Mock; active: jest.Mock };
   let orchestrator: PaymentOrchestrator;
 
   const build = (handlers: BillHandler[] = [handler as unknown as BillHandler], strategies: BillPaymentStrategy[] = [strategy as unknown as BillPaymentStrategy]) =>
@@ -109,6 +109,7 @@ describe('PaymentOrchestrator', () => {
     transactions = {
       findPayment: jest.fn().mockResolvedValue(null),
       failPending: jest.fn().mockResolvedValue(true),
+      recordChannel: jest.fn().mockResolvedValue(undefined),
       claimRefund: jest.fn().mockResolvedValue(true),
       recordApiCall: jest.fn().mockResolvedValue(undefined),
       findRefundableTopUps: jest.fn().mockResolvedValue([]),
@@ -127,16 +128,17 @@ describe('PaymentOrchestrator', () => {
     walletRepository = { findOne: jest.fn() };
     wallets = { debitWallet: jest.fn().mockResolvedValue({}), creditWallet: jest.fn().mockResolvedValue({}) };
     platformPosting = { postPaystackFee: jest.fn().mockResolvedValue(undefined) };
-    providers = { find: jest.fn() };
+    providers = { find: jest.fn(), active: jest.fn(() => ({ name: 'paystack' })) };
     orchestrator = build();
   });
 
   describe('startup', () => {
     it('refuses to start when a PaymentType has no handler', () => {
       // Checked once every module has registered its handlers.
-      expect(() => build([]).onApplicationBootstrap()).toThrow(/No payment handler for: WALLET_TOPUP, TOURNAMENT_ENTRY/);
+      expect(() => build([]).onApplicationBootstrap()).toThrow(/No payment handler for: WALLET_TOPUP, TOURNAMENT_ENTRY, MONTHLY_PASS/);
       const late = build();
       late.registerHandler({ ...handler, type: PaymentType.TOURNAMENT_ENTRY } as unknown as BillHandler);
+      late.registerHandler({ ...handler, type: PaymentType.MONTHLY_PASS } as unknown as BillHandler);
       expect(() => late.onApplicationBootstrap()).not.toThrow();
     });
 
@@ -407,6 +409,30 @@ describe('PaymentOrchestrator', () => {
       verify.mockRejectedValue(new Error('timeout'));
       await expect(orchestrator.expire('WALLET_TOPUP_1')).resolves.toBe('SKIPPED');
       expect(transactions.failPending).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('channel (how the payer paid inside the provider)', () => {
+    it('reaches the strategy that writes the payment, and is kept on a refused charge too', async () => {
+      transactions.findPayment.mockResolvedValue(pendingTx());
+      await orchestrator.confirm(charge({ channel: 'bank_transfer' }));
+      expect(strategy.confirm).toHaveBeenCalledWith(expect.anything(), { fees: 25_443, channel: 'bank_transfer' });
+
+      transactions.findPayment.mockResolvedValue(pendingTx());
+      await orchestrator.confirm(charge({ amount: 1, channel: 'card' }));
+      expect(transactions.recordChannel).toHaveBeenCalledWith(expect.any(Types.ObjectId), 'card');
+    });
+
+    it('names the active provider for the app', () => {
+      expect(orchestrator.providerName()).toBe('paystack');
+    });
+  });
+
+  it('"checkout in progress" carries its code at the top level (older app builds) and in details', async () => {
+    idempotencyKeys.create.mockRejectedValue({ code: 11000 });
+    await expect(orchestrator.pay(intent)).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      response: { code: 'CHECKOUT_IN_PROGRESS', details: { code: 'CHECKOUT_IN_PROGRESS' } },
     });
   });
 });

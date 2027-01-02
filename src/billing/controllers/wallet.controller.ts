@@ -74,10 +74,10 @@ export class WalletController {
   // wallet gets exactly `amount`. e.g. amount 1000000 → total 1029562.
   @Get('fund/quote')
   async topUpQuote(@CurrentUser() user: User, @Query() dto: TopUpQuoteQueryDto) {
-    return this.topUps.quoteView(user._id, dto.amount);
+    return { ...(await this.topUps.quoteView(user._id, dto.amount)), provider: this.orchestrator.providerName() };
   }
 
-  // Top up by card (through the PaymentOrchestrator). Returns the checkout;
+  // Top up through Paystack (through the PaymentOrchestrator). Returns the checkout;
   // the wallet is credited when the provider confirms the payment.
   @Post('fund')
   async fundWallet(

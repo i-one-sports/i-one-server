@@ -1,6 +1,7 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { SchemaTypes, Types } from 'mongoose';
 import { AbstractDocument } from './abstract.schema';
+import { PaymentMethod } from '../types/payments';
 
 // A pass lasts 30 days from when it starts (MP-2).
 export const MONTHLY_PASS_DAYS = 30;
@@ -55,6 +56,12 @@ export class MonthlyPass extends AbstractDocument {
 
   @Prop({ type: String, enum: Object.values(MONTHLY_PASS_STATUS), required: true })
   status: MONTHLY_PASS_STATUS;
+
+  // How it is paid, through the PaymentOrchestrator (its payment's
+  // Transaction has the same reference). Absent = bought before passes moved
+  // onto the orchestrator (Paystack-direct; see MonthlyPassService legacy).
+  @Prop({ type: String, enum: Object.values(PaymentMethod), required: false })
+  method?: PaymentMethod;
 
   // Set when paid. startsAt = max(paid time, end of the player's latest pass
   // at this pitch), endsAt = startsAt + 30 days.
