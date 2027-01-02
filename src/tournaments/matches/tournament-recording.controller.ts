@@ -101,7 +101,8 @@ export class TournamentRecordingController {
         return merge(
           this.events.events().pipe(
             filter((event) => event.matchId === matchId),
-            map((event) => event.json),
+            map((event) => (user ? event.json : event.guestJson)),
+            filter((json): json is string => json !== null),
           ),
           this.events.heartbeat(),
         ).pipe(

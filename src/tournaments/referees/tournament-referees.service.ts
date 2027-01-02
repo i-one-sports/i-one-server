@@ -4,10 +4,12 @@ import { Types } from 'mongoose';
 import {
   CustomHttpException,
   internationalisePhoneNumber,
+  MATCH_STATUS,
   PUBLIC_USER_FIELDS,
   REFEREE_MODE,
   REFEREE_STATUS,
   Tournament,
+  TournamentMatch,
   TournamentPitchStatus,
   TournamentReferee,
   TournamentStatus,
@@ -45,6 +47,9 @@ const isDuplicate = (error: unknown) => (error as { code?: number })?.code === 1
 //   - a guest referees on the organiser's or a captain's phone (accepted at once,
 //     linked to an account when the phone matches one).
 // Nobody playing in the tournament can referee it.
+// A referee's tournament is still on.
+const ON_STATUSES: TournamentStatus[] = [TournamentStatus.TEAMS_LOCKED, TournamentStatus.SCHEDULED, TournamentStatus.LIVE];
+
 @Injectable()
 export class TournamentRefereesService {
   private readonly logger = new Logger(TournamentRefereesService.name);
@@ -171,13 +176,41 @@ export class TournamentRefereesService {
   }
 
   // A user's tournament refereeing: on their own phone, or guests on their phone.
+  // Each entry says whether it's still on (fix #2: the refereeing status
+  // kept showing after the match ended): `active` while accepted, the
+  // tournament is on and one of its matches isn't over; `liveMatch` while
+  // it's refereeing one now. Two reads after the entries, in parallel.
   async mine(userId: string) {
     const entries = await this.referees.forUser(oid(userId));
+    if (!entries.length) return [];
     const ids = [...new Set(entries.map((e) => e.tournament.toString()))].map((id) => new Types.ObjectId(id));
-    const tournaments = await this.tournaments.findRaw().find({ _id: { $in: ids } }).lean<Tournament[]>().exec();
+    const [tournaments, open] = await Promise.all([
+      this.tournaments.findRaw().find({ _id: { $in: ids } }).lean<Tournament[]>().exec(),
+      this.matches
+        .findRaw()
+        .find({ referee: { $in: entries.map((e) => e._id) }, status: { $in: [MATCH_STATUS.SCHEDULED, MATCH_STATUS.LIVE] } })
+        .select('referee status label')
+        .lean<Array<Pick<TournamentMatch, '_id' | 'referee' | 'status' | 'label'>>>()
+        .exec(),
+    ]);
+    const byId = new Map(tournaments.map((t) => [t._id.toString(), t]));
+    const live = new Map<string, { matchId: string; label: string }>();
+    const upcoming = new Set<string>();
+    for (const m of open) {
+      const ref = String(m.referee);
+      if (m.status === MATCH_STATUS.LIVE) live.set(ref, { matchId: m._id.toString(), label: m.label });
+      upcoming.add(ref);
+    }
     return entries.map((e) => {
-      const t = tournaments.find((x) => x._id.equals(e.tournament)) ?? null;
-      return { ...this.toPublic(e, t), tournament: t ? { _id: t._id.toString(), name: t.name, status: t.status, startsAt: t.startsAt } : null };
+      const t = byId.get(e.tournament.toString()) ?? null;
+      const key = e._id.toString();
+      const on = e.status === REFEREE_STATUS.ACCEPTED && !!t && ON_STATUSES.includes(t.status) && upcoming.has(key);
+      return {
+        ...this.toPublic(e, t),
+        tournament: t ? { _id: t._id.toString(), name: t.name, status: t.status, startsAt: t.startsAt } : null,
+        active: on,
+        liveMatch: on ? (live.get(key) ?? null) : null,
+      };
     });
   }
 

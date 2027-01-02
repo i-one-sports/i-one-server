@@ -40,10 +40,10 @@ import { HOLDING_STATUSES, TournamentRepository } from './tournaments.repository
 
 const S = TournamentStatus;
 // Once submitted, only these can change (the rest is what players and owners agreed to).
-const EDITABLE_AFTER_SUBMIT = ['name', 'description', 'prize'] as const;
+const EDITABLE_AFTER_SUBMIT = ['name', 'description', 'rules', 'prize'] as const;
 // The organiser can cancel any time before the first match.
 const CANCELLABLE = [S.DRAFT, S.PENDING_PITCH_APPROVAL, S.OPEN, S.AWAITING_DECISION, S.TEAMS_LOCKED, S.SCHEDULED];
-// Name, description and prize stay editable until play starts.
+// Name, description, rules and prize stay editable until play starts.
 const EDITABLE_STATUSES = CANCELLABLE;
 
 const bad = (message: string) => new CustomHttpException(message, HttpStatus.BAD_REQUEST);
@@ -115,6 +115,7 @@ export class TournamentsService {
       ...fields,
       name: dto.name.trim(),
       description: dto.description?.trim() ?? '',
+      rules: dto.rules?.trim() ?? '',
       organizer: oid(organiserId),
       status: S.DRAFT,
       statusChangedAt: new Date(),
@@ -132,7 +133,7 @@ export class TournamentsService {
         (key) => dto[key as keyof UpdateTournamentDto] !== undefined && !(EDITABLE_AFTER_SUBMIT as readonly string[]).includes(key),
       );
       if (locked.length) {
-        throw bad(`Once sent for approval only the name, description and prize can change (not ${locked.join(', ')})`);
+        throw bad(`Once sent for approval only the name, description, rules and prize can change (not ${locked.join(', ')})`);
       }
     }
 
@@ -153,14 +154,15 @@ export class TournamentsService {
       prize: dto.prize ?? current.prize,
     };
 
+    const rules = (dto.rules ?? current.rules ?? '').trim();
     let set: Partial<Tournament>;
     if (current.status === S.DRAFT) {
       const fields = await this.buildSetup(merged, current.organizer, current);
-      set = { ...fields, name: merged.name.trim(), description: merged.description?.trim() ?? '' };
+      set = { ...fields, name: merged.name.trim(), description: merged.description?.trim() ?? '', rules };
     } else {
       const problem = setupProblem(this.setupInput(merged));
       if (problem) throw bad(problem);
-      set = { name: merged.name.trim(), description: merged.description?.trim() ?? '', prize: toPrize(merged.prize) };
+      set = { name: merged.name.trim(), description: merged.description?.trim() ?? '', rules, prize: toPrize(merged.prize) };
     }
 
     // Guarded on the status we validated against, so a concurrent submit or

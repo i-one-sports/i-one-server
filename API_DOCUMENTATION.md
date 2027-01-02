@@ -2562,6 +2562,7 @@ any state before LIVE ──organiser cancels──▶ CANCELLED
   "_id": "665f…",
   "name": "Lekki Super Cup",
   "description": "",
+  "rules": "Rolling subs. 2 yellows = 1 match ban.",
   "status": "OPEN",
   "city": "Lagos",
   "format": "KNOCKOUT",
@@ -2678,6 +2679,7 @@ Create a `DRAFT` (T02–T04). Nothing is held and no owner is asked yet.
 {
   "name": "Lekki Super Cup",
   "description": "optional",
+  "rules": "optional — the organiser's own rules, free text, up to 5,000 characters ('' = none)",
   "format": "KNOCKOUT",
   "teamCount": 8,
   "playersPerSide": 5,
@@ -2710,7 +2712,7 @@ Create a `DRAFT` (T02–T04). Nothing is held and no owner is asked yet.
 Organiser only. Any field from create.
 - In `DRAFT` everything can change. `pitches` replaces every pitch and its days; `pitchIds` and/or `days` alone (older shape) put every pitch on every day.
 - Decisions already given are kept **per day**: a day stays `APPROVED` (or `DECLINED`) if the same pitch is asked for the same date and hours. Remove or change a declined day before sending again.
-- After submit, until play starts, **only `name`, `description` and `prize` can change**; anything else gives `400`. Subscribers get `details.updated`.
+- After submit, until play starts, **only `name`, `description`, `rules` and `prize` can change**; anything else gives `400`. Subscribers get `details.updated`.
 - `403` not the organiser; `409` the tournament changed meanwhile (e.g. it was just submitted). Refresh and retry.
 
 ### POST /tournaments/:id/submit
@@ -2986,7 +2988,9 @@ Organiser, until the schedule is published (afterwards swap the match's referee)
 `{ "refereeId": "…" }` — as `PUT /matches/:matchId/referee` for sessions: the organiser or the match's current referee swaps in another accepted referee of the same pitch (or removes it). Each change is kept in the match's referee history.
 
 #### GET /tournament-referees/mine
-Everything you referee (own phone, or guests on your phone), with the tournament's name and status.
+Everything you referee (own phone, or guests on your phone), with the tournament's name and status. Each entry also has:
+- `active`: accepted, the tournament is on (`TEAMS_LOCKED`, `SCHEDULED`, `LIVE`) and one of its matches isn't over. Show the "You're refereeing" status only while it's `true` — it turns `false` once its last match ends.
+- `liveMatch`: `{ "matchId", "label" }` of the match it's refereeing right now, else `null` (between matches, or not active).
 
 ---
 
@@ -3066,6 +3070,8 @@ Matches are recorded **exactly like session matches**: the same paths after `/to
 - **Scorers:** only players who have appeared for that side so far (started, or came on — even if since subbed off) can be the scorer or the assist; for a match with no sheet (played before team sheets), anyone in the squad.
 - **Full time:** a **knockout** draw needs `penaltyWinner` (`400 PENALTY_WINNER_REQUIRED`; penalty goals never touch the score); a group or league draw stands; `penaltyWinner` on a non-draw → `400 PENALTIES_NOT_NEEDED`.
 - Match stream events (same shapes as sessions, with `tournamentId`): `score`, `match_started`, `match_finished`, `referee_changed`, and (tournaments only) `substitution` and `result_corrected` — see below.
+- `score` names the scorer (tournaments): `"latestScorer": { "player": "<userId>", "team": "teamOne", "name": "ada9", "assist"?: { "player": "<userId>", "name": "Bola Tinubu" } }` — `name` is the nickname, else first and last name. Show it on the live match ("⚽ ada9 (assist Bola Tinubu)").
+- **Guests** on the tournament match stream get no people, as for sessions: `latestScorer: { "team" }` only, `match_started` with `referee: null`, and no `referee_changed` or `substitution` events.
 - Answers also carry `onPitch: { "teamOne": [userId], "teamTwo": [userId] }` (who's on the pitch now, from the team sheet and substitutions) and `substitutions` (see below).
 
 #### Substitutions and no-show swaps

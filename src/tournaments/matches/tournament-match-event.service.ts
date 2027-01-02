@@ -22,7 +22,8 @@ export type TournamentMatchStreamEvent =
       teamOneScore: number;
       teamTwoScore: number;
       scoreVersion: number;
-      latestScorer?: { player: string; team: 'teamOne' | 'teamTwo' };
+      // Signed in: who scored and assisted, named. Guests: { team } only.
+      latestScorer?: { player?: string; team: 'teamOne' | 'teamTwo'; name?: string; assist?: { player: string; name: string } };
     }
   | {
       type: 'match_started';
@@ -80,6 +81,23 @@ export type TournamentMatchStreamEvent =
 export interface SerializedMatchEvent {
   matchId: string;
   json: string;
+  // What a signed-out viewer gets: no people (names, user ids); null = not sent.
+  guestJson: string | null;
+}
+
+// Made once per event, not per viewer.
+export function forGuests(event: TournamentMatchStreamEvent): TournamentMatchStreamEvent | null {
+  switch (event.type) {
+    case 'score':
+      return { ...event, ...(event.latestScorer && { latestScorer: { team: event.latestScorer.team } }) };
+    case 'match_started':
+      return { ...event, referee: null };
+    case 'referee_changed':
+    case 'substitution':
+      return null;
+    default:
+      return event;
+  }
 }
 
 // Transport for live tournament match events: Redis pub/sub to every
@@ -101,8 +119,9 @@ export class TournamentMatchEventService implements OnModuleInit, OnModuleDestro
 
   private readonly messageHandler = (message: string) => {
     try {
-      const { matchId } = JSON.parse(message) as { matchId: string };
-      this.event$.next({ matchId, json: message });
+      const event = JSON.parse(message) as TournamentMatchStreamEvent;
+      const guest = forGuests(event);
+      this.event$.next({ matchId: event.matchId, json: message, guestJson: guest && JSON.stringify(guest) });
     } catch (err) {
       this.logger.error('Failed to parse tournament match event from Redis', err);
     }

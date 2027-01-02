@@ -62,4 +62,6 @@ TournamentRefereeSchema.index(
   { unique: true, partialFilterExpression: { guestPhone: { $exists: true } } },
 );
 TournamentRefereeSchema.index({ user: 1 });
+// GET /tournament-referees/mine: guests refereeing on your phone.
+TournamentRefereeSchema.index({ deviceOwner: 1 }, { partialFilterExpression: { deviceOwner: { $exists: true } } });
 TournamentRefereeSchema.index({ tournament: 1, status: 1 });
